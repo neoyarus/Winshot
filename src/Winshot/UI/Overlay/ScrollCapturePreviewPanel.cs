@@ -131,10 +131,99 @@ public sealed class ScrollCapturePreviewPanel : Window
         }
     }
 
-    internal static FrameworkElement CreatePreviewForRender(BitmapSource image)
+    private static FrameworkElement CreatePreviewForRender(BitmapSource image)
     {
         var view = new PreviewView();
         view.SetImage(image);
         return PreviewContent(view);
+    }
+
+    [SelfTestCheck("scroll.stitch")]
+    public static string CheckStitch(string outDir)
+    {
+        const int width = 360, frameHeight = 300, pageHeight = 672;
+        const int sidebarWidth = 90, headerHeight = 34;
+        const uint paper = 0xFFFFFFFF, sidebar = 0xFFF1F3F7;
+        var page = new uint[width * pageHeight];
+        Array.Fill(page, paper);
+        for (int y = 0; y < pageHeight; y++)
+            page.AsSpan(y * width, sidebarWidth).Fill(sidebar);
+
+        static void Fill(uint[] pixels, int x, int y, int w, int h, uint color)
+        {
+            for (int row = y; row < Math.Min(y + h, pixels.Length / width); row++)
+                pixels.AsSpan(row * width + x, w).Fill(color);
+        }
+        static void TextRows(uint[] pixels, int left, int right, int height, uint tint)
+        {
+            for (int row = 0; row <= height / 22; row++)
+            {
+                ulong seed = unchecked((ulong)row * 6364136223846793005UL + 1442695040888963407UL);
+                int Next()
+                {
+                    seed = unchecked(seed * 6364136223846793005UL + 1442695040888963407UL);
+                    return (int)(seed >> 33);
+                }
+                for (int x = left + 10 + Next() % 18; x < right - 24;)
+                {
+                    int length = 8 + Next() % 36;
+                    uint shade = (uint)(Next() % 70);
+                    Fill(pixels, x, row * 22 + 5, Math.Min(length, right - 10 - x), 10, tint + shade * 0x010101u);
+                    x += length + 5 + Next() % 9;
+                }
+            }
+        }
+        TextRows(page, sidebarWidth, 350, pageHeight, 0xFF161C27);
+        void AddChrome(uint[] pixels)
+        {
+            TextRows(pixels, 0, 80, frameHeight - 22, 0xFF273755);
+            Fill(pixels, 0, 0, width, headerHeight, 0xFF20283A);
+            Fill(pixels, 16, 11, 68, 12, 0xFFB9D7FE);
+            Fill(pixels, 225, 13, 43, 8, paper);
+            Fill(pixels, 282, 13, 55, 8, paper);
+        }
+        static byte[] Bytes(uint[] pixels) =>
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(pixels.AsSpan()).ToArray();
+        BitmapSource Frame(int y)
+        {
+            var pixels = page.AsSpan(y * width, width * frameHeight).ToArray();
+            AddChrome(pixels);
+            return BitmapUtil.FromBgraPixels(Bytes(pixels), width, frameHeight);
+        }
+
+        int[] offsets = [0, 37, 90, 151, 230, 300, 372];
+        var stitcher = new ScrollStitcher(Frame(offsets[0]));
+        foreach (int offset in offsets.Skip(1))
+        {
+            var outcome = stitcher.Add(Frame(offset));
+            if (outcome != ScrollStitcher.Outcome.Appended)
+                throw new InvalidOperationException($"Scroll frame at row {offset} reported {outcome}.");
+        }
+        var stitched = stitcher.Finish();
+        AddChrome(page);
+        if (stitched.PixelWidth != width || stitched.PixelHeight != pageHeight ||
+            !BitmapUtil.GetBgraPixels(stitched, out _).AsSpan().SequenceEqual(Bytes(page)))
+            throw new InvalidOperationException("Stitched page differs from the expected pixels.");
+
+        SelfTest.SavePng(stitched, Path.Combine(outDir, "scroll-stitched.png"));
+        var size = new Size(width, pageHeight);
+        var hud = new ScrollCaptureHUDView();
+        hud.Update(offsets.Length, size, 1);
+        Render(hud, hud.HudSize, "scroll-hud.png");
+        var preview = CreatePreviewForRender(stitched);
+        var previewFrame = PreviewFrame(new Rect(50, 120, width, frameHeight), new Rect(0, 0, 1000, 720), Side.Right, size);
+        Render(preview, new Size(previewFrame.Width + 2 * ShadowPadding, previewFrame.Height + 2 * ShadowPadding), "scroll-preview.png");
+        return $"{offsets.Length} frames, {width}×{pageHeight} exact pixels, HUD and preview rendered";
+
+        void Render(FrameworkElement element, Size renderSize, string filename)
+        {
+            element.Measure(renderSize);
+            element.Arrange(new Rect(renderSize));
+            element.UpdateLayout();
+            var rendered = new RenderTargetBitmap((int)Math.Ceiling(renderSize.Width), (int)Math.Ceiling(renderSize.Height),
+                96, 96, PixelFormats.Pbgra32);
+            rendered.Render(element);
+            SelfTest.SavePng(rendered, Path.Combine(outDir, filename));
+        }
     }
 }

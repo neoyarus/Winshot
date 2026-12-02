@@ -34,6 +34,7 @@ public sealed class ScrollCaptureController
     private readonly DispatcherTimer settlementTimer;
     private readonly ScrollNative.HookProc mouseProc;
     private readonly ScrollNative.HookProc keyboardProc;
+    private readonly Dictionary<IntPtr, uint> previousCaptureAffinity = [];
     private IntPtr mouseHook, keyboardHook, targetWindow;
     private CancellationTokenSource? mode;
     private Task? captureInFlight;
@@ -77,6 +78,7 @@ public sealed class ScrollCaptureController
         frozenDetectionEnabled = Defaults.Bool("scrollFrozenDetection", true);
         targetWindow = WindowList.Snapshot().FirstOrDefault(window =>
             !ExcludedWindowIDs.Contains(window.Handle) && window.PixelFrame.Contains(Center))?.Handle ?? IntPtr.Zero;
+        ExcludeSessionWindows();
         ForegroundHelper.Activate(targetWindow);
         StartInputMonitors();
 
@@ -104,6 +106,15 @@ public sealed class ScrollCaptureController
 
     public void StopSession() => Stop(copyRequested: false);
     public void CopySession() => Stop(copyRequested: true);
+
+    /// <summary>Combines the session's copy request with the app's quick capture mode.</summary>
+    public (bool CopyImage, bool Save, bool? CopyPath) GetDelivery(QuickCaptureMode mode)
+    {
+        bool save = mode is QuickCaptureMode.SaveToFile or QuickCaptureMode.SaveAndCopyImage or QuickCaptureMode.SaveAndCopyPath;
+        bool copy = mode is QuickCaptureMode.CopyImage or QuickCaptureMode.SaveAndCopyImage;
+        return CopyRequested ? (true, save, save ? false : null)
+            : (copy, save, mode == QuickCaptureMode.SaveAndCopyPath ? true : null);
+    }
 
     private void Stop(bool copyRequested)
     {
@@ -160,6 +171,21 @@ public sealed class ScrollCaptureController
         session.Cancel();
         session.Dispose();
         StopInputMonitors();
+        foreach (var (window, affinity) in previousCaptureAffinity)
+            Native.SetWindowDisplayAffinity(window, affinity);
+        previousCaptureAffinity.Clear();
+    }
+
+    private void ExcludeSessionWindows()
+    {
+        foreach (var window in ExcludedWindowIDs)
+        {
+            Native.GetWindowThreadProcessId(window, out uint process);
+            if (process != Environment.ProcessId || previousCaptureAffinity.ContainsKey(window)) continue;
+            if (ScrollNative.GetWindowDisplayAffinity(window, out uint affinity) && affinity != Native.WDA_EXCLUDEFROMCAPTURE &&
+                Native.SetWindowDisplayAffinity(window, Native.WDA_EXCLUDEFROMCAPTURE))
+                previousCaptureAffinity.Add(window, affinity);
+        }
     }
 
     public void ToggleAutoScroll()
@@ -215,15 +241,7 @@ public sealed class ScrollCaptureController
                     await Task.Delay(20, cancellation);
                     continue;
                 }
-                // Inactive-window scrolling follows the cursor. Aim each
-                // burst at the selection, even if the pointer has since moved.
-                var cursor = ScreenInfo.CursorGlobalPixel;
-                if (!captureRect.ToRect().Contains(cursor) && !Native.SetCursorPos((int)center.X, (int)center.Y))
-                {
-                    StopSession();
-                    return;
-                }
-                if (!ScrollNative.SendWheel(horizontal, notchesPerTick, burstCount))
+                if (!ScrollNative.SendWheel(center, horizontal, notchesPerTick, burstCount))
                 {
                     Log.Warn("Windows rejected scroll capture's synthetic wheel input.");
                     StopSession();
@@ -298,7 +316,7 @@ public sealed class ScrollCaptureController
             if (frame == null || cancellation.IsCancellationRequested || ended)
                 return ScrollStitcher.Outcome.Pending;
 
-            bool captureHorizontally = horizontal;
+            bool captureHorizontally = StripCount > 1 ? stitchingHorizontally : horizontal;
             var activeStitcher = stitcher;
             BitmapSource seed = firstImage!;
             bool reset = activeStitcher == null || (StripCount <= 1 && stitchingHorizontally != captureHorizontally);
@@ -317,6 +335,7 @@ public sealed class ScrollCaptureController
             stitchingHorizontally = captureHorizontally;
             if (result.Image != null)
             {
+                horizontal = stitchingHorizontally;
                 consecutiveZeroShifts = 0;
                 if (!ended) Publish(result.Image);
             }
@@ -460,24 +479,11 @@ public sealed class ScrollCaptureController
     }
 }
 
-public static class ScrollCaptureDeliveryExtensions
-{
-    extension(QuickCaptureMode mode)
-    {
-        public (bool CopyImage, bool Save, bool? CopyPath) ScrollCaptureDelivery(bool copyRequested)
-        {
-            bool save = mode is QuickCaptureMode.SaveToFile or QuickCaptureMode.SaveAndCopyImage or QuickCaptureMode.SaveAndCopyPath;
-            bool copy = mode is QuickCaptureMode.CopyImage or QuickCaptureMode.SaveAndCopyImage;
-            return copyRequested ? (true, save, save ? false : null)
-                : (copy, save, mode == QuickCaptureMode.SaveAndCopyPath ? true : null);
-        }
-    }
-}
-
 internal static class ScrollNative
 {
     internal const int WhMouseLl = 14, WhKeyboardLl = 13, WmSysKeyDown = 0x0104;
     private const int MouseEventfWheel = 0x0800, MouseEventfHWheel = 0x1000, WheelDelta = 120;
+    private const int MouseEventfMove = 0x0001, MouseEventfAbsolute = 0x8000, MouseEventfVirtualDesk = 0x4000;
 
     internal delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
 
@@ -493,6 +499,10 @@ internal static class ScrollNative
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int virtualKey);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MouseInput
@@ -511,20 +521,41 @@ internal static class ScrollNative
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, [In] Input[] inputs, int inputSize);
 
-    internal static bool SendWheel(bool horizontal, int notches, int count)
+    internal static bool SendWheel(Point target, bool horizontal, int notches, int count)
     {
-        var inputs = new Input[count];
-        Array.Fill(inputs, new Input
+        var cursor = ScreenInfo.CursorGlobalPixel;
+        bool move = (int)target.X != (int)cursor.X || (int)target.Y != (int)cursor.Y;
+        var inputs = new Input[move ? count + 2 : count];
+        var wheel = new Input
         {
-            Type = 0,
             Mouse = new MouseInput
             {
                 Flags = horizontal ? MouseEventfHWheel : MouseEventfWheel,
                 MouseData = (horizontal ? notches : -notches) * WheelDelta
             }
-        });
-        return SendInput((uint)count, inputs, Marshal.SizeOf<Input>()) == count;
+        };
+        if (move)
+        {
+            // SendInput queues the move, wheel and return together. Keep the
+            // pointer available for clicks on Stop and Auto Scroll.
+            var desktop = ScreenInfo.VirtualScreenPixels;
+            if (desktop.Width <= 0 || desktop.Height <= 0) return false;
+            inputs[0] = MoveTo(target, desktop);
+            inputs[^1] = MoveTo(cursor, desktop);
+        }
+        inputs.AsSpan(move ? 1 : 0, count).Fill(wheel);
+        return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>()) == inputs.Length;
     }
+
+    private static Input MoveTo(Point point, Int32Rect desktop) => new()
+    {
+        Mouse = new MouseInput
+        {
+            X = (int)(((int)point.X - desktop.X + 0.5) * 65536 / desktop.Width),
+            Y = (int)(((int)point.Y - desktop.Y + 0.5) * 65536 / desktop.Height),
+            Flags = MouseEventfMove | MouseEventfAbsolute | MouseEventfVirtualDesk,
+        }
+    };
 
     internal static ModifierKeys Modifiers()
     {

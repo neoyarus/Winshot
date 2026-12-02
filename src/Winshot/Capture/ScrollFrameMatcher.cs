@@ -73,13 +73,13 @@ public static class ScrollFrameMatcher
         int height = current.Height;
         int maximumShift = height * 4 / 5, maximumBackShift = height / 2;
         var candidates = CoarseCandidates(prev, cur, maximumShift, maximumBackShift, level);
-        var scored = new List<(int Shift, float Cost)>();
+        var shifts = new List<int>();
         foreach (int candidate in candidates)
         {
             for (int shift = Max(-maximumBackShift, candidate - 6); shift <= Min(maximumShift, candidate + 6); shift++)
-                if (BodyCost(prev, cur, shift, 1, level) is float cost)
-                    scored.Add((shift, cost));
+                shifts.Add(shift);
         }
+        var scored = ScoreBodyShifts(prev, cur, shifts, level);
         if (scored.Count == 0) return null;
         var chosen = scored.MinBy(entry => entry.Cost);
 
@@ -155,8 +155,8 @@ public static class ScrollFrameMatcher
             FixedSides(previous, current, band, change, chosen.Shift, new(sideTop, sideBottom)));
         double sampleWidth = (double)current.Width / current.ColumnCount;
         int bandLeft = (int)(band.LowerBound * sampleWidth);
-        int bandRight = (int)Ceiling(band.UpperBound * sampleWidth);
-        result.BandPixels = new(bandLeft, Min(current.Width, bandRight));
+        int bandRight = Min(current.Width, (int)Ceiling(band.UpperBound * sampleWidth));
+        result.BandPixels = new(bandLeft, bandRight);
         if (chosen.Shift <= 0) return result;
 
         int overlapRows = height - chosen.Shift, lastBlock = (overlapRows - 1) / BlockRows;
@@ -236,8 +236,10 @@ public static class ScrollFrameMatcher
             {
                 var group = groups[i];
                 float sum = 0;
-                for (int column = group.LowerBound; column < group.UpperBound; column++)
-                    sum += Abs(cur.Values[curBase + column] - prev.Values[prevBase + column]);
+                var current = cur.Values.AsSpan(curBase + group.LowerBound, group.Count);
+                var previous = prev.Values.AsSpan(prevBase + group.LowerBound, group.Count);
+                for (int column = 0; column < current.Length; column++)
+                    sum += Abs(current[column] - previous[column]);
                 sums[block + i] += sum;
                 counts[block + i] += group.Count;
             }
@@ -664,21 +666,49 @@ public static class ScrollFrameMatcher
         }
         var a = Reduce(prev);
         var b = Reduce(cur);
-        var costs = new List<(int Shift, float Cost)>();
-        var workspace = new BodyCostWorkspace(rows);
-        for (int shift = -maximumBackShift / factor; shift <= maximumShift / factor; shift++)
-            if (BodyCost(a, b, shift, 1, level, factor, workspace) is float cost)
-                costs.Add((shift * factor, cost));
+        int back = maximumBackShift / factor, forward = maximumShift / factor;
+        var shifts = Enumerable.Range(-back, back + forward + 1).ToArray();
+        var costs = ScoreBodyShifts(a, b, shifts, level, factor);
 
         var picks = new List<int>();
         foreach (var entry in costs.OrderBy(entry => entry.Cost))
         {
-            if (!picks.All(pick => Abs(pick - entry.Shift) > 3 * factor)) continue;
-            picks.Add(entry.Shift);
+            int shift = entry.Shift * factor;
+            if (!picks.All(pick => Abs(pick - shift) > 3 * factor)) continue;
+            picks.Add(shift);
             if (picks.Count == 4) break;
         }
         if (!picks.Contains(0)) picks.Add(0);
         return picks;
+    }
+
+    private static List<(int Shift, float Cost)> ScoreBodyShifts(Features prev, Features cur,
+        IReadOnlyList<int> shifts, float level, int rowScale = 1)
+    {
+        var costs = new float?[shifts.Count];
+        int workers = Min(4, Environment.ProcessorCount);
+        if (workers > 1 && (long)cur.Width * cur.Height * shifts.Count >= 12_000_000)
+        {
+            // Independent candidates can run in parallel. Keep the same
+            // per-candidate accumulation and enumeration order for ties.
+            Parallel.For(0, shifts.Count, new ParallelOptions { MaxDegreeOfParallelism = workers },
+                () => new BodyCostWorkspace(cur.Height),
+                (i, _, workspace) =>
+                {
+                    costs[i] = BodyCost(prev, cur, shifts[i], 1, level, rowScale, workspace);
+                    return workspace;
+                }, _ => { });
+        }
+        else
+        {
+            var workspace = new BodyCostWorkspace(cur.Height);
+            for (int i = 0; i < shifts.Count; i++)
+                costs[i] = BodyCost(prev, cur, shifts[i], 1, level, rowScale, workspace);
+        }
+        var scored = new List<(int Shift, float Cost)>(shifts.Count);
+        for (int i = 0; i < costs.Length; i++)
+            if (costs[i] is float cost) scored.Add((shifts[i], cost));
+        return scored;
     }
 
     private sealed class BodyCostWorkspace(int height)
