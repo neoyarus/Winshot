@@ -1,0 +1,217 @@
+using PixelRange = Winshot.ScrollFrameMatcher.PixelRange;
+using Samples = Winshot.ScrollFrameMatcher.Samples;
+using MatchResult = Winshot.ScrollFrameMatcher.MatchResult;
+
+namespace Winshot.Tests;
+
+public sealed class ScrollFrameMatcherTests
+{
+    private const int Width = 400, Height = 320;
+
+    private static void DrawPage(ScrollTestBitmap bitmap, int scroll, int rowHeight = 24, bool sparse = false,
+        bool repetitive = false, PixelRange? columns = null)
+    {
+        var area = columns ?? new PixelRange(0, Width);
+        int first = Math.Max(0, scroll / rowHeight - 1), last = (scroll + Height) / rowHeight + 1;
+        for (int row = first; row <= last; row++)
+        {
+            if (sparse && row % 4 != 0) continue;
+            ulong seed = unchecked((ulong)(repetitive ? 7 : row) * 6364136223846793005UL + 1442695040888963407UL);
+            int y = row * rowHeight - scroll;
+            int x = area.LowerBound + 12 + (repetitive ? 0 : ScrollTestBitmap.Next(ref seed) % 20);
+            while (x < area.UpperBound - 30)
+            {
+                int w = 10 + ScrollTestBitmap.Next(ref seed) % 40;
+                bitmap.Fill(x, y + 6, Math.Min(w, area.UpperBound - 12 - x), 11, (ScrollTestBitmap.Next(ref seed) % 60) / 255.0);
+                x += w + 6 + ScrollTestBitmap.Next(ref seed) % 10;
+            }
+            if (repetitive) bitmap.Fill(area.UpperBound - 28, y + 6, 4 + row % 16, 11, 0.1);
+        }
+    }
+
+    private static Samples Frame(Action<ScrollTestBitmap> draw)
+    {
+        var bitmap = new ScrollTestBitmap(Width, Height);
+        draw(bitmap);
+        return Assert.IsType<Samples>(ScrollFrameMatcher.SamplesOf(bitmap.MakeImage()));
+    }
+
+    private static MatchResult? Match(int from, int to, Action<ScrollTestBitmap, int> draw, int hint = 0) =>
+        ScrollFrameMatcher.Match(Frame(bitmap => draw(bitmap, from)), Frame(bitmap => draw(bitmap, to)), hint);
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(40)]
+    [InlineData(121)]
+    [InlineData(200)]
+    [InlineData(-60)]
+    public void PlainScrollIsMeasuredExactly(int shift)
+    {
+        var result = Assert.IsType<MatchResult>(Match(300, 300 + shift, (bitmap, scroll) => DrawPage(bitmap, scroll)));
+        Assert.Equal(shift, result.Shift);
+        Assert.Empty(result.FixedSides);
+    }
+
+    [Fact]
+    public void IdenticalFramesMeanNoScroll() =>
+        Assert.Equal(0, Match(500, 500, (bitmap, scroll) => DrawPage(bitmap, scroll))?.Shift);
+
+    [Fact]
+    public void UnrelatedFramesAreNotMatched()
+    {
+        var page = Frame(bitmap => DrawPage(bitmap, 100));
+        var other = Frame(bitmap => DrawPage(bitmap, 0, repetitive: true));
+        Assert.Null(ScrollFrameMatcher.Match(page, other));
+    }
+
+    [Fact]
+    public void TranslucentNavbarDoesNotHideTheScroll()
+    {
+        var result = Match(400, 460, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll);
+            bitmap.Fill(new Rect(0, 0, Width, 48), 0.1, 0.1, 0.2, 0.55);
+            bitmap.Fill(20, 18, 70, 12, 1);
+        });
+        Assert.Equal(60, result?.Shift);
+    }
+
+    [Fact]
+    public void FixedSidebarsAreReportedAndIgnored()
+    {
+        var result = Assert.IsType<MatchResult>(Match(200, 290, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll, columns: new(100, 300));
+            DrawPage(bitmap, 0, columns: new(0, 90));
+            DrawPage(bitmap, 1000, columns: new(310, 400));
+        }));
+        Assert.Equal(90, result.Shift);
+        var sides = result.FixedSides;
+        Assert.Equal(2, sides.Count);
+        Assert.True(sides[0].LowerBound <= 14);
+        Assert.InRange(sides[0].UpperBound, 70, 112);
+        Assert.InRange(sides[^1].LowerBound, 300, 330);
+        Assert.True(sides[^1].UpperBound >= 386);
+    }
+
+    [Fact]
+    public void ASlowerSidebarIsReportedAndDoesNotGarble()
+    {
+        var result = Assert.IsType<MatchResult>(Match(300, 360, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll, columns: new(0, 280));
+            DrawPage(bitmap, 1000 + scroll / 3, columns: new(290, 400));
+        }));
+        Assert.Equal(60, result.Shift);
+        Assert.Contains(result.FixedSides, side => side.LowerBound <= 305 && side.UpperBound >= 380);
+        Assert.DoesNotContain(result.FixedSides, side => side.LowerBound < 250);
+    }
+
+    [Fact]
+    public void AWideSidePanelMovingAtItsOwnRateDoesNotFailTheMatch()
+    {
+        var result = Assert.IsType<MatchResult>(Match(100, 244, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll, columns: new(170, 400));
+            DrawPage(bitmap, 500 + scroll / 6, columns: new(0, 160));
+        }));
+        Assert.Equal(144, result.Shift);
+        Assert.Contains(result.FixedSides, side => side.LowerBound <= 20);
+        Assert.Contains(result.FixedSides, side => side.UpperBound >= 140);
+        Assert.DoesNotContain(result.FixedSides, side => side.UpperBound > 185);
+    }
+
+    [Fact]
+    public void FixedGradientBackgroundCancelsOut()
+    {
+        var result = Match(600, 680, (bitmap, scroll) =>
+        {
+            for (int y = 0; y < Height; y++)
+            {
+                double t = (y + 0.5) / Height;
+                bitmap.Fill(new Rect(0, y, Width, 1), 0.12 + 0.57 * t, 0.24 + 0.18 * t, 0.45 + 0.25 * t);
+            }
+            DrawPage(bitmap, scroll, sparse: true);
+        });
+        Assert.Equal(80, result?.Shift);
+    }
+
+    [Fact]
+    public void RepetitiveRowsStillAlignExactly() =>
+        Assert.Equal(45, Match(240, 285, (bitmap, scroll) => DrawPage(bitmap, scroll, repetitive: true), hint: 40)?.Shift);
+
+    [Fact]
+    public void PlayingVideoDoesNotPullTheShiftAndIsReported()
+    {
+        var result = Assert.IsType<MatchResult>(Match(300, 352, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll);
+            bitmap.Video(400 - scroll, 160, new(60, 340), scroll);
+        }));
+        Assert.Equal(52, result.Shift);
+        Assert.True(Assert.Single(result.DynamicRects).Contains(new Rect(110, 56, 180, 140)));
+    }
+
+    [Fact]
+    public void AStillPageReportsNoDynamicRegion() =>
+        Assert.Empty(Assert.IsType<MatchResult>(Match(300, 352, (bitmap, scroll) => DrawPage(bitmap, scroll))).DynamicRects);
+
+    [Fact]
+    public void FloatingBottomBoxIsHeldBack()
+    {
+        var result = Assert.IsType<MatchResult>(Match(300, 370, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll);
+            bitmap.Fill(10, 250, 180, 60, 0.15);
+            bitmap.Fill(24, 262, 120, 10, 0.95);
+            bitmap.Fill(24, 284, 40, 14, 0.95);
+        }));
+        Assert.Equal(70, result.Shift);
+        Assert.InRange(result.StaticBottomRows, 70, Height * 65 / 100);
+    }
+
+    [Fact]
+    public void AStickySidebarIsNotMistakenForAPinnedBanner()
+    {
+        var result = Match(300, 370, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll, columns: new(0, 300));
+            DrawPage(bitmap, 0, columns: new(310, 400));
+        });
+        Assert.Equal(70, result?.Shift);
+        Assert.Equal(0, result?.StaticBottomRows);
+    }
+
+    [Fact]
+    public void AFlatGraphicAfterASmallScrollIsNotPinned()
+    {
+        var result = Assert.IsType<MatchResult>(Match(300, 312, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll);
+            int top = 500 - scroll;
+            bitmap.Fill(new Rect(20, top, 360, 300), 0.45, 0.3, 0.85);
+            int[] positions = [40, 120, 200, 280];
+            for (int i = 0; i < positions.Length; i++)
+                bitmap.Fill(new Rect(positions[i], top + 30 + i * 50, 60, 70), 0.75, 0.65, 1);
+        }));
+        Assert.Equal(12, result.Shift);
+        Assert.True(result.StaticBottomRows <= 32);
+    }
+
+    [Fact]
+    public void APageWithoutPinnedContentHoldsNothingBack() =>
+        Assert.Equal(0, Match(300, 370, (bitmap, scroll) => DrawPage(bitmap, scroll))?.StaticBottomRows);
+
+    [Fact]
+    public void FullWidthBannerWithPlainPaddingIsHeldBack()
+    {
+        var result = Assert.IsType<MatchResult>(Match(300, 350, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll);
+            bitmap.Fill(0, 250, Width, 70, 0.13);
+            bitmap.Fill(30, 290, 200, 10, 1);
+        }));
+        Assert.Equal(50, result.Shift);
+        Assert.True(result.StaticBottomRows >= 70);
+    }
+}
