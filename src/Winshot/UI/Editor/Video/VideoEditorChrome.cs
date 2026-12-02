@@ -1,10 +1,13 @@
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Shell;
 
 namespace Winshot;
 
 public sealed class VideoEditorTopBar : Grid
 {
+    internal const double BarHeight = 52;
+    internal EditorCaptionButtons CaptionButtons { get; } = new(BarHeight);
     public VideoIconButton UndoButton { get; }
     public VideoIconButton RedoButton { get; }
     public TextBlock TitleLabel { get; } = VideoEditorStyle.Label("", 13, 600);
@@ -15,10 +18,12 @@ public sealed class VideoEditorTopBar : Grid
 
     public VideoEditorTopBar(VideoEditorWindowController target)
     {
-        Height = 52;
+        Height = BarHeight;
         Background = VideoEditorStyle.Window.ToBrush();
         UndoButton = new("arrow.uturn.backward", 13, L("Undo"), target.UndoAction);
         RedoButton = new("arrow.uturn.forward", 13, L("Redo"), target.RedoAction);
+        WindowChrome.SetIsHitTestVisibleInChrome(UndoButton, true);
+        WindowChrome.SetIsHitTestVisibleInChrome(RedoButton, true);
         var edits = VideoEditorStyle.Stack(Orientation.Horizontal, 2, UndoButton, RedoButton);
         edits.HorizontalAlignment = HorizontalAlignment.Left;
         edits.VerticalAlignment = VerticalAlignment.Center;
@@ -29,10 +34,12 @@ public sealed class VideoEditorTopBar : Grid
         ExportButton.Click += (_, _) => target.ShowExportPanel(ExportButton);
         CopyButton = new(L("Copy"), "doc.on.doc", target.CopyAction) { ToolTip = L("Copy the edited video to the clipboard") };
         ExportButton.Height = CopyButton.Height = 30;
+        WindowChrome.SetIsHitTestVisibleInChrome(CopyButton, true);
+        WindowChrome.SetIsHitTestVisibleInChrome(ExportButton, true);
         var actions = VideoEditorStyle.Stack(Orientation.Horizontal, 8, CopyButton, ExportButton);
         actions.HorizontalAlignment = HorizontalAlignment.Right;
         actions.VerticalAlignment = VerticalAlignment.Center;
-        actions.Margin = new Thickness(0, 0, 16, 0);
+        actions.Margin = new Thickness(0, 0, 16 + EditorCaptionButtons.TotalWidth, 0);
         Children.Add(actions);
 
         TitleLabel.TextAlignment = SubtitleLabel.TextAlignment = TextAlignment.Center;
@@ -47,7 +54,7 @@ public sealed class VideoEditorTopBar : Grid
         void FitLabels()
         {
             titles.MaxWidth = ActualWidth * .4;
-            var right = actions.ActualWidth + 30;
+            var right = actions.ActualWidth + 30 + EditorCaptionButtons.TotalWidth;
             StatusLabel.Margin = new Thickness(0, 0, right, 0);
             StatusLabel.MaxWidth = Math.Max(0, (ActualWidth - titles.ActualWidth) / 2 - right - 12);
         }
@@ -56,14 +63,7 @@ public sealed class VideoEditorTopBar : Grid
         titles.SizeChanged += (_, _) => FitLabels();
 
         Children.Add(new Border { Background = VideoEditorStyle.Separator.ToBrush(), Height = 1, VerticalAlignment = VerticalAlignment.Bottom });
-        MouseLeftButtonDown += (_, e) =>
-        {
-            if (System.Windows.Window.GetWindow(this) is not { } window) return;
-            if (e.ClickCount == 2)
-                window.WindowState = window.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-            else
-                window.DragMove();
-        };
+        Children.Add(CaptionButtons);
     }
 }
 

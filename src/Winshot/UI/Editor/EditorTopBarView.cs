@@ -1,10 +1,13 @@
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Shell;
 
 namespace Winshot;
 
 public class EditorTopBarView : DockPanel
 {
+    internal const double BarHeight = 32;
+    internal EditorCaptionButtons CaptionButtons { get; } = new(BarHeight);
     private readonly TextBlock sizeLabel = EditorWindowChrome.Label("", 11, Colors.White, 500, mono: true);
     private readonly TextBlock zoomLabel = EditorWindowChrome.Label("100% ▾", 11, Colors.White, 500, mono: true);
     private readonly Button doneButton;
@@ -20,11 +23,13 @@ public class EditorTopBarView : DockPanel
 
     public EditorTopBarView()
     {
-        Height = 32;
+        Height = BarHeight;
         Cursor = Cursors.Arrow;
         LastChildFill = true;
         var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new(0, 0, 12, 0) };
+        SetDock(CaptionButtons, Dock.Right);
+        Children.Add(CaptionButtons);
         SetDock(border, Dock.Bottom);
         Children.Add(border);
 
@@ -32,11 +37,14 @@ public class EditorTopBarView : DockPanel
         doneButton.Margin = new Thickness(0, 0, 12, 0);
         doneButton.Padding = new Thickness(8, 3, 8, 3);
         HideDoneButton();
+        WindowChrome.SetIsHitTestVisibleInChrome(doneButton, true);
+        WindowChrome.SetIsHitTestVisibleInChrome(DragHandle, true);
         right.Children.Add(doneButton);
         right.Children.Add(DragHandle);
         zoomButton = EditorWindowChrome.Button(zoomLabel, ShowZoomMenu, radius: 4);
         zoomButton.Height = 22;
         zoomButton.Margin = new Thickness(10, 0, 0, 0);
+        WindowChrome.SetIsHitTestVisibleInChrome(zoomButton, true);
         right.Children.Add(zoomButton);
         SetDock(right, Dock.Right);
         Children.Add(right);
@@ -75,12 +83,14 @@ public class EditorTopBarView : DockPanel
         button.Margin = new Thickness(leading, 0, 0, 0);
         button.ToolTip = toolTip;
         AutomationProperties.SetName(button, toolTip);
+        WindowChrome.SetIsHitTestVisibleInChrome(button, true);
         parent.Children.Add(button);
     }
 
     private void ApplyHudColors()
     {
         Background = ToolbarLayout.BgColor.ToBrush();
+        CaptionButtons.SetDark(!ToolbarLayout.UsesLightPalette);
         border.Background = ColorExtensions.White(ToolbarLayout.UsesLightPalette ? .82 : .25, 1).ToBrush();
         var secondary = ToolbarLayout.IconColor.WithAlpha(.45).ToBrush();
         sizeLabel.Foreground = secondary;

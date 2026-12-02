@@ -123,8 +123,7 @@ public sealed class RecordingEngine
                         take.Telemetry.OnFailure = () => _dispatcher.BeginInvoke(() =>
                         {
                             if (!_lifecycle.IsCurrent(take.ID)) return;
-                            if (take.Source is RecordingMonitorSource screenSource) screenSource.ShowCursor();
-                            foreach (var window in configuration.TelemetryWindows) SetExcluded(window, false);
+                            RestoreBakedPointer();
                         });
                         take.Telemetry.Start();
                     }
@@ -136,7 +135,7 @@ public sealed class RecordingEngine
                     }
                 }
 
-                if (take.Telemetry is null)
+                if (take.Telemetry is null or { HasFailed: true })
                 {
                     configuration.HidesCursor = false;
                     configuration.OverlaysInTelemetry = false;
@@ -176,6 +175,8 @@ public sealed class RecordingEngine
                 if (source is RecordingMonitorSource gpuSource && writer.AcceptsGpuFrames)
                     gpuSource.GpuFrame = writer.HandleGpuFrame;
                 source.Start((bgra, stride, time) => writer.HandleFrame(bgra, stride, time), ex => Fail(take, ex));
+                // A failure callback can reach the dispatcher before WGC has started its session.
+                if (take.Telemetry is { HasFailed: true }) RestoreBakedPointer();
                 writer.CaptureDidStart();
                 take.Heartbeat = new Timer(_ => writer.HandleHeartbeat(SampleBufferTiming.Ticks(RecordingClock.Now)), null, 250, 250);
                 take.Disk = new Timer(_ =>
@@ -183,6 +184,12 @@ public sealed class RecordingEngine
                     try { CheckDisk(store.DirectoryURL); }
                     catch (Exception ex) { Fail(take, ex); }
                 }, null, 2000, 2000);
+
+                void RestoreBakedPointer()
+                {
+                    if (take.Source is RecordingMonitorSource screenSource) screenSource.ShowCursor();
+                    foreach (var window in configuration.TelemetryWindows) SetExcluded(window, false);
+                }
             }, take.Cancel.Token);
 
             if (!_lifecycle.DidStart(take.ID)) return;
@@ -193,7 +200,7 @@ public sealed class RecordingEngine
             }
             catch (InvalidOperationException ex) { Log.Warn(ex.Message); }
             _clock.Start(RecordingClock.Now);
-            if (take.Telemetry is { } telemetry) OnTelemetryStarted?.Invoke(telemetry);
+            if (take.Telemetry is { HasFailed: false } telemetry) OnTelemetryStarted?.Invoke(telemetry);
             _progress.Start();
             UpdateProgress();
         }

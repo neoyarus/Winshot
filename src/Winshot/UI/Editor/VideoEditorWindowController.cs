@@ -94,7 +94,9 @@ public sealed partial class VideoEditorWindowController : VideoTimelineDelegate
         var width = Math.Min(work.Width * .9, Math.Max(1100, work.Width * .84));
         var height = Math.Min(work.Height * .92, Math.Max(720, work.Height * .86));
         Window = NewWindow(Path.GetFileNameWithoutExtension(prepared.Snapshot.OriginalURL), width, height);
-        Window.Content = BuildInterface(null);
+        var content = BuildInterface(null);
+        Window.Content = content;
+        TopBar.CaptionButtons.Attach(Window, TopBar, content);
         Window.SourceInitialized += (_, _) =>
         {
             Window.SetDarkTitleBar(true);
@@ -164,7 +166,7 @@ public sealed partial class VideoEditorWindowController : VideoTimelineDelegate
         TimelineView.OnLayoutChange = gutter.InvalidateVisual;
 
         var root = new Grid { Background = VideoEditorStyle.Window.ToBrush(), ClipToBounds = true };
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(52) });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(VideoEditorTopBar.BarHeight) });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star), MinHeight = 264 });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(50) });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(230), MinHeight = 180 });
@@ -764,7 +766,9 @@ public sealed partial class VideoEditorWindowController
             Render("crop");
             if (controller.Stage.CanvasRectInOverlay.IsEmpty || controller.TimelineView.Items.Count != 9)
                 throw new InvalidOperationException("The Studio fixture did not lay out its stage and all timeline items.");
-            return "Rendered six inspector panes, seven selected-item panels and crop mode with nine timeline segments.";
+            controller.TopBar.CaptionButtons.SaveOffscreenRenders(controller.NewWindow("", width, height),
+                controller.TopBar, root, new Size(width, height), outDir, "studio");
+            return "Rendered six inspector panes, seven selected-item panels, crop mode and both title-bar states.";
         }
         finally
         {

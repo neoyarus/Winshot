@@ -114,6 +114,7 @@ public class DetachedEditorWindowController : OverlayViewDelegate
         {
             Content = container, ResizeMode = ResizeMode.CanResize, UseLayoutRounding = true
         };
+        topBar.CaptionButtons.Attach(window, topBar, container);
         window.SourceInitialized += (_, _) => window.SetDarkTitleBar(!ToolbarLayout.UsesLightPalette);
         window.Closing += WindowShouldClose;
         window.Closed += WindowWillClose;
@@ -128,7 +129,7 @@ public class DetachedEditorWindowController : OverlayViewDelegate
     {
         var view = new EditorView { ScreenshotImage = image };
         view.LayoutEditorDocument(BitmapUtil.PointSize(image));
-        var clip = new CenteringClipView(view) { Margin = new Thickness(0, 32, 0, 0) };
+        var clip = new CenteringClipView(view) { Margin = new Thickness(0, EditorTopBarView.BarHeight, 0, 0) };
         var bar = new EditorTopBarView { OverlayView = view, ClipView = clip, VerticalAlignment = VerticalAlignment.Top };
         bar.UpdateSizeLabel(image.PixelWidth, image.PixelHeight);
         clip.MagnificationChanged += bar.UpdateZoom;
@@ -148,8 +149,6 @@ public class DetachedEditorWindowController : OverlayViewDelegate
         var pointSize = BitmapUtil.PointSize(image);
         win.MinWidth = Math.Min(800, work.Width * .9 / dpi);
         win.MinHeight = Math.Min(400, work.Height * .9 / dpi);
-        win.MaxWidth = work.Width / dpi;
-        win.MaxHeight = work.Height / dpi;
         var width = Math.Min(work.Width * .9, Math.Max(800, pointSize.Width + 106) * dpi);
         var height = Math.Min(work.Height * .9, Math.Max(400, pointSize.Height + 156) * dpi);
         win.SetPixelBounds(EditorWindowChrome.PixelFrame(EditorWindowChrome.Center(new Size(width, height), work)));

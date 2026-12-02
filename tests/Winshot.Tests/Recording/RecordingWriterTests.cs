@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Vortice.MediaFoundation;
 using Winshot;
@@ -117,10 +118,23 @@ public sealed class RecordingWriterTests
         var pixels = Pattern();
         for (int frame = 0; frame < Fps * 22; frame++)
             Assert.True(writer.HandleFrame(pixels, Width * 4, Ticks(frame / (double)Fps)));
-        using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-        using (var output = File.Create(checkpoint))
-            input.CopyTo(output);
-        Assert.True(Inspect(checkpoint).Frames > 0);
+
+        // The sink can still be writing the first fragment after accepting the samples.
+        var wait = Stopwatch.StartNew();
+        while (true)
+        {
+            using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var output = File.Create(checkpoint))
+                input.CopyTo(output);
+            try
+            {
+                if (Inspect(checkpoint).Frames > 0) break;
+            }
+            catch (SharpGen.Runtime.SharpGenException ex) when (ex.ResultCode.Code == unchecked((int)0xC00D36C4)) { }
+            Assert.True(wait.Elapsed < TimeSpan.FromSeconds(5), "No readable fragment was written before finalization.");
+            await Task.Delay(25);
+        }
+
         writer.RequestStop(Ticks(22));
         await writer.Finish();
         Assert.Equal(Fps * 22, Inspect(path).Frames);

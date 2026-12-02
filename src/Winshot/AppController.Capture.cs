@@ -37,6 +37,22 @@ public sealed partial class AppController
         _refreshCapturePathPending = false;
     }
 
+    private void ScheduleOverlayWarmup()
+    {
+        var timer = new DispatcherTimer(DispatcherPriority.ApplicationIdle) { Interval = TimeSpan.FromSeconds(1.5) };
+        timer.Tick += (_, _) =>
+        {
+            if (_launched && !_quitRequested &&
+                (_captureCancellation != null || IsRecordingActive || _recordingStartPending))
+                return;
+
+            timer.Stop();
+            if (_launched && !_quitRequested && _screens.FirstOrDefault() is { } screen)
+                OverlayWindowController.PooledController(screen).WarmCaptureRendering();
+        };
+        timer.Start();
+    }
+
     private void ScreenParametersDidChange()
     {
         _refreshCapturePathPending = true;
