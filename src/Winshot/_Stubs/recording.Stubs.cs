@@ -14,7 +14,7 @@ public static class FilenameFormatter
 // STUB(services)
 public static class FilenameSanitizer
 {
-    public static string Sanitize(string name) => "";
+    public static string Sanitize(string name, int maximumBytes = 200) => "";
 }
 
 // STUB(studio-engine)

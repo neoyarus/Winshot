@@ -18,7 +18,7 @@ internal static class RecordingSelfTest
         using (device)
         using (context)
         using (var source = new SyntheticFrames(device, context, width, height, fps))
-        using (var writer = MP4WriterSession.Make(mp4, width, height, fps, recordSystemAudio: true, useHostOrigin: false))
+        using (var writer = MP4WriterSession.Make(mp4, width, height, fps, recordSystemAudio: true, useHostOrigin: false, fragmented: true))
         {
             var pcm = new byte[48000 / fps * 4];
             int index = 0;

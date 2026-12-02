@@ -51,7 +51,6 @@ public static class AudioTrackMixer
         using var input = MP4WriterSession.AudioType(AudioFormatGuids.Pcm);
         using var settings = MFCreateAttributes(2);
         settings.Set(SinkWriterAttributeKeys.DisableThrottling, 1u);
-        settings.Set(Mpeg4MediaSinkAttributeKeys.MoovBeforeMdat, 1u);
         using (var writer = MFCreateSinkWriterFromURL(staging, null, settings))
         {
             int videoIndex = writer.AddStream(videoType);
@@ -64,8 +63,9 @@ public static class AudioTrackMixer
             try
             {
                 float divisor = Math.Max(1, volumes.Sum());
+                var inputs = video.AudioStreams.OrderBy(video.AudioChannels).ToArray();
                 for (int i = 0; i < volumes.Length; i++)
-                    tracks.Add(new Track(source, video.AudioStreams[i], volumes[i] / divisor));
+                    tracks.Add(new Track(source, inputs[i], volumes[i] / divisor));
 
                 using var first = video.Read(RecordingMediaReader.Video, token);
                 if (first is null) throw new InvalidDataException(L("No video frames were captured."));
@@ -107,6 +107,7 @@ public static class AudioTrackMixer
         }
 
         VideoFrameCadence.WriteDeclaredDuration(staging, video.Cadence);
+        VideoFrameCadence.OptimizeForStreaming(staging, check);
     }
 
     private static InvalidDataException InvalidTracks() =>

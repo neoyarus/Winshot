@@ -17,6 +17,14 @@ public sealed class RecordingConfiguration
     public bool HidesCursor { get; set; }
     public bool OverlaysInTelemetry { get; set; }
     public nint? CameraWindowID { get; set; }
+    public IReadOnlyList<nint> TelemetryWindows { get; set; } = [];
+
+    internal RecordingConfiguration Snapshot()
+    {
+        var copy = (RecordingConfiguration)MemberwiseClone();
+        copy.TelemetryWindows = TelemetryWindows.ToArray();
+        return copy;
+    }
 
     /// <summary>The selection and display bounds are global, top-left-origin coordinates in the same units.</summary>
     public RecordingConfiguration(nint displayID, Rect rect, Rect displayBounds, double backingScale, int frameRate,

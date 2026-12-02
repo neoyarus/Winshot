@@ -13,14 +13,27 @@ public static class VideoEncodingSettings
         VideoQuality.Low => L("Low"), VideoQuality.High => L("High"), _ => L("Medium")
     };
 
+    public static double BitsPerPixelPerFrame(this VideoQuality quality) => quality switch
+    {
+        VideoQuality.Low => .12, VideoQuality.High => .40, _ => .22
+    };
+
+    public static int MinBitrate(this VideoQuality quality) => quality switch
+    {
+        VideoQuality.Low => 1_000_000, VideoQuality.High => 10_000_000, _ => 4_000_000
+    };
+
+    public static int MaxBitrate(this VideoQuality quality) => quality switch
+    {
+        VideoQuality.Low => 12_000_000, VideoQuality.High => 80_000_000, _ => 30_000_000
+    };
+
+    public static uint H264Profile(this VideoQuality quality) => quality == VideoQuality.Low ? 77u : 100u;
+
     public static int Bitrate(int width, int height, int fps, VideoCodec codec, VideoQuality quality)
     {
-        var (factor, min, max) = quality switch
-        {
-            VideoQuality.Low => (.12, 1_000_000, 12_000_000),
-            VideoQuality.High => (.40, 10_000_000, 80_000_000),
-            _ => (.22, 4_000_000, 30_000_000)
-        };
+        double factor = quality.BitsPerPixelPerFrame();
+        int min = quality.MinBitrate(), max = quality.MaxBitrate();
         if (width <= 0 || height <= 0 || fps <= 0) return min;
         double pixels = (double)width * height;
         double taper = pixels > 3840 * 2160 ? .80 : pixels > 1920 * 1080 ? .92 : 1;

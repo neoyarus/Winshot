@@ -15,7 +15,7 @@ public sealed class VideoCameraRecorder
     private MP4WriterSession? _writer;
     private string? _url;
     private Size _encodedSize;
-    private double? _anchor, _pauseAt;
+    private double? _anchor, _pauseAt, _stopAt;
     private double _pausedTotal;
     private bool _finished, _failed;
 
@@ -64,7 +64,8 @@ public sealed class VideoCameraRecorder
     {
         lock (_gate)
         {
-            if (_finished || _failed || _pauseAt.HasValue || _url is null || MediaTime(hostTime, _anchor, _pausedTotal) is not double time) return;
+            if (_finished || _failed || _pauseAt.HasValue || _stopAt.HasValue || _url is null ||
+                MediaTime(hostTime, _anchor, _pausedTotal) is not double time) return;
             try
             {
                 if (_writer is null)
@@ -101,6 +102,17 @@ public sealed class VideoCameraRecorder
             else if (_placements.Count < CameraPlacementTrack.MaxSamples)
                 _placements.Add(timed);
             else _placements[^1] = timed;
+        }
+    }
+
+    public void RequestStop(double hostTime)
+    {
+        lock (_gate)
+        {
+            if (_stopAt.HasValue) return;
+            _stopAt = _pauseAt ?? hostTime;
+            if (MediaTime(_stopAt.Value, _anchor, _pausedTotal) is double time)
+                _writer?.RequestStop(SampleBufferTiming.Ticks(time));
         }
     }
 

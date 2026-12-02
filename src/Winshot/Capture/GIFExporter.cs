@@ -7,9 +7,17 @@ public static class GIFExporter
         TimeSpan Duration, RecordingFrameDuration FrameDuration, string OutputURL, IDisposable? SourceLease = null);
 
     public static Task Export(Request request, CancellationToken cancellation = default, Action<double>? progress = null) =>
+        Export(request, cancellation, cancellation.ThrowIfCancellationRequested, null, progress);
+
+    public static Task Export(Request request, MediaExportCancellation cancellation, Action<double>? progress = null) =>
+        Export(request, default, cancellation.Check, cancellation.BeginPublication, progress);
+
+    private static Task Export(Request request, CancellationToken cancellation, Action check,
+        Action? beforePublish, Action<double>? progress) =>
         Task.Run(() =>
         {
             using var lease = request.SourceLease;
+            check();
             if (request.Duration <= TimeSpan.Zero || !VideoFrameCadence.IsUsable(request.FrameDuration) ||
                 request.FrameDuration.Seconds < 1d / 30)
                 throw new ArgumentException(L("The recording cannot be prepared for GIF export."));
@@ -20,7 +28,7 @@ public static class GIFExporter
                 int lastPercent = -1;
                 foreach (var frame in request.Frames(cancellation))
                 {
-                    cancellation.ThrowIfCancellationRequested();
+                    check();
                     var time = TimeSpan.FromTicks(frame.PresentationTime).TotalSeconds;
                     encoder.AddFrame(frame.Image, time);
                     int percent = (int)Math.Clamp(time / request.Duration.TotalSeconds * 100, 0, 99);
@@ -29,7 +37,8 @@ public static class GIFExporter
                     progress?.Invoke(percent / 100d);
                 }
                 encoder.Finish(request.Duration.TotalSeconds);
-            });
+                check();
+            }, beforePublish: beforePublish);
             progress?.Invoke(1);
         });
 }

@@ -1,3 +1,4 @@
+using Vortice.MediaFoundation;
 using Windows.Devices.Enumeration;
 using Windows.Graphics.Imaging;
 using Windows.Media.Capture;
@@ -9,7 +10,7 @@ namespace Winshot;
 
 public sealed class WebcamOverlay : Window, RecordingCameraSource
 {
-    private readonly ScreenInfo _screen;
+    private ScreenInfo _screen;
     private readonly BubbleView _view = new();
     private readonly object _captureGate = new();
     private readonly DispatcherTimer _hide;
@@ -76,10 +77,19 @@ public sealed class WebcamOverlay : Window, RecordingCameraSource
         Apply(frame, notify: false);
     }
 
+    public void PlaceInsideSelection(Rect globalPixelRect, ScreenInfo screen)
+    {
+        _screen = screen;
+        var shape = Enum.TryParse<WebcamShape>(Defaults.String("webcamShape"), true, out var saved) ? saved : WebcamShape.Circle;
+        Configure(WebcamPlacement.SavedPosition, WebcamSizeExtensions.SavedPoints, shape, globalPixelRect,
+            WebcamPlacement.SavedFreeCenter);
+    }
+
     public void SetDraggable(bool draggable)
     {
         _draggable = draggable;
         this.SetExStyle(Native.WS_EX_TRANSPARENT, !draggable);
+        if (draggable) this.ExcludeFromCapture(false);
         if (!draggable)
         {
             _view.ReleaseMouseCapture();
@@ -168,14 +178,23 @@ public sealed class WebcamOverlay : Window, RecordingCameraSource
             {
                 var token = generation.Token;
                 token.ThrowIfCancellationRequested();
-                using var capture = new MediaCapture();
                 var devices = await DeviceInformation.FindAllAsync(DeviceClass.VideoCapture);
-                string? id = devices.FirstOrDefault(device => device.Id == deviceUID)?.Id;
-                await capture.InitializeAsync(new MediaCaptureInitializationSettings
+                string? id = devices.FirstOrDefault(device => device.Id.Equals(deviceUID, StringComparison.OrdinalIgnoreCase))?.Id;
+                using var capture = await Dispatcher.InvokeAsync(async () =>
                 {
-                    StreamingCaptureMode = StreamingCaptureMode.Video, MemoryPreference = MediaCaptureMemoryPreference.Cpu,
-                    SharingMode = MediaCaptureSharingMode.SharedReadOnly, VideoDeviceId = id ?? "",
-                });
+                    token.ThrowIfCancellationRequested();
+                    var instance = new MediaCapture();
+                    try
+                    {
+                        await instance.InitializeAsync(new MediaCaptureInitializationSettings
+                        {
+                            StreamingCaptureMode = StreamingCaptureMode.Video, MemoryPreference = MediaCaptureMemoryPreference.Cpu,
+                            SharingMode = MediaCaptureSharingMode.SharedReadOnly, VideoDeviceId = id ?? "",
+                        });
+                        return instance;
+                    }
+                    catch { instance.Dispose(); throw; }
+                }).Task.Unwrap();
                 token.ThrowIfCancellationRequested();
                 var source = capture.FrameSources.Values.FirstOrDefault(s => s.Info.SourceKind == MediaFrameSourceKind.Color)
                     ?? throw new InvalidOperationException(L("No Camera"));
@@ -307,8 +326,30 @@ public sealed class WebcamOverlay : Window, RecordingCameraSource
         lock (_captureGate) _tap = null;
     }
 
-    public static async Task<IReadOnlyList<DeviceInformation>> AvailableCameras() =>
-        (await DeviceInformation.FindAllAsync(DeviceClass.VideoCapture)).ToArray();
+    public static IReadOnlyList<(string LocalizedName, string UniqueID)> AvailableCameras
+    {
+        get
+        {
+            try
+            {
+                using var media = new RecordingMediaFoundation();
+                using var devices = MediaFactory.MFEnumVideoDeviceSources();
+                var found = new List<(string LocalizedName, string UniqueID)>();
+                foreach (var device in devices)
+                {
+                    string? id = device.GetAllocatedString(CaptureDeviceAttributeKeys.SourceTypeVidcapSymbolicLink);
+                    if (!string.IsNullOrEmpty(id))
+                        found.Add((device.GetAllocatedString(CaptureDeviceAttributeKeys.FriendlyName) ?? id, id));
+                }
+                return found;
+            }
+            catch (Exception ex)
+            {
+                Log.Debug($"Could not enumerate webcams: {ex.Message}");
+                return [];
+            }
+        }
+    }
 
     internal static FrameworkElement Snapshot(BitmapSource? image, WebcamShape shape) =>
         new BubbleView { Image = image, Shape = shape, HandleVisible = true, Direction = new Vector(-1, -1) };

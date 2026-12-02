@@ -27,10 +27,13 @@ internal sealed class RecordingMonitorSource : RecordingFrameSource
     private readonly ID3D11DeviceContext _context;
     private readonly RecordingConfiguration _configuration;
     private readonly ID3D11Texture2D _crop;
+    private ID3D11Texture2D? _gpuCrop;
+    internal Func<ID3D11Texture2D, long, bool>? GpuFrame { get; set; }
     private Direct3D11CaptureFramePool? _pool;
     private GraphicsCaptureSession? _session;
-    private bool _disposed;
-    private long _lastFrame = long.MinValue;
+    private bool _captureStopped;
+    private int _disposed;
+    private long _nextFrame;
     private RecordingFrameHandler? _onFrame;
     private Action<Exception>? _onFailure;
 
@@ -82,6 +85,16 @@ internal sealed class RecordingMonitorSource : RecordingFrameSource
     {
         _onFrame = onFrame;
         _onFailure = onFailure;
+        if (GpuFrame is not null)
+        {
+            try
+            {
+                _gpuCrop = Device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm,
+                    (uint)_configuration.PixelWidth, (uint)_configuration.PixelHeight, 1, 1,
+                    BindFlags.ShaderResource | BindFlags.RenderTarget));
+            }
+            catch (Exception ex) { Log.Debug($"GPU encoder crop unavailable: {ex.Message}"); }
+        }
         _item.Closed += ItemClosed;
         _pool = Direct3D11CaptureFramePool.CreateFreeThreaded(_winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, _item.Size);
         _pool.FrameArrived += FrameArrived;
@@ -89,13 +102,19 @@ internal sealed class RecordingMonitorSource : RecordingFrameSource
         _session.IsCursorCaptureEnabled = !_configuration.HidesCursor;
         if (Borderless) _session.IsBorderRequired = false;
 
-        // WinRT projects properties only up to the project's SDK contract.
-        // Older Windows versions still use the software frame-rate gate below.
-        var interval = typeof(GraphicsCaptureSession).GetProperty("MinUpdateInterval");
-        if (interval is not null && ApiInformation.IsPropertyPresent("Windows.Graphics.Capture.GraphicsCaptureSession", "MinUpdateInterval"))
-            interval.SetValue(_session, TimeSpan.FromSeconds(1d / _configuration.FrameRate));
+        SetMinimumUpdateInterval(_session, TimeSpan.TicksPerSecond / _configuration.FrameRate);
 
         _session.StartCapture();
+    }
+
+    internal void ShowCursor()
+    {
+        lock (_gate)
+        {
+            if (_captureStopped || _session is null) return;
+            try { _session.IsCursorCaptureEnabled = true; }
+            catch (Exception ex) { Log.Warn($"Could not restore the system cursor in the recording: {ex.Message}"); }
+        }
     }
 
     private void ItemClosed(GraphicsCaptureItem sender, object args) =>
@@ -105,14 +124,14 @@ internal sealed class RecordingMonitorSource : RecordingFrameSource
     {
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_captureStopped) return;
             try
             {
                 using var frame = sender.TryGetNextFrame();
                 if (frame is null) return;
                 long time = frame.SystemRelativeTime.Ticks;
                 long interval = TimeSpan.TicksPerSecond / _configuration.FrameRate;
-                if (_lastFrame != long.MinValue && time - _lastFrame < interval - 2) return;
+                if (time + interval / 20 < _nextFrame) return;
 
                 var cfg = _configuration;
                 int x = Math.Max(0, SafeNumerics.Int(cfg.SourceRect.X));
@@ -122,19 +141,43 @@ internal sealed class RecordingMonitorSource : RecordingFrameSource
                 using var texture = GetTexture(frame.Surface);
                 if (x + cfg.PixelWidth > texture.Description.Width || y + cfg.PixelHeight > texture.Description.Height)
                     throw new InvalidOperationException(L("Could not find the screen to record."));
-                _context.CopySubresourceRegion(_crop, 0, 0, 0, 0, texture, 0,
-                    new Box(x, y, 0, x + cfg.PixelWidth, y + cfg.PixelHeight, 1));
+                var box = new Box(x, y, 0, x + cfg.PixelWidth, y + cfg.PixelHeight, 1);
+                _nextFrame = Math.Max(_nextFrame + interval, time + interval * 19 / 20);
+                if (_gpuCrop is { } gpu)
+                {
+                    _context.CopySubresourceRegion(gpu, 0, 0, 0, 0, texture, 0, box);
+                    if (GpuFrame?.Invoke(gpu, time) == true) return;
+                    _gpuCrop = null;
+                    gpu.Dispose();
+                }
+
+                _context.CopySubresourceRegion(_crop, 0, 0, 0, 0, texture, 0, box);
                 _context.Map(_crop, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None, out var map).CheckError();
                 try
                 {
                     int stride = checked((int)map.RowPitch);
                     _onFrame?.Invoke(new ReadOnlySpan<byte>((void*)map.DataPointer, checked(stride * cfg.PixelHeight)), stride, time);
-                    _lastFrame = time;
                 }
                 finally { _context.Unmap(_crop, 0); }
             }
             catch (Exception ex) { _onFailure?.Invoke(ex); }
         }
+    }
+
+    private static unsafe void SetMinimumUpdateInterval(GraphicsCaptureSession session, long interval)
+    {
+        // IGraphicsCaptureSession5 was introduced in SDK 26100. The app targets
+        // 22621, so query the optional WinRT interface directly.
+        var iid = new Guid("67c0ea62-1f85-5061-925a-239be0ac09cb");
+        nint unknown = ((IWinRTObject)session).NativeObject.ThisPtr;
+        if (Marshal.QueryInterface(unknown, in iid, out var session5) < 0) return;
+        try
+        {
+            var set = (delegate* unmanaged[Stdcall]<nint, long, int>)(*(nint**)session5)[7];
+            int status = set(session5, interval);
+            if (status < 0) Log.Warn($"Windows rejected the capture interval (0x{status:X8}).");
+        }
+        finally { Marshal.Release(session5); }
     }
 
     private static GraphicsCaptureItem CreateItem(nint monitor)
@@ -180,20 +223,30 @@ internal sealed class RecordingMonitorSource : RecordingFrameSource
         return (device, context);
     }
 
-    public void Dispose()
+    internal void StopCapture()
     {
         lock (_gate)
         {
-            if (_disposed) return;
-            _disposed = true;
+            if (_captureStopped) return;
+            _captureStopped = true;
         }
         _item.Closed -= ItemClosed;
         if (_pool is not null) _pool.FrameArrived -= FrameArrived;
-        _session?.Dispose();
-        _pool?.Dispose();
-        _crop.Dispose();
-        (_winrtDevice as IDisposable)?.Dispose();
-        _context.Dispose();
-        Device.Dispose();
+        try { _session?.Dispose(); }
+        finally { _pool?.Dispose(); }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { StopCapture(); }
+        finally
+        {
+            _crop.Dispose();
+            _gpuCrop?.Dispose();
+            (_winrtDevice as IDisposable)?.Dispose();
+            _context.Dispose();
+            Device.Dispose();
+        }
     }
 }

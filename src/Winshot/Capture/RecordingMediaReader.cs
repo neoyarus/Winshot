@@ -18,6 +18,9 @@ internal sealed class RecordingMediaReader : IDisposable
     internal int Stride { get; private set; }
     internal long Duration { get; }
     internal RecordingFrameDuration Cadence { get; }
+    internal int Rotation { get; }
+    private readonly double _nominalRate;
+    private readonly RecordingFrameDuration? _declaredCadence;
     internal IReadOnlyList<int> AudioStreams { get; }
 
     internal RecordingMediaReader(string url)
@@ -28,7 +31,12 @@ internal sealed class RecordingMediaReader : IDisposable
             settings.Set(SourceReaderAttributeKeys.EnableAdvancedVideoProcessing, 1u);
             _reader = MFCreateSourceReaderFromURL(url, settings);
             _reader.SetStreamSelection(SourceReaderIndex.AllStreams, false);
-            Duration = System.Convert.ToInt64(_reader.GetPresentationAttribute(SourceReaderIndex.MediaSource, PresentationDescriptionAttributeKeys.Duration).Value);
+            long reportedDuration = 0;
+            try { reportedDuration = System.Convert.ToInt64(_reader.GetPresentationAttribute(SourceReaderIndex.MediaSource, PresentationDescriptionAttributeKeys.Duration).Value); }
+            catch (SharpGen.Runtime.SharpGenException ex) when ((uint)ex.HResult == 0xC00D36E6u) { }
+            // MF may report one track or only the first completed fragment.
+            Duration = Math.Max(reportedDuration, VideoFrameCadence.ReadMovieDuration(url));
+            if (Duration <= 0) Duration = MeasureRecoveryDuration(url);
             var streams = new List<int>();
             for (int i = 0; i < 128; i++)
             {
@@ -45,9 +53,16 @@ internal sealed class RecordingMediaReader : IDisposable
             var size = video.GetUInt64(MediaTypeAttributeKeys.FrameSize);
             Width = (int)(size >> 32);
             Height = (int)size;
-            var rate = video.GetUInt64(MediaTypeAttributeKeys.FrameRate);
-            Cadence = VideoFrameCadence.ReadDeclaredDuration(url) ??
-                VideoFrameCadence.Duration(default, (uint)rate > 0 ? (rate >> 32) / (double)(uint)rate : double.NaN);
+            try { Rotation = (int)video.GetUInt32(MediaTypeAttributeKeys.VideoRotation); }
+            catch (SharpGen.Runtime.SharpGenException) { Rotation = 0; }
+            try
+            {
+                var rate = video.GetUInt64(MediaTypeAttributeKeys.FrameRate);
+                _nominalRate = (uint)rate > 0 ? (rate >> 32) / (double)(uint)rate : double.NaN;
+            }
+            catch (SharpGen.Runtime.SharpGenException) { _nominalRate = double.NaN; }
+            _declaredCadence = VideoFrameCadence.ReadDeclaredDuration(url);
+            Cadence = _declaredCadence ?? VideoFrameCadence.Duration(default, _nominalRate);
         }
         catch
         {
@@ -57,7 +72,58 @@ internal sealed class RecordingMediaReader : IDisposable
         }
     }
 
+    private static long MeasureRecoveryDuration(string url)
+    {
+        using var reader = MFCreateSourceReaderFromURL(url, null);
+        reader.SetStreamSelection(SourceReaderIndex.AllStreams, false);
+        reader.SetStreamSelection(SourceReaderIndex.FirstVideoStream, true);
+        long end = 0;
+        while (true)
+        {
+            using var sample = reader.ReadSample(SourceReaderIndex.FirstVideoStream, SourceReaderControlFlag.None,
+                out _, out var flags, out _);
+            if ((flags & (SourceReaderFlag.Error | SourceReaderFlag.EndOfStream)) != 0) return end;
+            if (sample is not null)
+                end = Math.Max(end, sample.SampleTime + SampleDuration(sample, 0));
+        }
+    }
+
+    internal RecordingFrameDuration InspectCadence(CancellationToken token)
+    {
+        if (_declaredCadence.HasValue || Duration <= 0) return _declaredCadence ?? Cadence;
+        SelectVideo(compressed: true);
+        var visited = new HashSet<long>();
+        var intervals = new List<RecordingFrameDuration>();
+        for (int region = 0; region < 9; region++)
+        {
+            token.ThrowIfCancellationRequested();
+            long position = (long)(Duration * (region / 8d));
+            if (region == 8) position = Math.Max(0, position - TimeSpan.TicksPerSecond * 4);
+            try { Seek(position); }
+            catch (SharpGen.Runtime.SharpGenException) { continue; }
+            var times = new List<long>(129);
+            for (int index = 0; index < 129; index++)
+            {
+                using var sample = Read(Video, token);
+                if (sample is null) break;
+                times.Add(sample.SampleTime);
+            }
+            times.Sort();
+            for (int i = 0; i + 1 < times.Count; i++)
+                if (times[i + 1] > times[i] && visited.Add(times[i]))
+                    intervals.Add(new RecordingFrameDuration(times[i + 1] - times[i], (int)TimeSpan.TicksPerSecond));
+        }
+        Seek(0);
+        return VideoFrameCadence.RepresentativeDuration(intervals, default, _nominalRate);
+    }
+
     internal IMFMediaType NativeType(int stream) => _reader.GetNativeMediaType(stream, 0);
+
+    internal uint AudioChannels(int stream)
+    {
+        using var type = NativeType(stream);
+        return type.GetUInt32(MediaTypeAttributeKeys.AudioNumChannels);
+    }
 
     internal void SelectVideo(bool compressed)
     {

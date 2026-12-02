@@ -116,35 +116,49 @@ public sealed class GIFEncoder : IDisposable
 
     private byte[] Encode(Int32Rect region)
     {
+        const int bins = 1 << 15;
+        var histogram = new PaletteTotals[bins];
+        for (int y = region.Y; y < region.Y + region.Height; y++)
+        {
+            int pixel = (y * _width + region.X) * 4;
+            for (int x = 0; x < region.Width; x++, pixel += 4)
+            {
+                int b = _pixels![pixel], g = _pixels[pixel + 1], r = _pixels[pixel + 2];
+                ref var color = ref histogram[ColorBin(r, g, b)];
+                color.Count++;
+                color.Red += r;
+                color.Green += g;
+                color.Blue += b;
+            }
+        }
+
         var root = new PaletteNode();
         var levels = new List<PaletteNode>[6];
         for (int i = 0; i < levels.Length; i++) levels[i] = [];
         int leaves = 0;
-        for (int y = region.Y; y < region.Y + region.Height; y++)
+        for (int bin = 0; bin < histogram.Length; bin++)
         {
-            int index = (y * _width + region.X) * 4;
-            for (int x = 0; x < region.Width; x++, index += 4)
+            ref var color = ref histogram[bin];
+            if (color.Count == 0) continue;
+            int r = (bin >> 10) << 3, g = (bin >> 5 & 31) << 3, b = (bin & 31) << 3;
+            var node = root;
+            for (int depth = 0; depth < levels.Length; depth++)
             {
-                int b = _pixels![index], g = _pixels[index + 1], r = _pixels[index + 2];
-                var node = root;
-                for (int depth = 0; depth < levels.Length; depth++)
+                node.Count += color.Count;
+                node.Red += color.Red;
+                node.Green += color.Green;
+                node.Blue += color.Blue;
+                if (depth == levels.Length - 1) break;
+                int branch = Branch(r, g, b, depth);
+                node.Children ??= new PaletteNode[8];
+                if (node.Children[branch] is null)
                 {
-                    node.Count++;
-                    node.Red += r;
-                    node.Green += g;
-                    node.Blue += b;
-                    if (depth == levels.Length - 1) break;
-                    int branch = Branch(r, g, b, depth);
-                    node.Children ??= new PaletteNode[8];
-                    if (node.Children[branch] is null)
-                    {
-                        var child = new PaletteNode();
-                        node.Children[branch] = child;
-                        levels[depth].Add(child);
-                        if (depth == levels.Length - 2) leaves++;
-                    }
-                    node = node.Children[branch];
+                    var child = new PaletteNode();
+                    node.Children[branch] = child;
+                    levels[depth].Add(child);
+                    if (depth == levels.Length - 2) leaves++;
                 }
+                node = node.Children[branch];
             }
         }
 
@@ -177,21 +191,29 @@ public sealed class GIFEncoder : IDisposable
         writer.Write(palette.ToArray());
         for (int i = palette.Count; i < 3 * (1 << bits); i++) writer.Write((byte)0);
 
+        var lookup = new byte[bins];
+        for (int bin = 0; bin < histogram.Length; bin++)
+        {
+            if (histogram[bin].Count == 0) continue;
+            int r = (bin >> 10) << 3, g = (bin >> 5 & 31) << 3, b = (bin & 31) << 3;
+            var node = root;
+            for (int depth = 0; node.Children is { } children; depth++)
+                node = children[Branch(r, g, b, depth)];
+            lookup[bin] = (byte)node.Index;
+        }
+
         var lzw = new Lzw(writer, Math.Max(2, bits));
         for (int y = region.Y; y < region.Y + region.Height; y++)
         {
-            int index = (y * _width + region.X) * 4;
-            for (int x = 0; x < region.Width; x++, index += 4)
-            {
-                var node = root;
-                for (int depth = 0; node.Children is { } children; depth++)
-                    node = children[Branch(_pixels![index + 2], _pixels[index + 1], _pixels[index], depth)];
-                lzw.Add(node.Index);
-            }
+            int pixel = (y * _width + region.X) * 4;
+            for (int x = 0; x < region.Width; x++, pixel += 4)
+                lzw.Add(lookup[ColorBin(_pixels![pixel + 2], _pixels[pixel + 1], _pixels[pixel])]);
         }
         lzw.Finish();
         return output.ToArray();
     }
+
+    private static int ColorBin(int r, int g, int b) => (r >> 3) << 10 | (g >> 3) << 5 | b >> 3;
 
     private static int Branch(int r, int g, int b, int depth)
     {
@@ -211,6 +233,12 @@ public sealed class GIFEncoder : IDisposable
         palette.Add((byte)(node.Red / node.Count));
         palette.Add((byte)(node.Green / node.Count));
         palette.Add((byte)(node.Blue / node.Count));
+    }
+
+    private struct PaletteTotals
+    {
+        public long Red, Green, Blue;
+        public int Count;
     }
 
     private sealed class PaletteNode

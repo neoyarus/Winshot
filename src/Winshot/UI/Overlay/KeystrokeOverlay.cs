@@ -65,7 +65,7 @@ public sealed class KeystrokeOverlay : Window
                     if (_hook is null) return;
                     OnKey?.Invoke((ushort)vk, modifiers & ~Caps, text);
                     if (Defaults.Bool("keystrokeShowAll") || (modifiers & (Ctrl | Alt | Win)) != 0)
-                        _view.Show(Combine(modifiers & ~Caps, text.ToUpperInvariant()));
+                        _view.Show(Combine(modifiers & ~Caps, text.Length == 1 ? text.ToUpperInvariant() : text));
                 });
             });
         }

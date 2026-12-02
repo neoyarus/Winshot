@@ -1,3 +1,4 @@
+using System.Windows.Interop;
 using Microsoft.Win32;
 
 namespace Winshot;
@@ -39,7 +40,7 @@ public sealed class RecordingEngine
     /// <summary>The selection is in global physical pixels.</summary>
     public void StartRecording(Rect rect, ScreenInfo screen, int? fpsOverride = null,
         IReadOnlyList<nint>? excludeWindowNumbers = null, bool editablePointer = false,
-        nint? cameraWindowID = null, string? appName = null)
+        nint? cameraWindowID = null, string? appName = null, IReadOnlyList<nint>? telemetryWindowNumbers = null)
     {
         _dispatcher.VerifyAccess();
         if (State != RecordingLifecycle.State.Idle) return;
@@ -49,13 +50,18 @@ public sealed class RecordingEngine
             var bounds = screen.PixelBounds;
             int fps = Defaults.Integer("recordingFPS");
             string template = Defaults.String(FilenameFormatter.RecordingUserDefaultsKey) ?? FilenameFormatter.DefaultRecordingTemplate;
+            var exclusions = excludeWindowNumbers ?? [];
+            var overlayHandles = telemetryWindowNumbers ?? FindPointerOverlayHandles(exclusions);
+            var chrome = exclusions.Where(window => !overlayHandles.Contains(window)).ToList();
+            if (cameraWindowID is nint camera && !chrome.Contains(camera)) chrome.Add(camera);
             config = new RecordingConfiguration(screen.HMonitor, rect, new Rect(bounds.X, bounds.Y, bounds.Width, bounds.Height),
                 1, fpsOverride ?? (fps is >= 1 and <= 120 ? fps : 30), Defaults.Bool("recordMicAudio"),
                 Defaults.Bool("recordSystemAudio"), Defaults.String("selectedMicDeviceUID"),
-                excludeWindowNumbers ?? [], TakeFilename(template, appName))
+                chrome, TakeFilename(template, appName))
             {
                 PointerRegion = rect, PointerScale = screen.Scale, HidesCursor = editablePointer,
-                OverlaysInTelemetry = editablePointer, CameraWindowID = cameraWindowID
+                OverlaysInTelemetry = editablePointer, CameraWindowID = cameraWindowID,
+                TelemetryWindows = overlayHandles
             };
         }
         catch (Exception ex)
@@ -64,6 +70,16 @@ public sealed class RecordingEngine
             return;
         }
         StartRecording(config);
+    }
+
+    private static IReadOnlyList<nint> FindPointerOverlayHandles(IReadOnlyList<nint> exclusions)
+    {
+        if (Application.Current is not { } app || exclusions.Count == 0) return [];
+        return app.Windows.OfType<Window>()
+            .Where(window => window is MouseHighlightOverlay or KeystrokeOverlay)
+            .Select(window => new WindowInteropHelper(window).Handle)
+            .Where(exclusions.Contains)
+            .ToArray();
     }
 
     public static string TakeFilename(string template, string? appName, DateTimeOffset? date = null) =>
@@ -78,7 +94,8 @@ public sealed class RecordingEngine
         _clock.Start(double.NaN);
         var take = new Take(id, CameraRecorder, OnCameraFinished);
         _take = take;
-        take.Setup = Prepare(configuration, take);
+        var snapshot = configuration.Snapshot();
+        take.Setup = _dispatcher.InvokeAsync(() => Prepare(snapshot, take)).Task.Unwrap();
     }
 
     private async Task Prepare(RecordingConfiguration configuration, Take take)
@@ -92,6 +109,7 @@ public sealed class RecordingEngine
                 token.ThrowIfCancellationRequested();
                 var store = take.Store = new RecordingSessionStore(configuration.Filename);
                 CheckDisk(store.DirectoryURL);
+                take.Power = new RecordingPowerRequest();
 
                 if (configuration.PointerRegion is Rect region)
                 {
@@ -102,6 +120,12 @@ public sealed class RecordingEngine
                             new Size(configuration.PixelWidth, configuration.PixelHeight), configuration.FrameRate,
                             DateTimeOffset.UtcNow, configuration.HidesCursor, configuration.OverlaysInTelemetry);
                         take.Telemetry = new CursorTelemetryRecorder(Path.Combine(store.DirectoryURL, Winshot.CursorTelemetry.Filename), region, header);
+                        take.Telemetry.OnFailure = () => _dispatcher.BeginInvoke(() =>
+                        {
+                            if (!_lifecycle.IsCurrent(take.ID)) return;
+                            if (take.Source is RecordingMonitorSource screenSource) screenSource.ShowCursor();
+                            foreach (var window in configuration.TelemetryWindows) SetExcluded(window, false);
+                        });
                         take.Telemetry.Start();
                     }
                     catch (Exception ex)
@@ -112,16 +136,23 @@ public sealed class RecordingEngine
                     }
                 }
 
+                if (take.Telemetry is null)
+                {
+                    configuration.HidesCursor = false;
+                    configuration.OverlaysInTelemetry = false;
+                }
+                foreach (var window in configuration.TelemetryWindows)
+                    SetExcluded(window, configuration.OverlaysInTelemetry);
+
                 foreach (var window in configuration.ExcludedWindows)
                 {
                     bool cameraWindow = window == configuration.CameraWindowID;
                     bool exclude = cameraWindow ? take.Camera is not null : true;
-                    if (exclude && !RecordingNative.SetWindowDisplayAffinity(window, 0x11))
-                        Log.Warn("A recording overlay could not be excluded from capture.");
+                    SetExcluded(window, exclude);
                 }
                 take.Camera?.Open(store.DirectoryURL);
                 if (take.Camera is { } camera && configuration.CameraWindowID is nint cameraID)
-                    camera.OnFailure = () => RecordingNative.SetWindowDisplayAffinity(cameraID, 0);
+                    camera.OnFailure = () => SetExcluded(cameraID, false);
                 token.ThrowIfCancellationRequested();
 
                 var source = take.Source = _sourceFactory(configuration);
@@ -131,7 +162,7 @@ public sealed class RecordingEngine
                     {
                         take.Telemetry?.MarkStart(time);
                         take.Camera?.MarkStart(time);
-                    }, source.Device, VideoQuality.High);
+                    }, source.Device, VideoQuality.High, fragmented: true);
 
                 if (configuration.Microphone)
                 {
@@ -142,6 +173,8 @@ public sealed class RecordingEngine
                     take.SystemAudio = await RecordingWasapiCapture.StartSystem(writer.HandleSystemAudioSample, ex => Fail(take, ex));
 
                 token.ThrowIfCancellationRequested();
+                if (source is RecordingMonitorSource gpuSource && writer.AcceptsGpuFrames)
+                    gpuSource.GpuFrame = writer.HandleGpuFrame;
                 source.Start((bgra, stride, time) => writer.HandleFrame(bgra, stride, time), ex => Fail(take, ex));
                 writer.CaptureDidStart();
                 take.Heartbeat = new Timer(_ => writer.HandleHeartbeat(SampleBufferTiming.Ticks(RecordingClock.Now)), null, 250, 250);
@@ -153,7 +186,11 @@ public sealed class RecordingEngine
             }, take.Cancel.Token);
 
             if (!_lifecycle.DidStart(take.ID)) return;
-            try { SystemEvents.PowerModeChanged += PowerModeChanged; }
+            try
+            {
+                SystemEvents.PowerModeChanged += PowerModeChanged;
+                take.WatchesPowerMode = true;
+            }
             catch (InvalidOperationException ex) { Log.Warn(ex.Message); }
             _clock.Start(RecordingClock.Now);
             if (take.Telemetry is { } telemetry) OnTelemetryStarted?.Invoke(telemetry);
@@ -201,9 +238,11 @@ public sealed class RecordingEngine
         if (_lifecycle.RequestStop() is null) return;
         _progress.Stop();
         take.Cancel.Cancel();
-        long now = SampleBufferTiming.Ticks(RecordingClock.Now);
-        take.Writer?.RequestStop(now);
-        _ = Finish(take, now);
+        double now = RecordingClock.Now;
+        long ticks = SampleBufferTiming.Ticks(now);
+        take.Writer?.RequestStop(ticks);
+        take.Camera?.RequestStop(now);
+        _ = Finish(take, ticks);
     }
 
     private async Task Finish(Take take, long stopTime)
@@ -211,7 +250,7 @@ public sealed class RecordingEngine
         // Yield even on a synchronous startup failure so Prepare is assigned before teardown.
         await Dispatcher.Yield();
         await take.Setup;
-        SystemEvents.PowerModeChanged -= PowerModeChanged;
+        if (take.WatchesPowerMode) SystemEvents.PowerModeChanged -= PowerModeChanged;
         if (take.Camera is not null)
         {
             try { take.CameraFinished?.Invoke(); }
@@ -233,6 +272,11 @@ public sealed class RecordingEngine
             Dispose(take.Disk);
             Dispose(take.Microphone);
             Dispose(take.SystemAudio);
+            if (take.Source is RecordingMonitorSource monitor)
+            {
+                try { monitor.StopCapture(); }
+                catch (Exception ex) { error ??= ex; }
+            }
             take.Telemetry?.Stop();
             if (take.Camera is not null) await take.Camera.Finish();
             if (take.Writer is { } writer)
@@ -243,6 +287,7 @@ public sealed class RecordingEngine
             }
             else error ??= new InvalidOperationException(L("Recording stopped before it started. Nothing was captured."));
             Dispose(take.Source);
+            Dispose(take.Power);
             if (take.Store is { } store)
             {
                 try { store.Update(error is null ? "complete" : "interrupted", error); }
@@ -275,6 +320,12 @@ public sealed class RecordingEngine
             Fail(take, new IOException(L("Recording stopped because Windows is going to sleep.")));
     }
 
+    private static void SetExcluded(nint window, bool exclude)
+    {
+        if (!RecordingNative.SetWindowDisplayAffinity(window, exclude ? 0x11u : 0u))
+            Log.Warn("A recording overlay could not change its capture exclusion.");
+    }
+
     private static void CheckDisk(string directory)
     {
         if (new DriveInfo(Path.GetPathRoot(Path.GetFullPath(directory))!).AvailableFreeSpace < 256L * 1024 * 1024)
@@ -291,10 +342,12 @@ public sealed class RecordingEngine
         public RecordingFrameSource? Source;
         public MP4WriterSession? Writer;
         public RecordingSessionStore? Store;
+        public RecordingPowerRequest? Power;
         public MicrophoneCapture? Microphone;
         public RecordingWasapiCapture? SystemAudio;
         public CursorTelemetryRecorder? Telemetry;
         public Timer? Heartbeat, Disk;
         public Exception? Error;
+        public bool WatchesPowerMode;
     }
 }

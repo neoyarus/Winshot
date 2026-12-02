@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Windows.Interop;
 
 namespace Winshot;
@@ -41,9 +43,14 @@ public sealed class CursorTelemetryRecorder
     private readonly Dictionary<nint, uint> _knownShapes = [];
     private FileStream? _writer;
     private Timer? _timer;
+    private RecordingInputHook? _mouseHook;
+    private readonly ConcurrentQueue<(double Time, Point Position, int Button, bool Down)> _clicks = new();
+    private readonly bool[] _buttons = new bool[3];
+    public Action? OnFailure { get; set; }
     private double _lastShape, _lastFlush;
     private uint _currentShape;
-    private bool _paused, _started;
+    private volatile bool _paused;
+    private bool _started;
 
     public string Url { get; }
 
@@ -72,7 +79,13 @@ public sealed class CursorTelemetryRecorder
     public void Start()
     {
         lock (_gate)
-            if (_writer is not null) _timer ??= new Timer(_ => Poll(), null, 0, 8);
+        {
+            if (_writer is null || _timer is not null) return;
+            ReadButtonState(_buttons);
+            try { _mouseHook = new RecordingInputHook(14, MouseEvent); }
+            catch (System.ComponentModel.Win32Exception ex) { Log.Debug($"Using cursor button polling: {ex.Message}"); }
+            _timer = new Timer(_ => Poll(), null, 0, 8);
+        }
     }
 
     public void MarkStart(double hostTime)
@@ -104,14 +117,16 @@ public sealed class CursorTelemetryRecorder
         {
             if (!_paused || _writer is null) return;
             _paused = false;
+            _clicks.Clear();
+            ReadButtonState(_buttons);
             Append(new CursorTelemetry.Event.Resume(HostNow(), pausedDuration));
         }
     }
 
-    public void RecordKey(bool down, ushort keyCode, uint modifiers, string characters)
+    public void RecordKey(bool down, ushort keyCode, uint modifiers, string? characters)
     {
         lock (_gate)
-            if (!_paused) Append(new CursorTelemetry.Event.Key(HostNow(), down, keyCode, modifiers, characters));
+            if (!_paused) Append(new CursorTelemetry.Event.Key(HostNow(), down, keyCode, modifiers, characters ?? ""));
     }
 
     public void Stop()
@@ -127,8 +142,14 @@ public sealed class CursorTelemetryRecorder
             if (_paused || _writer is null) return;
             double now = HostNow();
             var (x, y) = Normalized(ScreenInfo.CursorGlobalPixel, _region.Location, _region.Size);
-            Span<bool> buttons = stackalloc bool[] { RecordingNative.IsKeyDown(1), RecordingNative.IsKeyDown(2), RecordingNative.IsKeyDown(4) };
-            foreach (var entry in _sampler.Sample(now, x, y, buttons)) Append(entry);
+            if (_mouseHook is null) ReadButtonState(_buttons);
+            while (_clicks.TryDequeue(out var click))
+            {
+                _buttons[click.Button] = click.Down;
+                var location = Normalized(click.Position, _region.Location, _region.Size);
+                foreach (var entry in _sampler.Sample(click.Time, location.X, location.Y, _buttons)) Append(entry);
+            }
+            foreach (var entry in _sampler.Sample(now, x, y, _buttons)) Append(entry);
             if (now - _lastShape >= 1d / 15)
             {
                 _lastShape = now;
@@ -144,6 +165,7 @@ public sealed class CursorTelemetryRecorder
         {
             Log.Warn($"Pointer recording stopped: {ex.Message}");
             Close();
+            OnFailure?.Invoke();
         }
         finally { Monitor.Exit(_gate); }
     }
@@ -156,6 +178,7 @@ public sealed class CursorTelemetryRecorder
         {
             Log.Warn($"Pointer recording stopped: {ex.Message}");
             Close();
+            OnFailure?.Invoke();
         }
     }
 
@@ -191,8 +214,27 @@ public sealed class CursorTelemetryRecorder
         Append(new CursorTelemetry.Event.ShapeEvent(now, id));
     }
 
+    private void MouseEvent(uint message, nint data)
+    {
+        if (_paused) return;
+        int button = message switch { 0x0201 or 0x0202 => 0, 0x0204 or 0x0205 => 1, 0x0207 or 0x0208 => 2, _ => -1 };
+        if (button < 0 || _clicks.Count >= 512) return;
+        var position = new Point(Marshal.ReadInt32(data), Marshal.ReadInt32(data, 4));
+        _clicks.Enqueue((HostNow(), position, button, message is 0x0201 or 0x0204 or 0x0207));
+    }
+
+    private static void ReadButtonState(bool[] buttons)
+    {
+        buttons[0] = RecordingNative.IsKeyDown(1);
+        buttons[1] = RecordingNative.IsKeyDown(2);
+        buttons[2] = RecordingNative.IsKeyDown(4);
+    }
+
     private void Close()
     {
+        _mouseHook?.Dispose();
+        _mouseHook = null;
+        _clicks.Clear();
         _timer?.Dispose();
         _timer = null;
         var writer = _writer;

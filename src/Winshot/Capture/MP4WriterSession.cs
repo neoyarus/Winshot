@@ -13,9 +13,11 @@ public sealed class MP4WriterSession : IDisposable
     private readonly RecordingMediaFoundation _media = new();
     private readonly IMFSinkWriter _writer;
     private readonly IMFDXGIDeviceManager? _manager;
-    private readonly ID3D11Device? _device;
+    private RecordingVideoProcessor? _processor;
+    private ID3D11Texture2D? _gpuFrame;
     private readonly int _width, _height, _video, _system = -1, _mic = -1;
     private readonly long _interval;
+    private readonly OfflineAudioTrack[] _offlineAudio;
     private readonly string _url;
     private readonly RecordingFrameDuration _cadence;
     private readonly Action<Exception>? _onFailure;
@@ -28,21 +30,30 @@ public sealed class MP4WriterSession : IDisposable
     private long? _startupDeadline;
     private bool _disposed, _finished, _hasMic;
     private Exception? _failure;
+    private System.Runtime.ExceptionServices.ExceptionDispatchInfo? _finishFailure;
     public int FrameCount { get; private set; }
 
     public static MP4WriterSession Make(string url, int width, int height, int fps,
         bool recordSystemAudio = false, bool recordMicAudio = false, Action<Exception>? onFailure = null,
         Action<double>? onSessionStart = null, ID3D11Device? device = null, VideoQuality quality = VideoQuality.Medium,
         bool useHostOrigin = true, int? bitrate = null, VideoCodec codec = VideoCodec.H264,
-        RecordingFrameDuration? cadence = null) =>
+        RecordingFrameDuration? cadence = null, bool fragmented = false, IReadOnlyList<int>? offlineAudioChannels = null,
+        int rotationDegrees = 0) =>
         new(url, width, height, fps, recordSystemAudio, recordMicAudio, onFailure, onSessionStart, device, quality,
-            useHostOrigin, bitrate, codec, cadence);
+            useHostOrigin, bitrate, codec, cadence, fragmented, offlineAudioChannels, rotationDegrees);
 
     private MP4WriterSession(string url, int width, int height, int fps, bool system, bool mic,
         Action<Exception>? onFailure, Action<double>? onSessionStart, ID3D11Device? device,
-        VideoQuality quality, bool useHostOrigin, int? bitrate, VideoCodec codec, RecordingFrameDuration? cadence)
+        VideoQuality quality, bool useHostOrigin, int? bitrate, VideoCodec codec, RecordingFrameDuration? cadence, bool fragmented, IReadOnlyList<int>? offlineAudioChannels,
+        int rotationDegrees)
     {
         _url = url;
+        _offlineAudio = (offlineAudioChannels ?? []).Select(channels => new OfflineAudioTrack(channels)).ToArray();
+        if (_offlineAudio.Any(track => track.Channels is not (1 or 2)) || (useHostOrigin && _offlineAudio.Length != 0))
+        {
+            _media.Dispose();
+            throw new ArgumentException(L("The recording's audio tracks or mix volumes are invalid."));
+        }
         _width = width;
         _height = height;
         var duration = _cadence = cadence ?? new RecordingFrameDuration(1, fps);
@@ -63,8 +74,9 @@ public sealed class MP4WriterSession : IDisposable
                 try
                 {
                     _manager = CreateManager(device);
-                    (_writer, _video, _system, _mic) = CreateWriter(url, width, height, fps, system, mic, quality, bitrate, codec, duration, _manager);
-                    _device = device;
+                    (_writer, _video, _system, _mic) = CreateWriter(url, width, height, fps, system, mic, quality, bitrate, codec, duration, _manager, fragmented, _offlineAudio, rotationDegrees);
+                    try { _processor = new RecordingVideoProcessor(device, width, height, fps); }
+                    catch (Exception ex) { Log.Debug($"D3D11 video processing unavailable: {ex.Message}"); }
                     return;
                 }
                 catch (Exception ex)
@@ -74,7 +86,7 @@ public sealed class MP4WriterSession : IDisposable
                     _manager = null;
                 }
             }
-            (_writer, _video, _system, _mic) = CreateWriter(url, width, height, fps, system, mic, quality, bitrate, codec, duration, null);
+            (_writer, _video, _system, _mic) = CreateWriter(url, width, height, fps, system, mic, quality, bitrate, codec, duration, null, fragmented, _offlineAudio, rotationDegrees);
         }
         catch
         {
@@ -92,9 +104,14 @@ public sealed class MP4WriterSession : IDisposable
 
     private static (IMFSinkWriter Writer, int Video, int System, int Mic) CreateWriter(string url, int width,
         int height, int fps, bool system, bool mic, VideoQuality quality, int? bitrate, VideoCodec codec,
-        RecordingFrameDuration cadence, IMFDXGIDeviceManager? manager)
+        RecordingFrameDuration cadence, IMFDXGIDeviceManager? manager, bool fragmented, OfflineAudioTrack[] offlineAudio, int rotationDegrees)
     {
-        using var attributes = MFCreateAttributes(6);
+        using var attributes = MFCreateAttributes(9);
+        if (fragmented)
+        {
+            attributes.Set(TranscodeAttributeKeys.TranscodeContainertype, TranscodeContainerTypeGuids.Fmpeg4);
+            attributes.Set(new Guid("a30b570c-8efd-45e8-94fe-27c84b5bdff6"), 10UL * TimeSpan.TicksPerSecond);
+        }
         attributes.Set(SinkWriterAttributeKeys.LowLatency, 1u);
         attributes.Set(SinkWriterAttributeKeys.ReadwriteEnableHardwareTransforms, manager is null ? 0u : 1u);
         attributes.Set(SinkWriterAttributeKeys.DisableThrottling, 1u);
@@ -108,16 +125,24 @@ public sealed class MP4WriterSession : IDisposable
         try
         {
             using var output = VideoType(width, height, cadence, codec == VideoCodec.Hevc ? VideoFormatGuids.Hevc : VideoFormatGuids.H264);
+            if (rotationDegrees is 90 or 180 or 270) output.Set(MediaTypeAttributeKeys.VideoRotation, (uint)rotationDegrees);
             output.Set(MediaTypeAttributeKeys.AvgBitrate, (uint)(bitrate ?? VideoEncodingSettings.Bitrate(width, height, fps, codec, quality)));
             if (codec == VideoCodec.H264)
-                output.Set(MediaTypeAttributeKeys.Mpeg2Profile, quality == VideoQuality.Low ? 77u : 100u);
+                output.Set(MediaTypeAttributeKeys.Mpeg2Profile, quality.H264Profile());
             int video = writer.AddStream(output);
             using var input = VideoType(width, height, cadence, VideoFormatGuids.NV12);
             input.Set(MediaTypeAttributeKeys.DefaultStride, (uint)width);
-            writer.SetInputMediaType(video, input, null);
-            // The microphone is the primary track when both sources are enabled.
+            using var encoder = MFCreateAttributes(3);
+            encoder.Set(new Guid("95f31b26-95a4-41aa-9303-246a7fc6eef1"), (uint)Math.Max(fps, 1));
+            encoder.Set(new Guid("8d390aac-dc5c-4200-b57f-814d04babab2"), 0u);
+            if (codec == VideoCodec.H264)
+                encoder.Set(new Guid("ee6cad62-d305-4248-a50e-e1b255f7caf8"), 1u);
+            writer.SetInputMediaType(video, input, encoder);
+            // The MP4 stores the microphone first so it is the main audio track.
             int micStream = mic ? AddAudio(writer, 1) : -1;
             int systemStream = system ? AddAudio(writer, 2) : -1;
+            foreach (var track in offlineAudio)
+                track.Index = AddAudio(writer, track.Channels, highBitrate: false);
             writer.BeginWriting();
             return (writer, video, systemStream, micStream);
         }
@@ -142,7 +167,7 @@ public sealed class MP4WriterSession : IDisposable
 
     private static ulong Pack(uint high, uint low) => (ulong)high << 32 | low;
 
-    internal static IMFMediaType AudioType(Guid subtype, int channels = 2)
+    internal static IMFMediaType AudioType(Guid subtype, int channels = 2, bool highBitrate = true)
     {
         var type = MFCreateMediaType();
         type.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
@@ -151,7 +176,7 @@ public sealed class MP4WriterSession : IDisposable
         type.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, 48000u);
         type.Set(MediaTypeAttributeKeys.AudioBitsPerSample, 16u);
         bool pcm = subtype == AudioFormatGuids.Pcm;
-        type.Set(MediaTypeAttributeKeys.AudioAvgBytesPerSecond, pcm ? (uint)(96000 * channels) : channels == 1 ? 16000u : 24000u);
+        type.Set(MediaTypeAttributeKeys.AudioAvgBytesPerSecond, pcm ? (uint)(96000 * channels) : channels == 1 || !highBitrate ? 16000u : 24000u);
         type.Set(MediaTypeAttributeKeys.AudioBlockAlignment, pcm ? (uint)(2 * channels) : 1u);
         if (!pcm)
         {
@@ -161,9 +186,9 @@ public sealed class MP4WriterSession : IDisposable
         return type;
     }
 
-    private static int AddAudio(IMFSinkWriter writer, int channels)
+    private static int AddAudio(IMFSinkWriter writer, int channels, bool highBitrate = true)
     {
-        using var output = AudioType(AudioFormatGuids.Aac, channels);
+        using var output = AudioType(AudioFormatGuids.Aac, channels, highBitrate);
         using var input = AudioType(AudioFormatGuids.Pcm, channels);
         int stream = writer.AddStream(output);
         writer.SetInputMediaType(stream, input, null);
@@ -175,29 +200,21 @@ public sealed class MP4WriterSession : IDisposable
         lock (_gate) _startupDeadline = SampleBufferTiming.Ticks(RecordingClock.Now + 10);
     }
 
+    internal bool AcceptsGpuFrames => _processor is not null;
+    private bool HasPendingVideo => _gpuFrame is not null || _frame is not null;
+
     public bool HandleFrame(ReadOnlySpan<byte> bgra, int stride, long presentationTime)
     {
         lock (_gate)
         {
-            if (!CanAccept || presentationTime < _pauseBoundary ||
-                !RecordingSampleValidation.IsCompleteFrame(_width, _height, stride, bgra.Length)) return false;
+            if (!CanAccept || !RecordingSampleValidation.IsCompleteFrame(_width, _height, stride, bgra.Length)) return false;
             try
             {
-                if (_origin is null)
-                {
-                    _origin = presentationTime;
-                    _onSessionStart?.Invoke(TimeSpan.FromTicks(presentationTime).TotalSeconds);
-                    DrainPreroll(_systemPreroll, false);
-                    DrainPreroll(_micPreroll, true);
-                }
-
-                var time = MediaTime(presentationTime);
-                if (time <= _lastSourceVideo) return false;
-                _lastSourceVideo = time;
-                if (_lastVideo >= 0) time = Math.Max(time, _lastVideo + 167);
-                if (_frame is not null) WriteVideo(time - _lastVideo);
+                if (BeginFrame(presentationTime) is not long time) return false;
                 _frame ??= new byte[checked(_width * _height * 3 / 2)];
                 ConvertToNv12(bgra, stride, _frame, _width, _height);
+                _gpuFrame?.Dispose();
+                _gpuFrame = null;
                 _lastVideo = time;
                 MaintainSparseAudio(time);
                 return true;
@@ -206,12 +223,66 @@ public sealed class MP4WriterSession : IDisposable
         }
     }
 
+    // Return false only when the GPU converter is unavailable and the caller
+    // should retry this frame through the CPU path.
+    internal bool HandleGpuFrame(ID3D11Texture2D texture, long presentationTime)
+    {
+        lock (_gate)
+        {
+            if (_processor is null) return false;
+            if (!CanAccept || presentationTime < _pauseBoundary) return true;
+
+            ID3D11Texture2D converted;
+            try { converted = _processor.Convert(texture); }
+            catch (Exception ex)
+            {
+                Log.Warn($"Using CPU video conversion: {ex.Message}");
+                _processor.Dispose();
+                _processor = null;
+                return false;
+            }
+
+            try
+            {
+                if (BeginFrame(presentationTime) is not long time) return true;
+                _gpuFrame?.Dispose();
+                _gpuFrame = converted;
+                _lastVideo = time;
+                MaintainSparseAudio(time);
+                return true;
+            }
+            catch (Exception ex) { Fail(ex); return true; }
+            finally
+            {
+                if (!ReferenceEquals(_gpuFrame, converted)) converted.Dispose();
+            }
+        }
+    }
+
+    private long? BeginFrame(long presentationTime)
+    {
+        if (presentationTime < _pauseBoundary) return null;
+        if (_origin is null)
+        {
+            _origin = presentationTime;
+            _onSessionStart?.Invoke(TimeSpan.FromTicks(presentationTime).TotalSeconds);
+            DrainPreroll(_systemPreroll, false);
+            DrainPreroll(_micPreroll, true);
+        }
+        long time = MediaTime(presentationTime);
+        if (time <= _lastSourceVideo) return null;
+        _lastSourceVideo = time;
+        if (_lastVideo >= 0) time = Math.Max(time, _lastVideo + 167);
+        if (HasPendingVideo) WriteVideo(time - _lastVideo);
+        return time;
+    }
+
     public bool HandleHeartbeat(long atSourceTime)
     {
         lock (_gate)
         {
             if (!CanAccept) return false;
-            if (_frame is null)
+            if (!HasPendingVideo)
             {
                 if (_startupDeadline is long deadline && atSourceTime >= deadline)
                     Fail(new InvalidOperationException(L("No video frames were captured.")));
@@ -231,6 +302,30 @@ public sealed class MP4WriterSession : IDisposable
         }
     }
 
+    internal void HandleOfflineAudioSample(int index, RecordingAudioSample source)
+    {
+        lock (_gate)
+        {
+            if (!CanAccept || !RecordingSampleValidation.IsValidAudio(source)) return;
+            var track = _offlineAudio[index];
+            if (source.Channels != track.Channels || source.SampleRate != 48000)
+            {
+                Fail(new InvalidDataException(L("The recording audio format changed unexpectedly.")));
+                return;
+            }
+            try
+            {
+                if (source.PresentationTime + 1 == track.End) source = source with { PresentationTime = track.End };
+                if (RecordingSampleValidation.Audio(source, track.End) is not { } audio) return;
+                if (audio.PresentationTime - track.End > 2000)
+                    _writer.SendStreamTick(track.Index, audio.PresentationTime);
+                WriteBytes(track.Index, audio.Data, audio.PresentationTime, audio.Duration);
+                track.End = audio.End;
+            }
+            catch (Exception ex) { Fail(ex); }
+        }
+    }
+
     public void HandleSystemAudioSample(RecordingAudioSample sample) => HandleAudio(sample, false);
     public void HandleMicSample(RecordingAudioSample sample) => HandleAudio(sample, true);
 
@@ -238,8 +333,12 @@ public sealed class MP4WriterSession : IDisposable
     {
         lock (_gate)
         {
-            if (!CanAccept || (mic ? _mic : _system) < 0 || sample.SampleRate != 48000 || sample.Channels != (mic ? 1 : 2) ||
-                !RecordingSampleValidation.IsValidAudio(sample)) return;
+            if (!CanAccept || (mic ? _mic : _system) < 0 || !RecordingSampleValidation.IsValidAudio(sample)) return;
+            if (sample.SampleRate != 48000 || sample.Channels != (mic ? 1 : 2))
+            {
+                Fail(new InvalidDataException(L("The recording audio format changed unexpectedly.")));
+                return;
+            }
             try
             {
                 if (_origin is null)
@@ -267,6 +366,7 @@ public sealed class MP4WriterSession : IDisposable
     {
         ref long boundary = ref (mic ? ref _micEnd : ref _systemEnd);
         long start = Math.Max(_origin!.Value + _offset + boundary, _pauseBoundary);
+        if (source.PresentationTime + 1 == start) source = source with { PresentationTime = start };
         if (RecordingSampleValidation.Audio(source, start) is not { } sample) return;
         long time = MediaTime(sample.PresentationTime);
         int stream = mic ? _mic : _system;
@@ -318,10 +418,11 @@ public sealed class MP4WriterSession : IDisposable
         lock (_gate)
         {
             if (_finished) return;
+            _finishFailure?.Throw();
             if (_disposed) throw new ObjectDisposedException(nameof(MP4WriterSession));
             try
             {
-                if (_frame is null)
+                if (!HasPendingVideo)
                     throw _failure ?? new InvalidOperationException(L("No video frames were captured."));
                 var end = _stopAt is long stop ? MediaTime(stop) : _lastVideo + _interval;
                 end = Math.Max(end, Math.Max(_systemEnd, _micEnd));
@@ -329,8 +430,15 @@ public sealed class MP4WriterSession : IDisposable
                 WriteVideo(end - _lastVideo);
                 if (_system >= 0) MaintainSparseAudio(end);
                 if (_mic >= 0 && !_hasMic) _writer.SendStreamTick(_mic, 0);
+                foreach (var track in _offlineAudio)
+                    if (track.End == 0) _writer.SendStreamTick(track.Index, 0);
                 _writer.Finalize();
                 _finished = true;
+            }
+            catch (Exception ex)
+            {
+                _finishFailure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+                throw;
             }
             finally { Dispose(); }
             try { VideoFrameCadence.WriteDeclaredDuration(_url, _cadence); }
@@ -350,17 +458,23 @@ public sealed class MP4WriterSession : IDisposable
 
     private void WriteVideo(long duration)
     {
-        if (_device is null) WriteBytes(_video, _frame!, _lastVideo, duration);
-        else
+        // Bound a single sample even when the clock jumps between heartbeats.
+        const long maximum = 60 * TimeSpan.TicksPerSecond;
+        long time = _lastVideo;
+        while (duration > 0)
         {
-            using var texture = _device.CreateTexture2D(new Texture2DDescription(Format.NV12, (uint)_width, (uint)_height, 1, 1));
-            using var context = _device.ImmediateContext;
-            context.UpdateSubresource(_frame!, texture, 0, (uint)_width, 0);
-            using var buffer = MFCreateDXGISurfaceBuffer(typeof(ID3D11Texture2D).GUID, texture, 0, false);
-            buffer.CurrentLength = _frame!.Length;
-            WriteSample(_video, buffer, _lastVideo, duration);
+            long slice = Math.Min(duration, maximum);
+            if (_gpuFrame is not { } texture) WriteBytes(_video, _frame!, time, slice);
+            else
+            {
+                using var buffer = MFCreateDXGISurfaceBuffer(typeof(ID3D11Texture2D).GUID, texture, 0, false);
+                buffer.CurrentLength = checked(_width * _height * 3 / 2);
+                WriteSample(_video, buffer, time, slice);
+            }
+            FrameCount++;
+            time += slice;
+            duration -= slice;
         }
-        FrameCount++;
     }
 
     private unsafe void WriteBytes(int stream, byte[] data, long time, long duration)
@@ -410,6 +524,13 @@ public sealed class MP4WriterSession : IDisposable
     private static byte Luma(ReadOnlySpan<byte> row, int p) =>
         (byte)(16 + ((16 * row[p] + 157 * row[p + 1] + 47 * row[p + 2] + 128) >> 8));
 
+    private sealed class OfflineAudioTrack(int channels)
+    {
+        public int Channels { get; } = channels;
+        public int Index;
+        public long End;
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -418,6 +539,8 @@ public sealed class MP4WriterSession : IDisposable
             _disposed = true;
             _writer.Dispose();
             _manager?.Dispose();
+            _gpuFrame?.Dispose();
+            _processor?.Dispose();
             _media.Dispose();
             _frame = null;
             _systemPreroll.RemoveAll();

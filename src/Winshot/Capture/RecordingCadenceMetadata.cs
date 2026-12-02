@@ -5,30 +5,64 @@ namespace Winshot;
 
 public static partial class VideoFrameCadence
 {
-    // QuickTime's software user-data atom carries the same value as the Mac writer.
-    private const uint Moov = 0x6d6f6f76, Udta = 0x75647461, Software = 0xa9737772;
+    // QuickTime's software user-data item carries the Mac writer's value.
+    private const uint Moov = 0x6d6f6f76, Udta = 0x75647461, Software = 0xa9737772, Mfra = 0x6d667261;
 
     public static RecordingFrameDuration? ReadDeclaredDuration(string url)
     {
-        using var file = File.OpenRead(url);
+        using var file = new FileStream(url, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        foreach (var atom in Atoms(file, 0, file.Length))
+        {
+            if (atom.Type == Udta && ReadUserData(file, atom) is { } fragmentCadence) return fragmentCadence;
+            if (atom.Type != Moov) continue;
+            foreach (var user in Atoms(file, atom.Payload, atom.End))
+                if (user.Type == Udta && ReadUserData(file, user) is { } cadence) return cadence;
+        }
+        return null;
+    }
+
+    internal static long ReadMovieDuration(string url)
+    {
+        using var file = new FileStream(url, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         foreach (var movie in Atoms(file, 0, file.Length))
         {
             if (movie.Type != Moov) continue;
-            foreach (var user in Atoms(file, movie.Payload, movie.End))
+            foreach (var header in Atoms(file, movie.Payload, movie.End))
             {
-                if (user.Type != Udta) continue;
-                foreach (var item in Atoms(file, user.Payload, user.End))
-                {
-                    int length = (int)Math.Min(100L, item.End - item.Payload);
-                    if (item.Type != Software || length is < 4 or >= 100) continue;
-                    byte[] value = new byte[length];
-                    file.Position = item.Payload;
-                    file.ReadExactly(value);
-                    int size = BinaryPrimitives.ReadUInt16BigEndian(value);
-                    if (size > length - 4) continue;
-                    if (DeclaredDuration([Encoding.UTF8.GetString(value, 4, size)]) is { } cadence) return cadence;
-                }
+                if (header.Type != 0x6d766864 || header.End - header.Payload < 20) continue;
+                file.Position = header.Payload;
+                int version = file.ReadByte();
+                if (version is not (0 or 1)) return 0;
+                int prefix = version == 1 ? 20 : 12;
+                int length = version == 1 ? 12 : 8;
+                if (header.End - header.Payload < prefix + length) return 0;
+                file.Position = header.Payload + prefix;
+                var data = new byte[length];
+                file.ReadExactly(data);
+                uint scale = BinaryPrimitives.ReadUInt32BigEndian(data);
+                ulong duration = version == 1
+                    ? BinaryPrimitives.ReadUInt64BigEndian(data.AsSpan(4))
+                    : BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(4));
+                if (scale == 0 || duration == uint.MaxValue || duration == ulong.MaxValue) return 0;
+                double ticks = duration * (double)TimeSpan.TicksPerSecond / scale;
+                return ticks < long.MaxValue ? (long)Math.Round(ticks) : 0;
             }
+        }
+        return 0;
+    }
+
+    private static RecordingFrameDuration? ReadUserData(FileStream file, Atom user)
+    {
+        foreach (var item in Atoms(file, user.Payload, user.End))
+        {
+            long length = item.End - item.Payload;
+            if (item.Type != Software || length is < 4 or > 100) continue;
+            byte[] value = new byte[(int)length];
+            file.Position = item.Payload;
+            file.ReadExactly(value);
+            int size = BinaryPrimitives.ReadUInt16BigEndian(value);
+            if (size > length - 4) continue;
+            if (DeclaredDuration([Encoding.UTF8.GetString(value, 4, size)]) is { } cadence) return cadence;
         }
         return null;
     }
@@ -37,8 +71,9 @@ public static partial class VideoFrameCadence
     {
         if (Metadata(duration) is not { } text) return;
         using var file = new FileStream(url, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
-        var movie = Atoms(file, 0, file.Length).FirstOrDefault(atom => atom.Type == Moov && atom.End == file.Length);
-        if (movie.Type != Moov) return;
+        long originalLength = file.Length;
+        var tail = Atoms(file, 0, originalLength).LastOrDefault();
+        if (tail.Type == 0 || tail.End != originalLength) return;
         var value = Encoding.UTF8.GetBytes(text);
         var entry = new byte[20 + value.Length];
         BinaryPrimitives.WriteUInt32BigEndian(entry, (uint)entry.Length);
@@ -47,27 +82,47 @@ public static partial class VideoFrameCadence
         BinaryPrimitives.WriteUInt32BigEndian(entry.AsSpan(12), Software);
         BinaryPrimitives.WriteUInt16BigEndian(entry.AsSpan(16), (ushort)value.Length);
         value.CopyTo(entry, 20);
-        if (movie.Payload - movie.Start != 8 || movie.End - movie.Start + entry.Length > uint.MaxValue) return;
+
+        // A tail moov can grow in place. For fast-start or fragmented MP4s,
+        // keep every audio/video offset intact by writing an outer udta box.
+        bool growMovie = tail.Type == Moov && tail.Payload - tail.Start == 8 &&
+            originalLength - tail.Start + entry.Length <= uint.MaxValue;
+        long writeAt = originalLength;
+        byte[] footer = [];
+        if (tail.Type == Mfra)
+        {
+            // The fragment random-access index remains at EOF, with its
+            // absolute offsets still pointing to the original fragments.
+            long length = tail.End - tail.Start;
+            if (length > 8 * 1024 * 1024) return;
+            writeAt = tail.Start;
+            footer = new byte[(int)length];
+            file.Position = writeAt;
+            file.ReadExactly(footer);
+        }
 
         try
         {
-            file.Position = movie.End;
+            file.Position = writeAt;
             file.Write(entry);
+            file.Write(footer);
             file.Flush(true);
-            SetSize(movie.End - movie.Start + entry.Length);
+            if (growMovie) SetMovieSize(originalLength - tail.Start + entry.Length);
         }
         catch
         {
-            file.SetLength(movie.End);
-            SetSize(movie.End - movie.Start);
+            file.Position = writeAt;
+            file.Write(footer);
+            file.SetLength(originalLength);
+            if (growMovie) SetMovieSize(originalLength - tail.Start);
             throw;
         }
 
-        void SetSize(long size)
+        void SetMovieSize(long size)
         {
             Span<byte> bytes = stackalloc byte[4];
             BinaryPrimitives.WriteUInt32BigEndian(bytes, (uint)size);
-            file.Position = movie.Start;
+            file.Position = tail.Start;
             file.Write(bytes);
             file.Flush(true);
         }
