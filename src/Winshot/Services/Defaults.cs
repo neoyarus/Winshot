@@ -78,7 +78,7 @@ public static class Defaults
         {
             if (!_store.TryGetPropertyValue(key, out var n) || n is not JsonValue v) return false;
             if (v.TryGetValue<bool>(out var b)) return b;
-            if (v.TryGetValue<double>(out var d)) return d != 0;
+            if (TryNumber(v, out var d)) return d != 0;
             if (v.TryGetValue<string>(out var s))
                 return s.Equals("true", StringComparison.OrdinalIgnoreCase) || s.Equals("yes", StringComparison.OrdinalIgnoreCase) || s == "1";
             return false;
@@ -96,8 +96,7 @@ public static class Defaults
         lock (Lock)
         {
             if (!_store.TryGetPropertyValue(key, out var n) || n is not JsonValue v) return 0;
-            if (v.TryGetValue<long>(out var l)) return l;
-            if (v.TryGetValue<double>(out var d)) return double.IsFinite(d) ? (long)d : 0;
+            if (TryNumber(v, out var d)) return double.IsFinite(d) ? (long)Math.Truncate(d) : 0;
             if (v.TryGetValue<bool>(out var b)) return b ? 1 : 0;
             if (v.TryGetValue<string>(out var s) && long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var p)) return p;
             return 0;
@@ -109,7 +108,7 @@ public static class Defaults
         lock (Lock)
         {
             if (!_store.TryGetPropertyValue(key, out var n) || n is not JsonValue v) return 0;
-            if (v.TryGetValue<double>(out var d)) return d;
+            if (TryNumber(v, out var d)) return d;
             if (v.TryGetValue<bool>(out var b)) return b ? 1 : 0;
             if (v.TryGetValue<string>(out var s) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var p)) return p;
             return 0;
@@ -125,7 +124,7 @@ public static class Defaults
         {
             if (!_store.TryGetPropertyValue(key, out var n) || n is not JsonValue v) return null;
             if (v.TryGetValue<string>(out var s)) return s;
-            if (v.TryGetValue<double>(out var d)) return d.ToString(CultureInfo.InvariantCulture);
+            if (TryNumber(v, out var d)) return d.ToString(CultureInfo.InvariantCulture);
             if (v.TryGetValue<bool>(out var b)) return b ? "1" : "0";
             return null;
         }
@@ -156,7 +155,7 @@ public static class Defaults
             var list = new List<int>(a.Count);
             foreach (var item in a)
             {
-                if (item is JsonValue v && v.TryGetValue<double>(out var d)) list.Add((int)d);
+                if (item is JsonValue v && TryNumber(v, out var d)) list.Add((int)d);
                 else return null;
             }
             return list;
@@ -171,7 +170,7 @@ public static class Defaults
             var list = new List<double>(a.Count);
             foreach (var item in a)
             {
-                if (item is JsonValue v && v.TryGetValue<double>(out var d)) list.Add(d);
+                if (item is JsonValue v && TryNumber(v, out var d)) list.Add(d);
                 else return null;
             }
             return list;
@@ -304,6 +303,27 @@ public static class Defaults
         }
     }
 
+    /// <summary>
+    /// Reads any numeric JsonValue. Values parsed from disk are JsonElement-backed, but values set in this
+    /// session are typed (JsonValue of int, long, ...) and only answer TryGetValue for their own type.
+    /// </summary>
+    internal static bool TryNumber(JsonValue v, out double value)
+    {
+        if (v.TryGetValue<double>(out value)) return true;
+        if (v.TryGetValue<int>(out var i)) { value = i; return true; }
+        if (v.TryGetValue<long>(out var l)) { value = l; return true; }
+        if (v.TryGetValue<float>(out var f)) { value = f; return true; }
+        if (v.TryGetValue<decimal>(out var m)) { value = (double)m; return true; }
+        if (v.TryGetValue<uint>(out var ui)) { value = ui; return true; }
+        if (v.TryGetValue<ulong>(out var ul)) { value = ul; return true; }
+        if (v.TryGetValue<short>(out var sh)) { value = sh; return true; }
+        if (v.TryGetValue<byte>(out var by)) { value = by; return true; }
+        if (v.GetValueKind() == JsonValueKind.Number &&
+            double.TryParse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out value)) return true;
+        value = 0;
+        return false;
+    }
+
     private static object? ToClr(JsonNode n)
     {
         switch (n)
@@ -311,7 +331,8 @@ public static class Defaults
             case JsonValue v:
                 if (v.TryGetValue<bool>(out var b)) return b;
                 if (v.TryGetValue<long>(out var l)) return l;
-                if (v.TryGetValue<double>(out var d)) return d;
+                if (v.TryGetValue<int>(out var i)) return (long)i;
+                if (TryNumber(v, out var d)) return d;
                 if (v.TryGetValue<string>(out var s)) return s;
                 return v.ToJsonString();
             case JsonArray a:

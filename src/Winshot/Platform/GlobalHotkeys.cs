@@ -22,7 +22,11 @@ public static class GlobalHotkeys
     private static int _nextId = 0x5000;
     private static bool _hooked;
 
-    /// <summary>Registers a hotkey; returns an id (> 0) or 0 when another app already owns the combination.</summary>
+    /// <summary>
+    /// Registers a hotkey; returns an id (&gt; 0) or 0 when another app already owns the combination.
+    /// Win-key chords that Windows reserves for itself (Win+Shift+S, Win+Shift+R, ...) are claimed through
+    /// <see cref="LowLevelHotkeys"/> instead, so they still work.
+    /// </summary>
     public static int Register(uint virtualKey, Modifiers modifiers, Action callback)
     {
         EnsureHook();
@@ -30,6 +34,13 @@ public static class GlobalHotkeys
         if (!Native.RegisterHotKey(MessageWindow.Shared.Handle, id, (uint)(modifiers | Modifiers.NoRepeat), virtualKey))
         {
             int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            if (err == 1409 && modifiers.HasFlag(Modifiers.Win))
+            {
+                LowLevelHotkeys.Add(id, virtualKey, modifiers, callback);
+                Callbacks[id] = callback;
+                Log.Info($"Hotkey vk=0x{virtualKey:X2} mods={modifiers} is reserved by Windows; claimed with the keyboard hook");
+                return id;
+            }
             // 1409 = ERROR_HOTKEY_ALREADY_REGISTERED (another app owns the chord);
             // 1459 = ERROR_REQUIRES_INTERACTIVE_WINDOW_STATION (no desktop session, e.g. a service shell).
             Log.Warn($"RegisterHotKey failed for vk=0x{virtualKey:X2} mods={modifiers} (Win32 error {err}{(err == 1409 ? ": already registered by another app" : "")})");
@@ -42,19 +53,25 @@ public static class GlobalHotkeys
     public static void Unregister(int id)
     {
         if (id == 0) return;
-        Native.UnregisterHotKey(MessageWindow.Shared.Handle, id);
+        if (!LowLevelHotkeys.Remove(id))
+            Native.UnregisterHotKey(MessageWindow.Shared.Handle, id);
         Callbacks.Remove(id);
     }
 
     public static void UnregisterAll()
     {
         foreach (var id in Callbacks.Keys.ToList()) Unregister(id);
+        LowLevelHotkeys.RemoveAll();
     }
 
-    /// <summary>True if the combination can be registered right now (it is free system-wide).</summary>
+    /// <summary>
+    /// True if the combination can be used right now: it is free system-wide, or it is a Win-key chord
+    /// (Windows-reserved Win chords are claimed with the keyboard hook).
+    /// </summary>
     public static bool IsAvailable(uint virtualKey, Modifiers modifiers)
     {
         EnsureHook();
+        if (modifiers.HasFlag(Modifiers.Win)) return true;
         const int probeId = 0x4FFF;
         if (!Native.RegisterHotKey(MessageWindow.Shared.Handle, probeId, (uint)(modifiers | Modifiers.NoRepeat), virtualKey)) return false;
         Native.UnregisterHotKey(MessageWindow.Shared.Handle, probeId);

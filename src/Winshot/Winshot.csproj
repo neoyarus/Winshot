@@ -31,6 +31,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Winshot.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <EmbeddedResource Include="Resources\Localization\*.strings" LogicalName="Localization.%(Filename).strings" />
     <EmbeddedResource Include="Resources\Icons\phosphor.json.gz" LogicalName="Icons.phosphor.json.gz" />
     <Resource Include="Resources\Images\*.png" />
