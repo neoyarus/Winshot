@@ -208,13 +208,36 @@ public static class SystemAppearance
         }
     }
 
-    /// <summary>Lets native menus (tray menu, context menus) follow dark mode.</summary>
+    private static bool _darkMenusEnabled;
+
+    /// <summary>
+    /// Lets native menus (tray menu, context menus) follow the Windows app theme. Win32 popup menus only
+    /// draw dark when the process opts in (uxtheme SetPreferredAppMode = AllowDark) and the menu's owner
+    /// window is allowed dark mode; <see cref="NativeMenu"/> does the per-owner part.
+    /// </summary>
     public static void EnableDarkNativeMenus()
     {
         try
         {
-            Native.SetPreferredAppMode(1 /* AllowDark */);
+            if (!_darkMenusEnabled)
+            {
+                Native.SetPreferredAppMode(1 /* AllowDark: follow the system app theme */);
+                _darkMenusEnabled = true;
+            }
+            Native.RefreshImmersiveColorPolicyState();
             Native.FlushMenuThemes();
+        }
+        catch { }
+    }
+
+    /// <summary>Opts one window into dark native menus / common controls (owner of a popup menu).</summary>
+    public static void AllowDarkMenus(IntPtr owner)
+    {
+        if (owner == IntPtr.Zero) return;
+        try
+        {
+            EnableDarkNativeMenus();
+            Native.AllowDarkModeForWindow(owner, true);
         }
         catch { }
     }

@@ -88,6 +88,8 @@ public static class NativeMenu
         if (_active != null) return null;
         EnsureHook();
         owner = owner == IntPtr.Zero ? MessageWindow.Shared.Handle : owner;
+        // Native menus are only dark when the owner is opted in; icons are tinted to match.
+        SystemAppearance.AllowDarkMenus(owner);
         var session = new Session { IsDark = SystemAppearance.IsDarkMode };
         var pos = globalPixel ?? ScreenInfo.CursorGlobalPixel;
         session.Scale = ScreenInfo.FromGlobalPixel(pos).Scale;
