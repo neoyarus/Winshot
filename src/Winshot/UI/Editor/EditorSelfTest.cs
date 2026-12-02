@@ -51,6 +51,9 @@ internal static class EditorSelfTest
         if (clip.Magnification is < CenteringClipView.MinMagnification or > CenteringClipView.MaxMagnification)
             throw new InvalidOperationException("Fit Canvas exceeded the editor zoom range.");
 
+        topBar.CaptionButtons.SaveOffscreenRenders(new Window { ResizeMode = ResizeMode.CanResize }, topBar, editor,
+            new Size(920, 590), outputDirectory, "editor");
+
         var pin = PinWindowController.BuildView(sample, () => { }, () => { }, () => { }, out _, hovered: true);
         var pinHost = new Border { Padding = new Thickness(12), Child = pin };
         RenderElement(pinHost, new Size(364, 236), "editor-pin.png");
@@ -76,7 +79,7 @@ internal static class EditorSelfTest
         RenderElement(failure, new Size(380, failure.Height), "editor-upload-error.png");
         RenderElement(MediaExportProgressController.RenderView(), new Size(420, 130), "editor-export-progress.png");
         RenderElement(new CountdownView { Remaining = 3 }, new Size(140, 140), "editor-countdown.png");
-        return "10 PNGs rendered. Verified editable annotations, centering, margin hit testing, zoom extent, fit range, and image transforms.";
+        return "12 PNGs rendered, including both title-bar states. Verified editable annotations, centering, margin hit testing, zoom extent, fit range, and image transforms.";
 
         void RenderElement(FrameworkElement element, Size size, string filename) =>
             SelfTest.SavePng(CaptureElement(element, size), Path.Combine(outputDirectory, filename));

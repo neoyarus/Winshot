@@ -280,7 +280,8 @@ public partial class OverlayView
         boundarySnapIndex = null;
         boundarySnapGuideX = boundarySnapGuideY = null;
         boundarySnapDrawRect = CaptureDrawRect;
-        if ((!BoundarySnapEnabled && !force) || IsEditorMode || ScreenshotImage is not { } image || !HasArea(boundarySnapDrawRect))
+        if (warmingCaptureRendering || (!BoundarySnapEnabled && !force) || IsEditorMode ||
+            ScreenshotImage is not { } image || !HasArea(boundarySnapDrawRect))
             return;
 
         var drawRect = boundarySnapDrawRect;

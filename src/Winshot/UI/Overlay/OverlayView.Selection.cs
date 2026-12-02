@@ -150,7 +150,7 @@ public partial class OverlayView
     {
         if (State == SelectionState.Idle)
         {
-            moveModeEnabledForCapture = StartCapturesInMoveModeSetting;
+            moveModeEnabledForCapture = !warmingCaptureRendering && StartCapturesInMoveModeSetting;
             hasChosenCaptureTool = false;
         }
 

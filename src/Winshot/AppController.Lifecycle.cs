@@ -33,6 +33,7 @@ public sealed partial class AppController
         Defaults.Changed += SettingsChanged;
         SyncLaunchAtLogin();
         PrewarmCapturePath();
+        ScheduleOverlayWarmup();
         ScheduleUpdateChecks();
 
         MainThread.Async(() =>

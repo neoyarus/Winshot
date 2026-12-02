@@ -28,6 +28,8 @@
     <!-- CA1416: everything here is Windows-only. CS8618/CS8625 noise from 1:1 ports is acceptable. -->
     <NoWarn>$(NoWarn);CA1416;CS1591;CS8618;CS0649;CS0169;CS0414;NU1701;WFAC010</NoWarn>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <!-- Resolve the SDK's Crossgen2 and runtime packs for local Release builds. -->
+    <PublishReadyToRun Condition="'$(Configuration)' == 'Release' and '$(PublishReadyToRun)' == '' and '$(_IsPublishing)' != 'true'">true</PublishReadyToRun>
   </PropertyGroup>
 
   <ItemGroup>
@@ -61,5 +63,29 @@
     <PackageReference Include="SkiaSharp" Version="3.119.1" />
     <PackageReference Include="AngleSharp" Version="1.7.3" />
   </ItemGroup>
+
+  <!-- The SDK normally compiles ReadyToRun images only during Publish. Keep the intermediate IL
+       assembly for project references and publishing, and replace just the local app assembly. -->
+  <Target Name="CompileLocalReadyToRun"
+          Condition="'$(Configuration)' == 'Release' and '$(PublishReadyToRun)' == 'true' and '$(_IsPublishing)' != 'true' and '$(DesignTimeBuild)' != 'true'"
+          DependsOnTargets="ResolveReadyToRunCompilers"
+          Inputs="@(IntermediateAssembly);@(ReferenceCopyLocalPaths);@(RuntimePackAsset);@(Crossgen2Tool);$(MSBuildAllProjects)"
+          Outputs="$(IntermediateOutputPath)r2r\$(TargetFileName)">
+    <ItemGroup>
+      <_LocalReadyToRunReferences Include="@(RuntimePackAsset->WithMetadataValue('AssetType', 'runtime'));@(ReferenceCopyLocalPaths)" />
+      <_LocalReadyToRunArguments Include="@(IntermediateAssembly->'&quot;%(FullPath)&quot;')" />
+      <_LocalReadyToRunArguments Include="@(_LocalReadyToRunReferences->Distinct()->'-r:&quot;%(FullPath)&quot;')" />
+      <_LocalReadyToRunArguments Include="--optimize" />
+      <_LocalReadyToRunArguments Include="--out:&quot;$(IntermediateOutputPath)r2r\$(TargetFileName)&quot;" />
+    </ItemGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)r2r" />
+    <WriteLinesToFile File="$(IntermediateOutputPath)r2r\crossgen2.rsp" Lines="@(_LocalReadyToRunArguments)" Overwrite="true" />
+    <Exec Command="&quot;@(Crossgen2Tool)&quot; @&quot;$(IntermediateOutputPath)r2r\crossgen2.rsp&quot;" />
+  </Target>
+
+  <Target Name="CopyLocalReadyToRun" AfterTargets="Build" DependsOnTargets="CompileLocalReadyToRun"
+          Condition="'$(Configuration)' == 'Release' and '$(PublishReadyToRun)' == 'true' and '$(_IsPublishing)' != 'true' and '$(DesignTimeBuild)' != 'true'">
+    <Copy SourceFiles="$(IntermediateOutputPath)r2r\$(TargetFileName)" DestinationFiles="$(TargetPath)" SkipUnchangedFiles="true" />
+  </Target>
 
 </Project>

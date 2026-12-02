@@ -37,6 +37,7 @@ public sealed class PointerSampler
 public sealed class CursorTelemetryRecorder
 {
     private readonly object _gate = new();
+    private readonly string _pendingUrl;
     private readonly Rect _region;
     private readonly double _scale;
     private readonly PointerSampler _sampler = new();
@@ -51,22 +52,25 @@ public sealed class CursorTelemetryRecorder
     private uint _currentShape;
     private volatile bool _paused;
     private bool _started;
+    private volatile bool _failed;
 
     public string Url { get; }
+    internal bool HasFailed => _failed;
 
     public CursorTelemetryRecorder(string url, Rect region, CursorTelemetry.Header header)
     {
         Url = url;
+        _pendingUrl = url + ".partial";
         _region = region;
         _scale = header.SourcePointSize.Width > 0 ? region.Width / header.SourcePointSize.Width : 1;
         var preamble = CursorTelemetry.EncodeHeader(header);
-        var writer = new FileStream(url, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 64 * 1024);
+        // Publish only after a clean close. A valid MSTL prefix can look like a complete stationary track.
+        var writer = new FileStream(_pendingUrl, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 64 * 1024);
         try { writer.Write(preamble); _writer = writer; }
         catch
         {
-            writer.Dispose();
-            try { File.Delete(url); }
-            catch (IOException ex) { Log.Warn(ex.Message); }
+            try { writer.Dispose(); }
+            finally { DeletePendingFile(); }
             throw;
         }
     }
@@ -81,10 +85,18 @@ public sealed class CursorTelemetryRecorder
         lock (_gate)
         {
             if (_writer is null || _timer is not null) return;
-            ReadButtonState(_buttons);
-            try { _mouseHook = new RecordingInputHook(14, MouseEvent); }
-            catch (System.ComponentModel.Win32Exception ex) { Log.Debug($"Using cursor button polling: {ex.Message}"); }
-            _timer = new Timer(_ => Poll(), null, 0, 8);
+            try
+            {
+                ReadButtonState(_buttons);
+                try { _mouseHook = new RecordingInputHook(14, MouseEvent); }
+                catch (System.ComponentModel.Win32Exception ex) { Log.Debug($"Using cursor button polling: {ex.Message}"); }
+                _timer = new Timer(_ => Poll(), null, 0, 8);
+            }
+            catch (Exception ex)
+            {
+                Fail(ex);
+                throw;
+            }
         }
     }
 
@@ -131,7 +143,17 @@ public sealed class CursorTelemetryRecorder
 
     public void Stop()
     {
-        lock (_gate) Close();
+        lock (_gate)
+        {
+            if (_writer is null) return;
+            try
+            {
+                Close();
+                if (_started) File.Move(_pendingUrl, Url);
+                else DeletePendingFile();
+            }
+            catch (Exception ex) { Fail(ex); }
+        }
     }
 
     private void Poll()
@@ -161,12 +183,7 @@ public sealed class CursorTelemetryRecorder
                 _lastFlush = now;
             }
         }
-        catch (Exception ex)
-        {
-            Log.Warn($"Pointer recording stopped: {ex.Message}");
-            Close();
-            OnFailure?.Invoke();
-        }
+        catch (Exception ex) { Fail(ex); }
         finally { Monitor.Exit(_gate); }
     }
 
@@ -174,12 +191,27 @@ public sealed class CursorTelemetryRecorder
     {
         if (_writer is null) return;
         try { CursorTelemetry.Encode(entry, _writer); }
-        catch (Exception ex)
+        catch (Exception ex) { Fail(ex); }
+    }
+
+    internal void Fail(Exception error)
+    {
+        lock (_gate)
         {
-            Log.Warn($"Pointer recording stopped: {ex.Message}");
-            Close();
+            if (_failed) return;
+            _failed = true;
+            Log.Warn($"Pointer recording stopped: {error.Message}");
+            try { Close(); }
+            catch (IOException ex) { Log.Warn(ex.Message); }
+            finally { DeletePendingFile(); }
             OnFailure?.Invoke();
         }
+    }
+
+    private void DeletePendingFile()
+    {
+        try { File.Delete(_pendingUrl); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Warn(ex.Message); }
     }
 
     private void SampleShape(double now)
@@ -239,7 +271,6 @@ public sealed class CursorTelemetryRecorder
         _timer = null;
         var writer = _writer;
         _writer = null;
-        try { writer?.Dispose(); }
-        catch (IOException ex) { Log.Warn(ex.Message); }
+        writer?.Dispose();
     }
 }

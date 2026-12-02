@@ -27,15 +27,39 @@ public class CursorTelemetryTests
             // Mark the first frame without starting pointer polling or installing input hooks.
             recorder.MarkStart(CursorTelemetryRecorder.HostNow());
             recorder.RecordKey(true, 0x53, KeystrokeTimeline.ControlMask, "s");
+            Assert.False(File.Exists(path));
         }
         finally { recorder.Stop(); }
 
         var recording = Assert.IsType<CursorRecording>(CursorRecording.Load(path));
+        Assert.False(File.Exists(path + ".partial"));
         Assert.Equal(Header, recording.Header);
         Assert.True(recording.HasStartAnchor);
         Assert.Equal("Ctrl S", Assert.Single(KeystrokeTimeline.Labels(recording.Keys, shortcutsOnly: true)).Text);
 
         File.WriteAllBytes(path, File.ReadAllBytes(path)[..7]);
+        Assert.Null(CursorRecording.Load(path));
+    }
+
+    [Fact]
+    public void FailedTakeNeverPublishesItsReadableTelemetryPrefix()
+    {
+        using var folder = new VideoTimelineMediaTests.TestFolder();
+        var path = folder.PathFor(CursorTelemetry.Filename);
+        var recorder = new CursorTelemetryRecorder(path, new Rect(0, 0, 200, 100), Header);
+        int failures = 0;
+        recorder.OnFailure = () => failures++;
+        recorder.MarkStart(CursorTelemetryRecorder.HostNow());
+
+        // Hold the partial file open without delete sharing so the failure cannot remove it.
+        using var prefix = new FileStream(path + ".partial", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        recorder.Fail(new IOException("Telemetry write failed."));
+        recorder.Stop();
+
+        var (header, events) = CursorTelemetry.Decode(prefix);
+        Assert.True(header.CursorHiddenInVideo);
+        Assert.Contains(events, sample => sample is CursorTelemetry.Event.Move);
+        Assert.Equal(1, failures);
         Assert.Null(CursorRecording.Load(path));
     }
 

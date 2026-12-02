@@ -147,6 +147,20 @@ public sealed class OverlayWindowController : OverlayViewDelegate
         OverlayView.UpdateLayout();
     }
 
+    public void WarmCaptureRendering()
+    {
+        if (tornDown || screenshotInstalled || OverlayWindow.IsVisible)
+            return;
+        try
+        {
+            OverlayView.WarmCaptureRendering();
+        }
+        finally
+        {
+            WarmPanel();
+        }
+    }
+
     public void SetWindowSnapshot(IReadOnlyList<WindowInfo> candidates)
     {
         windowSnapshot = candidates;

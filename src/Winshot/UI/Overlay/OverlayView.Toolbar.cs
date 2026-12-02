@@ -211,7 +211,7 @@ public partial class OverlayView
     private void RepositionToolbars()
     {
         bool visible = ShowToolbars && State == SelectionState.Selected && !IsScrollCapturing;
-        bool bottom = visible && BottomButtons.Count > 0 && !Defaults.Bool(HideBottomToolbarKey);
+        bool bottom = visible && BottomButtons.Count > 0 && (warmingCaptureRendering || !Defaults.Bool(HideBottomToolbarKey));
         bool right = visible && RightButtons.Count > 0;
         bool options = bottom && ToolHasOptionsRow;
         bottomStrip.PassesThrough = rightStrip.PassesThrough = IsEditorMode;
