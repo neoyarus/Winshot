@@ -32,7 +32,7 @@ public partial class App : Application
         if (args.Length > 0 && args[0] == "--devtest")
         {
             base.OnStartup(e);
-            DevTests.Run(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : Path.Combine(AppPaths.TempDirectory, "devtest"));
+            DevTests.Run(args.Length > 1 ? args[1] : "", args.Length > 2 ? args[2] : Path.Combine(AppPaths.TempDirectory, "devtest"), args.Skip(3).ToArray());
             return;
         }
         _instanceMutex = new Mutex(true, @"Local\Winshot.SingleInstance.{0B5F3C1A-7B0C-4D8E-9F1E-5A4C2D7E9B13}", out bool createdNew);

@@ -10,8 +10,9 @@ namespace Winshot;
 /// </summary>
 public static class DevTests
 {
-    public static void Run(string name, string outDir)
+    public static void Run(string name, string outDir, string[]? extra = null)
     {
+        extra ??= [];
         Directory.CreateDirectory(outDir);
         var report = new List<string> { $"devtest {name} session={Process.GetCurrentProcess().SessionId} {DateTime.Now:O}" };
         MessageWindow.Create();
@@ -28,6 +29,43 @@ public static class DevTests
                 break;
             case "capturebench":
                 RunCaptureBench(outDir, report);
+                break;
+            // UI driving helpers (global pixel coordinates):
+            //   shot <file>            all monitors → <outDir>/<file>-<n>.png
+            //   drag x1 y1 x2 y2       left-button drag
+            //   click x y [right]      click
+            //   keys k1 k2 ...         e.g. "esc", "ctrl+c", "shift+a", "enter", "t"
+            //   move x y               move the pointer
+            case "shot":
+                for (int i = 0; i < ScreenInfo.All.Count; i++)
+                {
+                    var c = ScreenGrabber.CaptureScreen(ScreenInfo.All[i], false);
+                    if (c != null) SelfTest.SavePng(c.Image, Path.Combine(outDir, $"{(extra.Length > 0 ? extra[0] : "shot")}-{i}.png"));
+                }
+                report.Add($"foreground: {ForegroundDescription()}");
+                Finish(outDir, report);
+                break;
+            case "windows":
+                foreach (var w in WindowList.Snapshot(includeOwnProcess: true)
+                             .Where(w => w.AppName.Contains("Winshot", StringComparison.OrdinalIgnoreCase) && w.ProcessId != Environment.ProcessId))
+                    report.Add($"{w.ClassName} '{w.Title}' {w.PixelFrame} topmost={w.IsTopmost}");
+                Finish(outDir, report);
+                break;
+            case "drag":
+                Drag(int.Parse(extra[0]), int.Parse(extra[1]), int.Parse(extra[2]), int.Parse(extra[3]));
+                MainThread.AsyncAfter(0.3, () => Finish(outDir, report));
+                break;
+            case "click":
+                Click(int.Parse(extra[0]), int.Parse(extra[1]), extra.Length > 2 && extra[2] == "right");
+                MainThread.AsyncAfter(0.3, () => Finish(outDir, report));
+                break;
+            case "move":
+                Native.SetCursorPos(int.Parse(extra[0]), int.Parse(extra[1]));
+                MainThread.AsyncAfter(0.2, () => Finish(outDir, report));
+                break;
+            case "keys":
+                foreach (var chord in extra) { Chord(chord); Thread.Sleep(120); }
+                MainThread.AsyncAfter(0.3, () => Finish(outDir, report));
                 break;
             default:
                 report.Add("unknown test");
@@ -207,6 +245,64 @@ public static class DevTests
     }
 
     // MARK: - Input injection
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MINPUT { public uint type; public MOUSEINPUT mi; }
+    [DllImport("user32.dll", EntryPoint = "SendInput")] private static extern uint SendMouseInput(uint n, MINPUT[] inputs, int size);
+
+    private static void MouseButton(uint flags)
+    {
+        var input = new[] { new MINPUT { type = 0, mi = new MOUSEINPUT { dwFlags = flags } } };
+        SendMouseInput(1, input, Marshal.SizeOf<MINPUT>());
+    }
+
+    private static void Drag(int x1, int y1, int x2, int y2)
+    {
+        Native.SetCursorPos(x1, y1);
+        Thread.Sleep(60);
+        MouseButton(0x0002); // left down
+        for (int i = 1; i <= 20; i++)
+        {
+            Native.SetCursorPos(x1 + (x2 - x1) * i / 20, y1 + (y2 - y1) * i / 20);
+            Thread.Sleep(15);
+        }
+        Thread.Sleep(60);
+        MouseButton(0x0004); // left up
+    }
+
+    private static void Click(int x, int y, bool right)
+    {
+        Native.SetCursorPos(x, y);
+        Thread.Sleep(60);
+        MouseButton(right ? 0x0008u : 0x0002u);
+        Thread.Sleep(30);
+        MouseButton(right ? 0x0010u : 0x0004u);
+    }
+
+    private static void Chord(string chord)
+    {
+        var parts = chord.ToLowerInvariant().Split('+');
+        var mods = new List<ushort>();
+        foreach (var m in parts[..^1])
+            mods.Add(m switch { "ctrl" => (ushort)0x11, "shift" => (ushort)0x10, "alt" => (ushort)0x12, "win" => (ushort)0x5B, _ => (ushort)0 });
+        string key = parts[^1];
+        ushort vk = key switch
+        {
+            "esc" => 0x1B, "enter" => 0x0D, "tab" => 0x09, "space" => 0x20, "delete" => 0x2E, "back" => 0x08,
+            "left" => 0x25, "up" => 0x26, "right" => 0x27, "down" => 0x28,
+            _ when key.Length == 1 && char.IsLetterOrDigit(key[0]) => (ushort)char.ToUpperInvariant(key[0]),
+            _ when key.StartsWith('f') && int.TryParse(key[1..], out int f) => (ushort)(0x6F + f),
+            _ => 0,
+        };
+        var seq = new List<(ushort, bool)>();
+        foreach (var m in mods) seq.Add((m, false));
+        seq.Add((vk, false));
+        seq.Add((vk, true));
+        for (int i = mods.Count - 1; i >= 0; i--) seq.Add((mods[i], true));
+        SendKeys(seq.ToArray());
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct INPUT { public uint type; public KEYBDINPUT ki; public long pad1; }

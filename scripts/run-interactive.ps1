@@ -14,9 +14,15 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $name = "WinshotDevRun_" + [guid]::NewGuid().ToString("N").Substring(0, 8)
-$action = New-ScheduledTaskAction -Execute $Exe -Argument $Arguments -WorkingDirectory (Split-Path -Parent $Exe)
+$action = if ([string]::IsNullOrWhiteSpace($Arguments)) {
+    New-ScheduledTaskAction -Execute $Exe -WorkingDirectory (Split-Path -Parent $Exe)
+} else {
+    New-ScheduledTaskAction -Execute $Exe -Argument $Arguments -WorkingDirectory (Split-Path -Parent $Exe)
+}
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds ([Math]::Max(60, $TimeoutSeconds + 30)))
+# Resident programs (-NoWait) must not be killed by the task's time limit (PT0S = unlimited).
+$limit = if ($NoWait) { New-TimeSpan -Seconds 0 } else { New-TimeSpan -Seconds ([Math]::Max(60, $TimeoutSeconds + 30)) }
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit $limit
 Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings -Force | Out-Null
 try {
     Start-ScheduledTask -TaskName $name
