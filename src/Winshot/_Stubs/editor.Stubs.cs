@@ -59,6 +59,8 @@ public partial class OverlayView : Canvas
     public void PerformRedactFaces() { }
     public void PerformRedactPeople() { }
 
+    public static void ResetRememberedTool() { }
+
     public static double EditorDocumentMargin => 40;
     public virtual bool IsEditorMode => false;
     public virtual bool IsInsideScrollView => false;
