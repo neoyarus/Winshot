@@ -1,0 +1,11 @@
+global using System.IO;
+global using System.Windows;
+global using System.Windows.Media;
+global using System.Windows.Media.Imaging;
+global using Xunit;
+global using Winshot;
+global using Point = System.Windows.Point;
+global using Size = System.Windows.Size;
+global using Rect = System.Windows.Rect;
+global using Color = System.Windows.Media.Color;
+global using Path = System.IO.Path;

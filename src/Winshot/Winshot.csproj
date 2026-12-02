@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Winshot</RootNamespace>
+    <AssemblyName>Winshot</AssemblyName>
+    <Product>Winshot</Product>
+    <Company>Winshot</Company>
+    <Copyright>GPL-3.0. Windows port of macshot by sw33tLie.</Copyright>
+    <Version>1.0.0</Version>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Resources\Images\AppIcon.ico</ApplicationIcon>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <TieredPGO>true</TieredPGO>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- CA1416: everything here is Windows-only. CS8618/CS8625 noise from 1:1 ports is acceptable. -->
+    <NoWarn>$(NoWarn);CA1416;CS1591;CS8618;CS0649;CS0169;CS0414;NU1701;WFAC010</NoWarn>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\Localization\*.strings" LogicalName="Localization.%(Filename).strings" />
+    <EmbeddedResource Include="Resources\Icons\phosphor.json.gz" LogicalName="Icons.phosphor.json.gz" />
+    <Resource Include="Resources\Images\*.png" />
+    <Resource Include="Resources\Images\*.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Platform media / GPU interop (recording, video editor). -->
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.Direct2D1" Version="3.8.3" />
+    <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
+    <!-- WASAPI loopback (system audio) + microphone capture. -->
+    <PackageReference Include="NAudio.Wasapi" Version="3.3.0" />
+    <!-- QR / barcode decoding (Vision barcode equivalent). -->
+    <PackageReference Include="ZXing.Net" Version="0.16.11" />
+    <!-- WebP encoding (Swift-WebP equivalent). -->
+    <PackageReference Include="SkiaSharp" Version="3.119.1" />
+  </ItemGroup>
+
+</Project>
