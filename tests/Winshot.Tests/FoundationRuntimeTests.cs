@@ -1,5 +1,7 @@
 namespace Winshot.Tests;
 
+// Swaps the process-wide Defaults store: must not run alongside other tests.
+[Collection(Winshot.Tests.ServicesDefaultsCollection.Name)]
 public class FoundationRuntimeTests
 {
     [Fact]
