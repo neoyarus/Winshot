@@ -28,29 +28,62 @@ public sealed class EffectsCompositionInstruction
     }
 }
 
+/// <summary>Decoders that outlive one compositor: the Studio preview keeps them across rebuilds, so an
+/// effect change re-renders from the decoded frame instead of reopening the file and seeking again.
+/// Confined to the same serial consumer as the compositors that use it.</summary>
+public sealed class StudioFrameReaderPool : IDisposable
+{
+    private readonly Dictionary<string, StudioFrameReader> readers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, double> durations = new(StringComparer.OrdinalIgnoreCase);
+
+    internal StudioFrameReader Reader(string path)
+    {
+        if (!readers.TryGetValue(path, out var reader)) readers[path] = reader = new StudioFrameReader(path);
+        return reader;
+    }
+
+    internal double Duration(string path)
+    {
+        if (!durations.TryGetValue(path, out double duration))
+            durations[path] = duration = StudioMedia.ReadMetadata(path, inspectCadence: false).Duration;
+        return duration;
+    }
+
+    public void Dispose()
+    {
+        foreach (var reader in readers.Values) reader.Dispose();
+        readers.Clear();
+    }
+}
+
 /// <summary>A renderer and seek cache confined to one serial consumer.</summary>
 public sealed class EffectsVideoCompositor : IDisposable
 {
     private readonly VideoSourceSnapshot lease;
+    private readonly StudioFrameReaderPool readers;
+    private readonly bool ownsReaders;
     private readonly StudioFrameReader content;
     private readonly StudioFrameReader? camera;
     private readonly VideoSceneRenderer renderer;
     private readonly double? cameraDuration;
     private readonly EffectsCompositionInstruction instruction;
 
-    public EffectsVideoCompositor(EffectsCompositionInstruction instruction)
+    /// <param name="sharedReaders">Decoders to borrow (not disposed with this compositor); null opens its own.</param>
+    public EffectsVideoCompositor(EffectsCompositionInstruction instruction, StudioFrameReaderPool? sharedReaders = null)
     {
         this.instruction = instruction;
+        ownsReaders = sharedReaders is null;
+        readers = sharedReaders ?? new StudioFrameReaderPool();
         lease = instruction.Processed.Source.Snapshot.Retain();
         try
         {
-            content = new StudioFrameReader(lease.MediaURL);
+            content = readers.Reader(lease.MediaURL);
             if (instruction.Processed.CameraTrack is { } path && instruction.Scene.Webcam?.Style.Show == true)
             {
                 try
                 {
-                    cameraDuration = StudioMedia.ReadMetadata(path, inspectCadence: false).Duration;
-                    camera = new StudioFrameReader(path);
+                    cameraDuration = readers.Duration(path);
+                    camera = readers.Reader(path);
                 }
                 catch (Exception e) when (e is IOException or SharpGen.Runtime.SharpGenException)
                 {
@@ -61,8 +94,7 @@ public sealed class EffectsVideoCompositor : IDisposable
         }
         catch
         {
-            content?.Dispose();
-            camera?.Dispose();
+            if (ownsReaders) readers.Dispose();
             lease.Dispose();
             throw;
         }
@@ -85,8 +117,7 @@ public sealed class EffectsVideoCompositor : IDisposable
     public void Dispose()
     {
         renderer.Dispose();
-        camera?.Dispose();
-        content.Dispose();
+        if (ownsReaders) readers.Dispose();
         lease.Dispose();
     }
 }

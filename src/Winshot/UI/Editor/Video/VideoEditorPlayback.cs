@@ -13,6 +13,7 @@ public sealed class VideoEditorPlayback : IDisposable, IAsyncDisposable
     private readonly Dispatcher dispatcher;
     private readonly DispatcherTimer timer;
     private readonly CancellableRenderQueue renders = new();
+    private readonly StudioFrameReaderPool readers = new(); // used on the render queue only
     private readonly Stopwatch clock = new();
     private readonly VideoSourceSnapshot lease;
     private readonly Guid? observerID;
@@ -107,7 +108,7 @@ public sealed class VideoEditorPlayback : IDisposable, IAsyncDisposable
             var processed = Planner.Processed(snapshot, 0, Planner.Source.Duration, includeAudio: true);
             processed = processed with { Source = processed.Source with { Snapshot = lease } };
             var instruction = Planner.VideoComposition(snapshot, processed, renderOptions, cancellationToken: token);
-            var replacement = new EffectsVideoCompositor(instruction);
+            var replacement = new EffectsVideoCompositor(instruction, readers);
             if (token.IsCancellationRequested)
             {
                 replacement.Dispose();
@@ -398,7 +399,11 @@ public sealed class VideoEditorPlayback : IDisposable, IAsyncDisposable
         _ = renders.CancelPending();
         teardown = renders.Submit(_ =>
         {
-            try { workerCompositor?.Dispose(); }
+            try
+            {
+                workerCompositor?.Dispose();
+                readers.Dispose();
+            }
             finally
             {
                 workerCompositor = null;

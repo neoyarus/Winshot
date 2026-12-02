@@ -129,13 +129,18 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="CheckBox">
-                    <Border x:Name="Track" CornerRadius="9" Padding="2" Background="{DynamicResource MacTrack}">
-                        <Ellipse x:Name="Knob" Fill="White" Width="14" Height="14" HorizontalAlignment="Left"/>
+                    <!-- macOS 26's switch: a capsule knob about 60% of the track's width, inset 1.5, light grey while off.
+                         The knob fills the track's height, so a smaller switch (the video inspector's) isn't clipped.
+                         MacControls sizes both to the actual switch (a radius over half the height draws an ellipse). -->
+                    <Border x:Name="Track" CornerRadius="9" Padding="1.5" Background="{DynamicResource MacTrack}">
+                        <Border x:Name="Knob" Background="White" Opacity="0.88" CornerRadius="7.5" Width="19"
+                                HorizontalAlignment="Left"/>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
                             <Setter TargetName="Track" Property="Background" Value="{DynamicResource MacAccent}"/>
                             <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right"/>
+                            <Setter TargetName="Knob" Property="Opacity" Value="1"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>

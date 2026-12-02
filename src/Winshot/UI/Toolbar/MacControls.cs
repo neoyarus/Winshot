@@ -83,6 +83,20 @@ public static class MacControls
     {
         var box = Configure(new CheckBox { Content = title, IsChecked = isOn }, useSwitch ? "MacSwitch" : "MacCheckbox");
         if (changed != null) box.Click += (_, _) => changed(box.IsChecked == true);
+        // Round ends at any switch size (a fixed radius larger than half the height draws an ellipse),
+        // and the capsule knob keeps its share of the track.
+        if (useSwitch)
+            box.SizeChanged += (_, e) =>
+            {
+                if (box.Template?.FindName("Track", box) is not Border track) return;
+                double height = e.NewSize.Height;
+                track.CornerRadius = new CornerRadius(height / 2);
+                if (box.Template.FindName("Knob", box) is Border knob)
+                {
+                    knob.Width = Math.Round(e.NewSize.Width * 0.6);
+                    knob.CornerRadius = new CornerRadius(Math.Max(0, height - track.Padding.Top - track.Padding.Bottom) / 2);
+                }
+            };
         return box;
     }
 
