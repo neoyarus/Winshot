@@ -6,9 +6,7 @@ public sealed partial class AppController
 {
     private enum CaptureMode { Area, FullScreen, Ocr, Translate, Quick, Scroll, LastArea, RecordArea, RecordFullScreen, RecordGif }
 
-    private readonly Dictionary<ScreenInfo, OverlayWindowController> _overlayControllerPool = [];
     private readonly List<OverlayWindowController> _overlayControllers = [];
-    private readonly HashSet<OverlayWindowController> _shownOverlays = [];
     private IReadOnlyList<ScreenInfo> _screens = [];
     private CancellationTokenSource? _captureCancellation;
     private bool _refreshCapturePathPending;
@@ -34,25 +32,9 @@ public sealed partial class AppController
     private void PrewarmCapturePath()
     {
         ScreenCaptureManager.Prewarm();
-        TearDownOverlayPool();
         _screens = ScreenInfo.All;
-        foreach (var screen in _screens) _ = PooledController(screen);
+        OverlayWindowController.RebuildOverlayPool(_screens);
         _refreshCapturePathPending = false;
-    }
-
-    private void TearDownOverlayPool()
-    {
-        foreach (var controller in _overlayControllerPool.Values) controller.TearDown();
-        _overlayControllerPool.Clear();
-    }
-
-    private OverlayWindowController PooledController(ScreenInfo screen)
-    {
-        if (_overlayControllerPool.TryGetValue(screen, out var existing)) return existing;
-        var controller = new OverlayWindowController(screen);
-        controller.WarmPanel();
-        _overlayControllerPool.Add(screen, controller);
-        return controller;
     }
 
     private void ScreenParametersDidChange()
@@ -149,7 +131,7 @@ public sealed partial class AppController
                 {
                     dispatcher.Invoke(() =>
                     {
-                        if (!token.IsCancellationRequested)
+                        if (!token.IsCancellationRequested && _scrollCaptureController is null)
                             InstallAndShowOverlay(capture, mode, targetLanguage, priority, delay > 0);
                     }, DispatcherPriority.Input);
                 }), token);
@@ -166,7 +148,7 @@ public sealed partial class AppController
 
             if (captures.All(capture => !capture.Screen.Equals(priority)) &&
                 mode is CaptureMode.FullScreen or CaptureMode.RecordFullScreen &&
-                _shownOverlays.FirstOrDefault() is { } fallback)
+                _overlayControllers.FirstOrDefault() is { } fallback)
                 ApplyFullScreenMode(fallback, mode, delay > 0);
 
             if (captures.Count != context.Screens.Count)
@@ -202,7 +184,27 @@ public sealed partial class AppController
 
     private void InstallAndShowOverlay(CapturedScreen capture, CaptureMode mode, string? targetLanguage, ScreenInfo? priority, bool autoStartRecord)
     {
-        var controller = PooledController(capture.Screen);
+        bool first = _overlayControllers.Count == 0;
+        var controller = InstallOverlay(capture, mode, targetLanguage);
+        controller.ShowOverlay();
+        if (_selectionOwner is not null && !ReferenceEquals(controller, _selectionOwner))
+            ApplyRemoteSelection(controller, _selectionGlobalRect);
+
+        if (capture.Screen.Equals(priority)) ApplyFullScreenMode(controller, mode, autoStartRecord);
+        if (!_overlayControllers.Contains(controller)) return;
+
+        if (_restoreLastAreaPending && RestoreLastSelection()) _restoreLastAreaPending = false;
+        RefocusOverlay();
+        if (first)
+        {
+            double elapsed = Stopwatch.GetElapsedTime(_captureStartedAt).TotalMilliseconds;
+            _ = Task.Run(() => Log.Info($"Capture to first overlay: {elapsed:F2} ms"));
+        }
+    }
+
+    private OverlayWindowController InstallOverlay(CapturedScreen capture, CaptureMode mode, string? targetLanguage)
+    {
+        var controller = OverlayWindowController.PooledController(capture.Screen);
         controller.OverlayDelegate = this;
         controller.CapturedWindowTitle = _capturedWindowTitle;
         controller.CapturedAppName = _capturedAppName;
@@ -218,24 +220,9 @@ public sealed partial class AppController
             case CaptureMode.Scroll: controller.SetAutoScrollCaptureMode(); break;
         }
 
-        bool first = _shownOverlays.Count == 0;
         _overlayControllers.Add(controller);
-        _shownOverlays.Add(controller);
         controller.SetScreenshot(capture.Image);
-        controller.ShowOverlay();
-        if (_selectionOwner is not null && !ReferenceEquals(controller, _selectionOwner))
-            ApplyRemoteSelection(controller, _selectionGlobalRect);
-
-        if (capture.Screen.Equals(priority)) ApplyFullScreenMode(controller, mode, autoStartRecord);
-        if (!_shownOverlays.Contains(controller)) return;
-
-        if (_restoreLastAreaPending && RestoreLastSelection()) _restoreLastAreaPending = false;
-        RefocusOverlay();
-        if (first)
-        {
-            double elapsed = Stopwatch.GetElapsedTime(_captureStartedAt).TotalMilliseconds;
-            _ = Task.Run(() => Log.Info($"Capture to first overlay: {elapsed:F2} ms"));
-        }
+        return controller;
     }
 
     private static void ApplyFullScreenMode(OverlayWindowController controller, CaptureMode mode, bool autoStartRecord)
@@ -269,7 +256,6 @@ public sealed partial class AppController
         _selectionGlobalRect = Rect.Empty;
         foreach (var controller in _overlayControllers) controller.Dismiss();
         _overlayControllers.Clear();
-        _shownOverlays.Clear();
         foreach (var thumbnail in _thumbnailControllers) thumbnail.ShowWindow();
         if (refocusPreviousApp) ReturnFocusIfNeeded();
         else RestoreBackgroundWindowsNow();

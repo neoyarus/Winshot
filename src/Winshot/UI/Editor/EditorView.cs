@@ -28,25 +28,9 @@ public class EditorView : OverlayView
 
     internal void RestoreEditState(CaptureEditState editState)
     {
-        var state = editState with { };
-        state.NormalizeValues();
-        EffectsPreset = state.EffectsPreset;
-        EffectsBrightness = state.EffectsBrightness;
-        EffectsContrast = state.EffectsContrast;
-        EffectsSaturation = state.EffectsSaturation;
-        EffectsSharpness = state.EffectsSharpness;
-        BeautifyEnabled = state.BeautifyEnabled;
-        BeautifyMode = state.BeautifyMode;
-        BeautifyStyleIndex = state.BeautifyStyleIndex;
-        BeautifyPadding = state.BeautifyPadding;
-        BeautifyCornerRadius = state.BeautifyCornerRadius;
-        BeautifyShadowRadius = state.BeautifyShadowRadius;
-        BeautifyBackgroundBlur = state.BeautifyBackgroundBlur;
-        BeautifyBackgroundEnabled = state.BeautifyBackgroundEnabled;
-        SelectionIsWindowSnap = state.BeautifyIsWindowSnap;
-        MeasureCalibration = state.MeasureCalibration;
-        CustomBeautifyBackground = encodedBackground = state.CustomBeautifyBackground;
-        backgroundPng = encodedBackground == null ? null : state.CustomBeautifyBackgroundPNG;
+        ApplyCaptureEditState(editState);
+        encodedBackground = CustomBeautifyBackground;
+        backgroundPng = encodedBackground == null ? null : editState.CustomBeautifyBackgroundPNG;
     }
 
     internal EditSnapshot SnapshotEditState() => new(

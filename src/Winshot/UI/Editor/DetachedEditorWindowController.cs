@@ -92,11 +92,14 @@ public class DetachedEditorWindowController : OverlayViewDelegate
         if (color.HasValue) view.CurrentColor = color.Value;
         if (strokeWidth.HasValue) view.CurrentStrokeWidth = strokeWidth.Value;
         if (disableBeautify) view.BeautifyEnabled = false;
-        if (editState != null) view.RestoreEditState(editState);
-        view.EnsureCustomBeautifyBackgroundLoaded();
         view.ApplySelection(new Rect(BitmapUtil.PointSize(image)));
         if (annotations is { Count: > 0 }) view.SetAnnotations(annotations);
-        view.RefreshEffectsPreview();
+        if (editState != null) view.RestoreEditState(editState);
+        else
+        {
+            view.EnsureCustomBeautifyBackgroundLoaded();
+            view.RefreshEffectsPreview();
+        }
 
         topBar.OnDone = CommitToHistory;
         topBar.OnSaveProject = () => SaveMacshotProject();

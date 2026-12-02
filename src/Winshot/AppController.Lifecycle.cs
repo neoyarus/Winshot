@@ -55,7 +55,7 @@ public sealed partial class AppController
         Defaults.Changed -= SettingsChanged;
         _pinFromHistoryObserver?.Dispose();
         ImageSaveService.OnFailure = null;
-        TearDownOverlayPool();
+        OverlayWindowController.RebuildOverlayPool([]);
         HotkeyManager.Shared.Unregister();
     }
 

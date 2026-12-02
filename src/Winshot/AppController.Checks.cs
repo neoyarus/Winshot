@@ -42,7 +42,7 @@ public sealed partial class AppController
         var app = new AppController();
         app.PrewarmCapturePath();
         var screen = app._screens.FirstOrDefault() ?? throw new InvalidOperationException("No display found.");
-        var original = app._overlayControllerPool[screen];
+        var original = OverlayWindowController.PooledController(screen);
         var capture = new CapturedScreen { Screen = screen, Image = BitmapUtil.Empty(64, 64, 96 * screen.Scale) };
         var dispatcher = Dispatcher.CurrentDispatcher;
         var pump = new DispatcherFrame();
@@ -51,16 +51,17 @@ public sealed partial class AppController
         app._captureStartedAt = Stopwatch.GetTimestamp();
 
         // The simulated pixel grab uses the same worker-to-dispatcher
-        // transition and controller install as the first real screen.
+        // transition and controller install as the first real screen, with the window kept hidden.
         _ = Task.Run(() =>
         {
             dispatcher.Invoke(() =>
             {
                 try
                 {
-                    app.InstallAndShowOverlay(capture, CaptureMode.Area, null, screen, autoStartRecord: false);
+                    var installed = app.InstallOverlay(capture, CaptureMode.Area, null);
                     elapsed = Stopwatch.GetElapsedTime(app._captureStartedAt).TotalMilliseconds;
-                    if (app._shownOverlays.Count != 1 || !app._shownOverlays.Contains(original))
+                    if (!ReferenceEquals(installed, original) || !ReferenceEquals(installed.ScreenshotImage, capture.Image) ||
+                        installed.OverlayWindow.IsVisible)
                         throw new InvalidOperationException("Capture did not reuse the prewarmed overlay controller.");
                 }
                 catch (Exception ex) { failure = ex; }
@@ -68,8 +69,7 @@ public sealed partial class AppController
             }, DispatcherPriority.Input);
         });
         Dispatcher.PushFrame(pump);
-        original.Dismiss();
-        app.TearDownOverlayPool();
+        OverlayWindowController.RebuildOverlayPool([]);
         if (failure is not null) throw failure;
 
         string result = $"{elapsed:F2} ms from simulated hotkey to pooled overlay ready (synthetic pixels)";
