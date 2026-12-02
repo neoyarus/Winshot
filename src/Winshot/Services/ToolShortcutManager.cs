@@ -9,7 +9,7 @@ public static class ToolShortcutManager
 #if !OFFLINE
         Upload,
 #endif
-        Copy, Save, Ocr, ScrollCapture, Beautify, InvertColors, RemoveBackground, Translate,
+        Copy, Save, OCR, ScrollCapture, Beautify, InvertColors, RemoveBackground, Translate,
     }
 
     private const string DefaultsKey = "overlayToolShortcuts";
@@ -42,7 +42,7 @@ public static class ToolShortcutManager
 #endif
         new(Action.Copy, () => L("Copy"), "", ToolbarButtonAction.Copy),
         new(Action.Save, () => L("Save"), "", ToolbarButtonAction.Save),
-        new(Action.Ocr, () => L("OCR & QR"), "", ToolbarButtonAction.Ocr),
+        new(Action.OCR, () => L("OCR & QR"), "", ToolbarButtonAction.Ocr),
         new(Action.ScrollCapture, () => L("Scroll Capture"), "", ToolbarButtonAction.ScrollCapture),
         new(Action.Beautify, () => L("Beautify"), "", ToolbarButtonAction.Beautify),
         new(Action.InvertColors, () => L("Invert Colors"), "", ToolbarButtonAction.InvertColors),
@@ -115,6 +115,14 @@ public static class ToolShortcutManager
             }
             return _cachedLookup.GetValueOrDefault(character);
         }
+    }
+
+    public static Action? ActionFor(KeyEventArgs e)
+    {
+        if ((KeyboardShortcutMatcher.Modifiers(e) & ~ModifierKeys.Shift) != 0) return null;
+        foreach (var candidate in KeyboardShortcutMatcher.ToolCharacters(e))
+            if (LookupAction(candidate) is { } toolbarAction) return ByToolbarAction[toolbarAction];
+        return null;
     }
 
     public static string DisplayString(Action action)

@@ -1,3 +1,8 @@
+using System.Runtime.CompilerServices;
+using System.Windows.Interop;
+
+[assembly: InternalsVisibleTo("Winshot.Tests")]
+
 namespace Winshot;
 
 /// <summary>Application-wide shortcuts registered on the UI thread.</summary>
@@ -19,12 +24,18 @@ public sealed class HotkeyManager
         GlobalHotkeys.Modifiers.Alt | GlobalHotkeys.Modifiers.Control |
         GlobalHotkeys.Modifiers.Shift | GlobalHotkeys.Modifiers.Win;
 
-    public static HotkeyManager Shared { get; } = new();
+    public static HotkeyManager Shared { get; } = new(GlobalHotkeys.Register, GlobalHotkeys.Unregister);
     private readonly Dictionary<HotkeySlot, Action> _callbacks = [];
     private readonly Dictionary<HotkeySlot, int> _registrations = [];
+    private readonly Func<uint, GlobalHotkeys.Modifiers, Action, int> _register;
+    private readonly Action<int> _unregister;
     public bool IsSuspended { get; private set; }
 
-    private HotkeyManager() { }
+    internal HotkeyManager(Func<uint, GlobalHotkeys.Modifiers, Action, int> register, Action<int> unregister)
+    {
+        _register = register;
+        _unregister = unregister;
+    }
 
     public void Register(HotkeySlot slot, Action callback)
     {
@@ -34,12 +45,23 @@ public sealed class HotkeyManager
 
     private void Arm(HotkeySlot slot, Action callback)
     {
-        if (_registrations.Remove(slot, out int id)) GlobalHotkeys.Unregister(id);
+        if (_registrations.Remove(slot, out int id)) _unregister(id);
         if (IsSuspended) return;
         var (key, mods) = ReadHotkey(slot);
         if (!IsBindable(key, mods)) return;
-        id = GlobalHotkeys.Register(key, mods, callback);
+        id = _register(key, mods, () => InvokeHotkey(callback));
         if (id != 0) _registrations[slot] = id;
+    }
+
+    private static void InvokeHotkey(Action callback)
+    {
+        if (ComponentDispatcher.IsThreadModal)
+        {
+            IntPtr modal = SettingsNative.GetActiveWindow();
+            if (modal != IntPtr.Zero && SettingsNative.GetWindow(modal, 4 /* GW_OWNER */) != IntPtr.Zero)
+                SettingsNative.SendMessage(modal, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+        }
+        callback();
     }
 
     public void RegisterAll(Action captureArea, Action captureFullScreen, Action recordArea, Action recordScreen,
@@ -73,7 +95,7 @@ public sealed class HotkeyManager
 
     private void Disarm()
     {
-        foreach (int id in _registrations.Values) GlobalHotkeys.Unregister(id);
+        foreach (int id in _registrations.Values) _unregister(id);
         _registrations.Clear();
     }
 

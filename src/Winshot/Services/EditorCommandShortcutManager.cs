@@ -89,12 +89,12 @@ public static class EditorCommandShortcutManager
     public static Action? ActionFor(KeyEventArgs e) =>
         ActionFor(KeyboardShortcutMatcher.SemanticCharacter(e), KeyboardShortcutMatcher.Modifiers(e));
 
-    internal static Action? ActionFor(string? character, ModifierKeys modifiers)
+    public static Action? ActionFor(string? character, ModifierKeys modifiers)
     {
         if (character == null) return null;
         foreach (var action in Actions)
         foreach (var shortcut in Shortcuts(action))
-            if (shortcut.Modifiers == modifiers && KeyboardShortcutMatcher.CharactersMatch(character, shortcut.Character))
+            if (KeyboardShortcutMatcher.Matches(character, modifiers, shortcut.Character, shortcut.Modifiers))
                 return action;
         return null;
     }

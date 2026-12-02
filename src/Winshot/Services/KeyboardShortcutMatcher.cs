@@ -25,8 +25,11 @@ public static class KeyboardShortcutMatcher
     };
 
     public static bool Matches(KeyEventArgs e, string character, ModifierKeys modifiers) =>
-        Modifiers(e) == (modifiers & RelevantModifiers) &&
-        CharactersMatch(SemanticCharacter(e), character);
+        Matches(SemanticCharacter(e), Modifiers(e), character, modifiers);
+
+    public static bool Matches(string? actual, ModifierKeys actualModifiers, string expected, ModifierKeys expectedModifiers) =>
+        (actualModifiers & RelevantModifiers) == (expectedModifiers & RelevantModifiers) &&
+        actual != null && Normalize(actual) is { } character && character == Normalize(expected);
 
     public static string? SemanticCharacter(KeyEventArgs e) =>
         CharactersForKey((uint)KeyInterop.VirtualKeyFromKey(EventKey(e))).Semantic;
@@ -40,9 +43,6 @@ public static class KeyboardShortcutMatcher
 
     public static string? CurrentLayoutCharacter(uint keyCode) =>
         Translate(keyCode, SettingsNative.GetKeyboardLayout(0));
-
-    internal static bool CharactersMatch(string? actual, string expected) =>
-        actual != null && Normalize(expected) is { } normalized && actual == normalized;
 
     internal static string? Normalize(string value)
     {
@@ -141,6 +141,15 @@ public static class KeyboardShortcutMatcher
 
 internal static partial class SettingsNative
 {
+    [LibraryImport("user32.dll")]
+    internal static partial IntPtr GetActiveWindow();
+
+    [LibraryImport("user32.dll")]
+    internal static partial IntPtr GetWindow(IntPtr hwnd, uint command);
+
+    [LibraryImport("user32.dll", EntryPoint = "SendMessageW")]
+    internal static partial IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
     [LibraryImport("user32.dll")]
     internal static partial IntPtr GetKeyboardLayout(uint threadId);
 
