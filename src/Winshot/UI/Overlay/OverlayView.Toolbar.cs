@@ -135,7 +135,8 @@ public partial class OverlayView
 
     private void AttachChrome()
     {
-        if (ChromeParentView is { } host && !ReferenceEquals(host, this))
+        if (ChromeParentView is { } host && !ReferenceEquals(host, this) &&
+            !ReferenceEquals(VisualTreeHelper.GetParent(chrome), host))
         {
             if (VisualTreeHelper.GetParent(chrome) is Panel parent)
                 parent.Children.Remove(chrome);

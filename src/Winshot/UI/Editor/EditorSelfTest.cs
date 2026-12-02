@@ -11,7 +11,20 @@ internal static class EditorSelfTest
         VerifyTransforms(sample);
         var (editor, view, topBar, clip) = DetachedEditorWindowController.BuildContent(sample);
         view.ApplySelection(new Rect(BitmapUtil.PointSize(sample)));
-        if (editor.Children.Count == 2) AddToolbarFixtures(editor);
+        var lineCalibration = new MeasureCalibration(12, MeasureUnit.Centimeters);
+        var documentCalibration = new MeasureCalibration(7, MeasureUnit.Inches);
+        var measure = new Annotation(AnnotationTool.Measure, new Point(50, 40), new Point(210, 40), Colors.White, 2)
+        {
+            MeasureCalibration = lineCalibration,
+        };
+        var encoded = AnnotationSerializer.Encode([measure]) ?? throw new InvalidOperationException("Could not encode the measurement.");
+        var annotations = AnnotationSerializer.Decode(encoded, requireAll: true) ??
+            throw new InvalidOperationException("Could not decode the measurement.");
+        view.SetAnnotations(annotations);
+        view.RestoreEditState(new CaptureEditState { MeasureCalibration = documentCalibration });
+        if (view.Annotations is not [{ MeasureCalibration: var restoredLine }] || restoredLine != lineCalibration ||
+            view.MeasureCalibration != documentCalibration)
+            throw new InvalidOperationException("The editor did not restore the annotation and its original scale.");
         topBar.ShowDoneButton();
 
         RenderElement(editor, new Size(920, 590), "editor-window.png");
@@ -63,7 +76,7 @@ internal static class EditorSelfTest
         RenderElement(failure, new Size(380, failure.Height), "editor-upload-error.png");
         RenderElement(MediaExportProgressController.RenderView(), new Size(420, 130), "editor-export-progress.png");
         RenderElement(new CountdownView { Remaining = 3 }, new Size(140, 140), "editor-countdown.png");
-        return "10 PNGs rendered. Verified editor canvas centering, margin hit testing, zoom extent, fit range, and image transforms.";
+        return "10 PNGs rendered. Verified editable annotations, centering, margin hit testing, zoom extent, fit range, and image transforms.";
 
         void RenderElement(FrameworkElement element, Size size, string filename) =>
             SelfTest.SavePng(CaptureElement(element, size), Path.Combine(outputDirectory, filename));
@@ -93,36 +106,6 @@ internal static class EditorSelfTest
         bitmap.Render(element);
         bitmap.Freeze();
         return bitmap;
-    }
-
-    private static void AddToolbarFixtures(Grid container)
-    {
-        var bottom = ToolbarLayout.BottomButtons(AnnotationTool.Arrow, MacColors.SystemRed);
-        var right = ToolbarLayout.RightButtons(isEditorMode: true);
-        container.Children.Add(Strip(bottom, Orientation.Horizontal, HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(0, 0, 0, 20)));
-        container.Children.Add(Strip(right, Orientation.Vertical, HorizontalAlignment.Right, VerticalAlignment.Top, new Thickness(0, 36, 20, 0)));
-
-        static Border Strip(List<ToolbarButton> items, Orientation orientation, HorizontalAlignment horizontal,
-            VerticalAlignment vertical, Thickness margin)
-        {
-            var buttons = new StackPanel { Orientation = orientation };
-            foreach (var item in items)
-            {
-                var icon = item.SfSymbol is { } symbol
-                    ? (UIElement)EditorWindowChrome.Icon(symbol, 19, ToolbarLayout.IconColor)
-                    : new Border { Width = 20, Height = 20, CornerRadius = new CornerRadius(4), Background = item.BgColor?.ToBrush() };
-                var button = EditorWindowChrome.Button(icon, () => { }, 32, 32, 6,
-                    item.IsSelected ? ToolbarLayout.AccentColor.ToBrush() : null);
-                button.Margin = orientation == Orientation.Horizontal ? new Thickness(1, 0, 1, 0) : new Thickness(0, 1, 0, 1);
-                buttons.Children.Add(button);
-            }
-            return new Border
-            {
-                Child = buttons, Background = ToolbarLayout.BgColor.ToBrush(), Padding = new Thickness(4),
-                CornerRadius = new CornerRadius(6), HorizontalAlignment = horizontal, VerticalAlignment = vertical, Margin = margin,
-                IsHitTestVisible = false
-            };
-        }
     }
 
     private static BitmapSource SampleImage()

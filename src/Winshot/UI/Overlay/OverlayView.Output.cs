@@ -172,11 +172,8 @@ public partial class OverlayView
         CustomBeautifyBackground = beautify.CustomBackgroundImage;
         customBeautifyBackgroundPng = state.CustomBeautifyBackgroundPNG;
         MeasureCalibration = state.MeasureCalibration;
-        foreach (var annotation in Annotations)
-        {
-            if (annotation.Tool == AnnotationTool.Measure)
-                annotation.MeasureCalibration = MeasureCalibration;
-        }
+        AdoptMeasureCalibrationFromAnnotationsIfNeeded();
+        EnsureCustomBeautifyBackgroundLoaded();
         InvalidateBeautifyPreview();
         RefreshEffectsPreview();
         RefreshAnnotations(rebuildToolbar: true);

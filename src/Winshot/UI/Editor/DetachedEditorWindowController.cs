@@ -95,11 +95,8 @@ public class DetachedEditorWindowController : OverlayViewDelegate
         view.ApplySelection(new Rect(BitmapUtil.PointSize(image)));
         if (annotations is { Count: > 0 }) view.SetAnnotations(annotations);
         if (editState != null) view.RestoreEditState(editState);
-        else
-        {
-            view.EnsureCustomBeautifyBackgroundLoaded();
-            view.RefreshEffectsPreview();
-        }
+        else view.RefreshEffectsPreview();
+        view.EnsureCustomBeautifyBackgroundLoaded();
 
         topBar.OnDone = CommitToHistory;
         topBar.OnSaveProject = () => SaveMacshotProject();

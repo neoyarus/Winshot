@@ -64,7 +64,18 @@ public partial class OverlayView : Canvas, TextEditingCanvas
     public Action<string>? TimingMark { get; set; }
     public virtual bool IsEditorMode => false;
     public virtual bool IsInsideScrollView => false;
-    public Panel? ChromeParentView { get; set; }
+    private Panel? chromeParentView;
+    public Panel? ChromeParentView
+    {
+        get => chromeParentView;
+        set
+        {
+            if (ReferenceEquals(chromeParentView, value)) return;
+            DetachChrome();
+            chromeParentView = value;
+            AttachChrome();
+        }
+    }
     public ScreenInfo? CaptureScreen { get; set; }
     public Rect Bounds => new(RenderSize);
     public virtual Rect CaptureDrawRect => IsEditorMode ? SelectionRect : Bounds;

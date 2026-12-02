@@ -322,7 +322,7 @@ public sealed partial class AppController
             case "finder": SaveFinishedRecording(path, output, reveal: true); break;
             case "clipboard": CopyRecordingToClipboard(path); break;
             case "save": SaveFinishedRecording(path, output, reveal: false); break;
-            default: VideoEditorWindowController.Open(path, deleteOnClose: false, exportFormat: output.IsGif ? VideoExportSettings.Format.Gif : null); break;
+            default: VideoEditorWindowController.Open(path, deleteOnClose: true, exportFormat: output.IsGif ? VideoExportFormat.Gif : null); break;
         }
     }
 

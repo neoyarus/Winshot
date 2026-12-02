@@ -64,17 +64,16 @@ public partial class OverlayView
                 e.Handled = true;
                 return;
             }
-            if (!e.IsRepeat && key != Key.Space && (modifiers & ~ModifierKeys.Shift) == 0)
+            if (!e.IsRepeat && key != Key.Space && ToolShortcutManager.ActionFor(e) is { } binding)
             {
-                var action = KeyboardShortcutMatcher.ToolCharacters(e).Select(ToolShortcutManager.LookupAction)
-                    .FirstOrDefault(action => action != null);
+                var action = ToolShortcutManager.ToolbarAction(binding);
                 if (action == ToolbarButtonAction.MoveSelection && StartKeyboardMoveSelection())
                 {
                     keyboardMoveKey = key;
                     e.Handled = true;
                     return;
                 }
-                if (!IsRecording && action != null && (action != ToolbarButtonAction.Detach || ShouldAllowDetach()))
+                if (!IsRecording && (action != ToolbarButtonAction.Detach || ShouldAllowDetach()))
                 {
                     HandleToolbarAction(action);
                     e.Handled = true;

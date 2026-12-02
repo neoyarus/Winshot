@@ -76,6 +76,7 @@ public static class ToolShortcutManager
 
     internal static string Label(Action action) => ByAction[action].Label();
     internal static string DefaultKey(Action action) => ByAction[action].DefaultKey;
+    internal static ToolbarButtonAction ToolbarAction(Action action) => ByAction[action].ToolbarAction;
     private static string RawValue(Action action) => JsonNamingPolicy.CamelCase.ConvertName(action.ToString());
 
     private static string Key(Action action, JsonObject? settings)

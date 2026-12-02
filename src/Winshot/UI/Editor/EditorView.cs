@@ -23,6 +23,7 @@ public class EditorView : OverlayView
     public EditorView()
     {
         Focusable = true;
+        ClipToBounds = false;
         RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
     }
 
