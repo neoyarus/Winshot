@@ -619,7 +619,7 @@ public sealed partial class VideoEditorWindowController : VideoTimelineDelegate
         try
         {
             using var source = EditorDocument.Source.Retain();
-            var words = await VideoCaptionTranscriber.Transcribe(source.MediaURL, request.Token);
+            var words = await VideoCaptionTranscriber.Transcribe(source.MediaURL, source, request.Token);
             if (request.IsCancellationRequested) return;
             var captions = CaptionTimeline.Segments(words, maxWords);
             if (captions.Count == 0) { ShowStatus(L("No speech was recognized"), isError: true); return; }
@@ -687,4 +687,155 @@ public sealed class VideoEditorWindow(VideoEditorWindowController editor) : Wind
         if (!e.Handled) e.Handled = editor.HandleKeyDown(e);
         base.OnPreviewKeyDown(e);
     }
+}
+
+
+public sealed partial class VideoEditorWindowController
+{
+    [SelfTestCheck("studio.ui")]
+    public static string RenderStudio(string outDir)
+    {
+        const double width = 1680, height = 1080, duration = 16.43;
+        var pixels = new Size(1556, 942);
+        var folder = Directory.CreateTempSubdirectory("winshot-studio-fixture-");
+        var input = Path.Combine(folder.FullName, "Recording 2026-11-01 at 21-37-52.mp4");
+        File.WriteAllBytes(input, [0]);
+        using var source = VideoSourceSnapshot.Prepare(input, workspaceRoot: folder.FullName);
+        var prepared = new PreparedVideoSource(source.Retain(), pixels, duration, 31_400_000, null, 1);
+        var look = new VideoLook();
+        look.Frame.Enabled = true;
+        look.Frame.Background.GradientID = VideoGradientCatalog.IdForStyleIndex(8);
+        look.Camera.FollowsRecording = true;
+        var project = new VideoProject(duration, look);
+        project.Zooms.Add(new VideoZoomSegment(1, 2.7, 1.5, new Point(.55, .4), isAutomatic: true));
+        project.Zooms.Add(new VideoZoomSegment(10.77, 14.28, 1.8, new Point(.4, .5)));
+        project.Cuts.Add(new VideoCutSegment(2.87, 3.87));
+        project.Speeds.Add(new VideoSpeedSegment(7, 8.5, 2));
+        project.Freezes.Add(new VideoFreezeSegment(14.55, .7));
+        project.Texts.Add(new VideoTextSegment(5.6, 8.6) { Text = L("Title") });
+        project.Censors.Add(new VideoCensorSegment(11.1, 13.3, style: VideoCensorStyle.Blur));
+        project.Captions.Add(new VideoCaptionSegment(4, 6, L("Caption")));
+        project.Captions.Add(new VideoCaptionSegment(9, 10.9, L("Caption")));
+
+        var recording = new CursorRecording(new CursorTelemetry.Header(pixels, pixels, 30, true, true),
+        [
+            new CursorTelemetry.Event.Start(0), new CursorTelemetry.Event.Move(.1, .4f, .5f),
+            new CursorTelemetry.Event.Key(.2, true, 8, 0, "c")
+        ]);
+        var controller = new VideoEditorWindowController
+        {
+            EditorDocument = new VideoEditorDocument(prepared, project, recording, input, new CameraPlacementTrack([new(0, .85, .82, .24)]))
+        };
+        try
+        {
+            var root = controller.BuildInterface(StudioFixtureGradients);
+            var preview = StudioFixtureFrame(pixels, framed: true);
+            var thumbnail = StudioFixtureFrame(new Size(246, 144), framed: false);
+            controller.Stage.SetFrame(preview);
+            controller.TimelineView.SetThumbnails(Enumerable.Range(0, 24).Select(i => (i * duration / 23, thumbnail)));
+            controller.TimelineView.SetWaveform(Enumerable.Range(0, 2400)
+                .Select(i => .1f + .4f * (float)Math.Pow(Math.Abs(Math.Sin(i * .047) * Math.Sin(i * .313)), 3)).ToArray());
+            controller.TimeChanged(1.96);
+
+            void Render(string name)
+            {
+                root.Measure(new Size(width, height));
+                root.Arrange(new Rect(0, 0, width, height));
+                root.UpdateLayout();
+                var image = new RenderTargetBitmap((int)width, (int)height, 96, 96, PixelFormats.Pbgra32);
+                image.Render(root);
+                SelfTest.SavePng(image, Path.Combine(outDir, "studio-" + name + ".png"));
+            }
+
+            foreach (var pane in Enum.GetValues<VideoInspectorView.Section>())
+            {
+                controller.Inspector.Show(pane);
+                Render(pane.ToString().ToLowerInvariant());
+            }
+
+            var items = controller.TimelineView.Items;
+            foreach (var item in items.DistinctBy(item => item.Selection.GetType()))
+            {
+                controller.EditorDocument.Select(item.Selection);
+                Render("selected-" + item.Selection.GetType().Name.ToLowerInvariant());
+            }
+            controller.ToggleCrop();
+            controller.Stage.SetFrame(StudioFixtureFrame(pixels, framed: false));
+            Render("crop");
+            if (controller.Stage.CanvasRectInOverlay.IsEmpty || controller.TimelineView.Items.Count != 9)
+                throw new InvalidOperationException("The Studio fixture did not lay out its stage and all timeline items.");
+            return "Rendered six inspector panes, seven selected-item panels and crop mode with nine timeline segments.";
+        }
+        finally
+        {
+            controller.TearDown();
+            source.Dispose();
+            File.Delete(input);
+            if (!folder.EnumerateFileSystemInfos().Any()) folder.Delete();
+        }
+    }
+
+    private static IReadOnlyList<BeautifyStyle> StudioFixtureGradients()
+    {
+        if (BeautifyRenderer.Styles.Count > 0) return BeautifyRenderer.Styles;
+        (uint From, uint To)[] colors =
+        [
+            (0x891af2, 0xff8099), (0xff1973, 0xffdc4a), (0x132275, 0x43e6ff), (0xffcbaf, 0xd67cfa),
+            (0x05ec7d, 0xff9823), (0xffae51, 0x4234aa), (0xed43a6, 0x19dcef), (0xeaecf8, 0x76a3e8),
+            (0xffa029, 0x10dce5), (0x263bc5, 0xda66aa), (0xffa510, 0x91177e), (0x18ecbb, 0x2568ee),
+            (0x924711, 0xffc947), (0x00ebb6, 0x062341), (0xfbda2b, 0x14ded3), (0x63215b, 0xffbd91),
+            (0xfeb057, 0x10548d), (0xffcc6d, 0xe8537e), (0xff9851, 0xed488d), (0xffe1ba, 0xefaaa9),
+            (0xe27220, 0xffe43b), (0x26b9db, 0x5b44c6), (0xc3f0fb, 0x80c7ef), (0x214292, 0x4e9af3),
+            (0xff669c, 0x7b50ee), (0xf54f7c, 0xff9d9e), (0xb598d9, 0xf3daf8), (0xfe7f57, 0x49c8fa),
+            (0x028164, 0x55d08b), (0x0bb99d, 0xb856d4), (0x9de644, 0x1d9a91), (0x89e4f1, 0xfb779b),
+            (0xff9650, 0x7f7df8), (0x41206a, 0xfaaa74), (0x59e3e1, 0xff9bdb), (0x141737, 0x3e387f),
+            (0x091831, 0x237f91), (0x0a0a0b, 0x292929), (0xffffff, 0xe5e6e9), (0xfff8e7, 0xecdfc8),
+            (0x545e72, 0xaab6c5), (0x292b36, 0x6a6a7a), (0x08d9a7, 0x03845b), (0xfe5060, 0x971c3f),
+            (0x315dce, 0x172958), (0xf6e6b9, 0xc4ad78), (0xffffff, 0xeaeaea), (0x2a2a2b, 0x0a0a0a)
+        ];
+        return colors.Select(pair => new BeautifyStyle([(StudioFixtureColor(pair.From), 0), (StudioFixtureColor(pair.To), 1)], 35)).ToArray();
+    }
+
+    private static Color StudioFixtureColor(uint hex) => Color.FromRgb((byte)(hex >> 16), (byte)(hex >> 8), (byte)hex);
+
+    private static BitmapSource StudioFixtureFrame(Size size, bool framed) =>
+        BitmapUtil.Render(size, 1, drawing =>
+        {
+            var scale = size.Width / 1556;
+            drawing.PushTransform(new ScaleTransform(scale, scale));
+            var bounds = new Rect(0, 0, 1556, size.Height / scale);
+            if (framed)
+            {
+                var gradient = new LinearGradientBrush
+                {
+                    StartPoint = new Point(.07, .08), EndPoint = new Point(.93, .84),
+                    GradientStops = new GradientStopCollection
+                    {
+                        new(StudioFixtureColor(0xff9d23), 0), new(StudioFixtureColor(0xecd44a), .31),
+                        new(StudioFixtureColor(0x26d8e4), .59), new(StudioFixtureColor(0x7967d9), 1)
+                    }
+                };
+                drawing.DrawRectangle(gradient, null, bounds);
+                bounds = VideoEditorStyle.Inset(bounds, 66, 66);
+                for (int i = 20; i >= 0; i -= 2)
+                    drawing.DrawRoundedRectangle(Colors.Black.WithAlpha(.023).ToBrush(), null,
+                        VideoEditorStyle.Inset(bounds, -i, -i), 15 + i, 15 + i);
+            }
+            drawing.DrawRoundedRectangle(StudioFixtureColor(0x060810).ToBrush(), null, bounds, 12, 12);
+            var x = bounds.X + bounds.Width * .10;
+            var y = bounds.Y + bounds.Height * .16;
+            drawing.DrawRoundedRectangle(StudioFixtureColor(0x111a35).ToBrush(), null,
+                new Rect(x, y, bounds.Width * .8, bounds.Height * .68), 25, 25);
+            var inset = 72;
+            var center = new Rect(x + inset, y + inset, bounds.Width * .8 - inset * 2, bounds.Height * .68 - inset * 2);
+            var card = new LinearGradientBrush(StudioFixtureColor(0x283775), StudioFixtureColor(0x121d3d), 20);
+            drawing.DrawRoundedRectangle(card, null, center, 16, 16);
+            for (int i = 0; i < 6; i++)
+            {
+                double barWidth = center.Width * (.42 + .35 * Math.Sin(i * .8 + 1));
+                drawing.DrawRoundedRectangle(Colors.White.WithAlpha(i == 0 ? .83 : .12).ToBrush(), null,
+                    new Rect(center.X + 48, center.Y + 40 + i * 36, barWidth, i == 0 ? 22 : 12), 6, 6);
+            }
+            drawing.Pop();
+        });
 }

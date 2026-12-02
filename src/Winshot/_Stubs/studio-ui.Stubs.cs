@@ -307,6 +307,8 @@ public record PreparedVideoSource(VideoSourceSnapshot Snapshot, Size? PixelSize,
     public double FrameDuration => 1d / 30;
     public static Task<PreparedVideoSource> Load(VideoSourceSnapshot snapshot, CancellationToken cancellationToken = default) =>
         throw new NotImplementedException();
+    public static Task<float[]> WaveformPeaks(VideoSourceSnapshot snapshot, double duration, int buckets,
+        CancellationToken cancellationToken = default) => Task.FromResult(Array.Empty<float>());
 }
 
 // STUB(studio-engine)
@@ -337,6 +339,8 @@ public class CursorRecording(CursorTelemetry.Header header, IReadOnlyList<Cursor
 public class CameraPlacementTrack
 {
     public const string Filename = "camera-placement.json";
+    public record struct Sample(double Time, double CenterX, double CenterY, double Size);
+    public CameraPlacementTrack(IEnumerable<Sample> samples) { }
     public static CameraPlacementTrack? Load(string path) => null;
 }
 // STUB(studio-engine)
@@ -356,7 +360,7 @@ public static class AutoZoomPlanner
 // STUB(studio-engine)
 public static class VideoCaptionTranscriber
 {
-    public static Task<List<CaptionTimeline.Word>> Transcribe(string asset, CancellationToken cancellationToken = default) =>
+    public static Task<List<CaptionTimeline.Word>> Transcribe(string asset, VideoSourceSnapshot lease, CancellationToken cancellationToken = default) =>
         Task.FromResult(new List<CaptionTimeline.Word>());
 }
 // STUB(studio-engine)
@@ -399,8 +403,8 @@ public class VideoExportJob : IDisposable
 // STUB(studio-engine)
 public static class VideoGradientCatalog
 {
-    public static string DefaultID => "mesh-8";
-    public static string ID(int i) => i < 15 ? $"mesh-{i}" : $"linear-{i - 15}";
+    public static string DefaultID => "mesh-0";
+    public static string IdForStyleIndex(int i) => i < 15 ? $"mesh-{i}" : $"linear-{i - 15}";
 }
 // STUB(studio-engine)
 public static class VideoSceneRenderer
@@ -462,7 +466,10 @@ public class AtomicMediaSave(string destination) : IDisposable
     public void Dispose() { }
 }
 // STUB(services)
-public static class FilenameSanitizer { public static string Sanitize(string value, int maximumBytes = 200) => value; }
+public static class TmpScratchDirectory
+{
+    public static string MakeURL(string filename) => Path.Combine(AppPaths.TempDirectory, Guid.NewGuid().ToString(), filename);
+}
 // STUB(editor)
 public static class MediaExportProgressController { public static void Show(MediaExportCoordinator.Job job) { } }
 // STUB(intelligence)
@@ -540,20 +547,5 @@ internal sealed class StudioFrameReader : IDisposable
 {
     public StudioFrameReader(string path) { }
     public BitmapSource Frame(double time, CancellationToken cancellationToken = default) => throw new NotImplementedException();
-    public void Dispose() { }
-}
-
-// STUB(studio-engine)
-internal static class StudioMedia
-{
-    public sealed record Metadata(int[] AudioStreams);
-    public static Metadata ReadMetadata(string path, CancellationToken cancellationToken = default, bool inspectCadence = true) => new([]);
-}
-
-// STUB(studio-engine)
-internal sealed class StudioAudioReader : IDisposable
-{
-    public StudioAudioReader(string path, int stream) { }
-    public (short Left, short Right) Sample(double time, CancellationToken cancellationToken) => default;
     public void Dispose() { }
 }

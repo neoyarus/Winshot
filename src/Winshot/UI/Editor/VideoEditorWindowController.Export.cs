@@ -159,9 +159,8 @@ public sealed partial class VideoEditorWindowController
 
     private void RenderTemporary(Action<string> completion)
     {
-        var folder = Path.Combine(AppPaths.TempDirectory, "macshot-share", Guid.NewGuid().ToString());
-        var name = FilenameSanitizer.Sanitize(Path.GetFileNameWithoutExtension(EditorDocument.Source.OriginalURL));
-        ExportTo(Path.Combine(folder, name + ExportExtension), overwrite: false, temporary: true, completion);
+        var name = Path.GetFileNameWithoutExtension(EditorDocument.Source.OriginalURL);
+        ExportTo(TmpScratchDirectory.MakeURL(name + ExportExtension), overwrite: false, temporary: true, completion);
     }
 
     private static void DiscardTemporary(string path)
@@ -333,7 +332,7 @@ public sealed class VideoExportPanel : Border
 
         var resolutions = Resolutions(controller.Exporter.NativeCanvasSize(controller.EditorDocument.Project));
         var selected = resolutions.Count == 0 ? -1 : Enumerable.Range(0, resolutions.Count).MinBy(i => Math.Abs(resolutions[i].Scale - settings.Scale));
-        var popup = MacControls.PopUpButton(resolutions.Select(value => value.Label).ToArray(), selected);
+        var popup = VideoEditorStyle.PopUpButton(resolutions.Select(value => value.Label).ToArray(), selected);
         popup.SelectionChanged += (_, _) =>
         {
             if (popup.SelectedIndex < 0) return;
@@ -418,7 +417,7 @@ public sealed class VideoExportPanel : Border
 public sealed class GIFPreviewController
 {
     private readonly PreparedVideoSource prepared;
-    private readonly GifBitmapDecoder decoder;
+    private readonly IReadOnlyList<GifFrame> frames;
     private readonly Image image = new() { Stretch = Stretch.Uniform };
     private readonly DispatcherTimer timer = new(DispatcherPriority.Render);
     private readonly Size canvasSize;
@@ -429,16 +428,14 @@ public sealed class GIFPreviewController
     private int completedLoops;
     private readonly int loopCount;
 
-    private GIFPreviewController(PreparedVideoSource prepared, GifBitmapDecoder decoder)
+    private sealed record GifFrame(BitmapSource Image, Rect Rect, int Delay, int Disposal);
+
+    private GIFPreviewController(PreparedVideoSource prepared, IReadOnlyList<GifFrame> frames, Size canvasSize, int loopCount)
     {
         this.prepared = prepared;
-        this.decoder = decoder;
-        var metadata = decoder.Metadata as BitmapMetadata;
-        int width = Query(metadata, "/logscrdesc/Width", decoder.Frames[0].PixelWidth);
-        int height = Query(metadata, "/logscrdesc/Height", decoder.Frames[0].PixelHeight);
-        canvasSize = new Size(Math.Max(1, width), Math.Max(1, height));
-        byte[]? loopData = ReadQuery(metadata, "/appext/data") as byte[];
-        loopCount = loopData is [_, 1, _, _, ..] ? loopData[2] | loopData[3] << 8 : 1;
+        this.frames = frames;
+        this.canvasSize = canvasSize;
+        this.loopCount = loopCount;
         timer.Tick += (_, _) => DisplayNextFrame();
     }
 
@@ -446,25 +443,36 @@ public sealed class GIFPreviewController
     {
         try
         {
-            var decoder = await Task.Run(() =>
-            {
-                using var stream = File.OpenRead(prepared.Snapshot.MediaURL);
-                return new GifBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-            });
-            // BitmapDecoder is dispatcher-affine. Frames were decoded on the worker, so
-            // reopen on this dispatcher only when the worker decoder cannot be accessed.
-            if (!decoder.CheckAccess())
-            {
-                using var stream = File.OpenRead(prepared.Snapshot.MediaURL);
-                decoder = new GifBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-            }
-            new GIFPreviewController(prepared, decoder).ShowWindow();
+            var (frames, size, loops) = await Task.Run(() => ReadAnimation(prepared.Snapshot.MediaURL));
+            new GIFPreviewController(prepared, frames, size, loops).ShowWindow();
         }
         catch (Exception error)
         {
             prepared.Snapshot.Dispose();
             new Alert { MessageText = L("Could not open the video"), InformativeText = error.Message }.RunModal();
         }
+    }
+
+    private static (GifFrame[] Frames, Size Size, int Loops) ReadAnimation(string path)
+    {
+        using var stream = File.OpenRead(path);
+        var decoder = new GifBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+        var frames = decoder.Frames.Select(frame =>
+        {
+            var metadata = frame.Metadata as BitmapMetadata;
+            var rect = new Rect(Query(metadata, "/imgdesc/Left", 0), Query(metadata, "/imgdesc/Top", 0),
+                Query(metadata, "/imgdesc/Width", frame.PixelWidth), Query(metadata, "/imgdesc/Height", frame.PixelHeight));
+            int delay = Math.Max(20, Query(metadata, "/grctlext/Delay", 10) * 10);
+            int disposal = Query(metadata, "/grctlext/Disposal", 0);
+            if (!frame.IsFrozen) frame.Freeze();
+            return new GifFrame(frame, rect, delay, disposal);
+        }).ToArray();
+        var global = decoder.Metadata as BitmapMetadata;
+        int width = Query(global, "/logscrdesc/Width", (int)frames.Max(frame => frame.Rect.Right));
+        int height = Query(global, "/logscrdesc/Height", (int)frames.Max(frame => frame.Rect.Bottom));
+        byte[]? loopData = ReadQuery(global, "/appext/data") as byte[];
+        int loops = loopData is [_, 1, _, _, ..] ? loopData[2] | loopData[3] << 8 : 1;
+        return (frames, new Size(Math.Max(1, width), Math.Max(1, height)), loops);
     }
 
     private void ShowWindow()
@@ -484,27 +492,22 @@ public sealed class GIFPreviewController
 
     private void DisplayNextFrame()
     {
-        var frame = decoder.Frames[frameIndex];
-        var metadata = frame.Metadata as BitmapMetadata;
-        var rect = new Rect(Query(metadata, "/imgdesc/Left", 0), Query(metadata, "/imgdesc/Top", 0),
-            Query(metadata, "/imgdesc/Width", frame.PixelWidth), Query(metadata, "/imgdesc/Height", frame.PixelHeight));
+        var frame = frames[frameIndex];
         var prior = previousDisposal == 3 ? previous : image.Source as BitmapSource;
-        var disposal = Query(metadata, "/grctlext/Disposal", 0);
-        if (previousDisposal == 2 && prior is not null)
-            prior = Composite(prior, new CombinedGeometry(GeometryCombineMode.Exclude,
-                new RectangleGeometry(new Rect(canvasSize)), new RectangleGeometry(previousRect)), null, Rect.Empty);
-        previous = disposal == 3 ? prior : null;
-        image.Source = Composite(prior, null, frame, rect);
-        previousRect = rect;
-        previousDisposal = disposal;
-        if (++frameIndex == decoder.Frames.Count)
+        Geometry? keep = previousDisposal != 2 || prior is null ? null : new CombinedGeometry(GeometryCombineMode.Exclude,
+            new RectangleGeometry(new Rect(canvasSize)), new RectangleGeometry(previousRect));
+        previous = frame.Disposal != 3 ? null : keep is null ? prior : Composite(prior, keep, null, Rect.Empty);
+        image.Source = Composite(prior, keep, frame.Image, frame.Rect);
+        previousRect = frame.Rect;
+        previousDisposal = frame.Disposal;
+        if (++frameIndex == frames.Count)
         {
             frameIndex = 0;
-            if (++completedLoops == loopCount || decoder.Frames.Count == 1) { timer.Stop(); return; }
+            if (++completedLoops == loopCount || frames.Count == 1) { timer.Stop(); return; }
             previousDisposal = 2;
             previousRect = new Rect(canvasSize);
         }
-        timer.Interval = TimeSpan.FromMilliseconds(Math.Max(20, Query(metadata, "/grctlext/Delay", 10) * 10));
+        timer.Interval = TimeSpan.FromMilliseconds(frame.Delay);
         timer.Start();
     }
 
@@ -530,7 +533,7 @@ public sealed class GIFPreviewController
     private static object? ReadQuery(BitmapMetadata? metadata, string path)
     {
         try { return metadata?.GetQuery(path); }
-        catch (NotSupportedException) { return null; }
+        catch (Exception error) when (error is NotSupportedException or ArgumentException) { return null; }
     }
 
     private static int Query(BitmapMetadata? metadata, string path, int fallback) => ReadQuery(metadata, path) switch

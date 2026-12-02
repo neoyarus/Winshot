@@ -415,11 +415,11 @@ public sealed class VideoTimelineView : FrameworkElement
     {
         try
         {
-            using var source = document.Source.Retain();
-            var token = lifetime.Token;
-            var duration = document.Duration;
-            var peaks = await Task.Run(() => WaveformPeaks(source.MediaURL, duration, token), token);
-            if (!tornDown) SetWaveform(peaks);
+            var peaks = await PreparedVideoSource.WaveformPeaks(document.Source, document.Duration, 2400, lifetime.Token);
+            if (tornDown || peaks.Length == 0) return;
+            var maximum = Math.Max(.05f, peaks.Max());
+            for (int i = 0; i < peaks.Length; i++) peaks[i] = MathF.Sqrt(Math.Min(1, peaks[i] / maximum));
+            SetWaveform(peaks);
         }
         catch (OperationCanceledException) { }
         catch (Exception error) { Log.Warn(error.Message); }
@@ -480,29 +480,6 @@ public sealed class VideoTimelineView : FrameworkElement
             if (ReferenceEquals(thumbnailsRequest, request)) thumbnailsRequest = null;
             request.Dispose();
         }
-    }
-
-    private static float[] WaveformPeaks(string path, double duration, CancellationToken token)
-    {
-        const int bucketCount = 2400;
-        const int samplesPerSecond = 8000;
-        var streams = StudioMedia.ReadMetadata(path, token, inspectCadence: false).AudioStreams;
-        if (streams.Length == 0 || duration <= 0) return [];
-        using var audio = new StudioAudioReader(path, streams[0]);
-        var peaks = new float[bucketCount];
-        double samplesPerBucket = Math.Max(1, duration * samplesPerSecond / bucketCount);
-        var total = (long)Math.Ceiling(duration * samplesPerSecond);
-        for (long sample = 0; sample < total; sample++)
-        {
-            if ((sample & 255) == 0) token.ThrowIfCancellationRequested();
-            var (left, right) = audio.Sample((double)sample / samplesPerSecond, token);
-            int bucket = Math.Min(bucketCount - 1, (int)(sample / samplesPerBucket));
-            var peak = Math.Max(Math.Abs((int)left), Math.Abs((int)right)) / 32768f;
-            if (peak > peaks[bucket]) peaks[bucket] = peak;
-        }
-        var maximum = Math.Max(.05f, peaks.Max());
-        for (int i = 0; i < peaks.Length; i++) peaks[i] = MathF.Sqrt(peaks[i] / maximum);
-        return peaks;
     }
 
     internal void SetThumbnails(IEnumerable<(double Time, BitmapSource Image)> images)
@@ -769,9 +746,16 @@ public sealed class VideoTimelineView : FrameworkElement
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
-        if ((Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == 0) return;
-        Zoom(Math.Pow(1.1, e.Delta / 120.0), e.GetPosition(this).X);
-        e.Handled = true;
+        if ((Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) != 0)
+        {
+            Zoom(Math.Pow(1.1, e.Delta / 120.0), e.GetPosition(this).X);
+            e.Handled = true;
+        }
+        else if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && Scroll is { } scroll)
+        {
+            scroll.ScrollToHorizontalOffset(scroll.HorizontalOffset - e.Delta);
+            e.Handled = true;
+        }
     }
 
     public void Zoom(double factor, double anchorX)

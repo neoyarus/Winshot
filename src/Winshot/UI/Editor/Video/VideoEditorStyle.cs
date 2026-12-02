@@ -76,6 +76,33 @@ public static class VideoEditorStyle
     internal static SymbolIcon Icon(string symbol, double size, Color color) =>
         new() { Symbol = symbol, Width = size, Height = size, SymbolSize = size, Foreground = color.ToBrush(), VerticalAlignment = VerticalAlignment.Center };
 
+    internal static void UseDarkControlPalette(FrameworkElement element)
+    {
+        void Apply()
+        {
+            var resources = element.Resources;
+            resources["MacBackground"] = Panel.ToBrush();
+            resources["MacLabel"] = TextPrimary.ToBrush();
+            resources["MacSecondary"] = TextSecondary.ToBrush();
+            resources["MacMuted"] = TextSecondary.ToBrush();
+            resources["MacSurface"] = Colors.White.WithAlpha(.09).ToBrush();
+            resources["MacTrack"] = Colors.White.WithAlpha(.15).ToBrush();
+            resources["MacHover"] = ControlHover.ToBrush();
+            resources["MacAccent"] = Accent.ToBrush();
+            resources["MacSelection"] = Accent.WithAlpha(.3).ToBrush();
+            resources["MacPressed"] = Accent.WithAlpha(.6).ToBrush();
+        }
+        Apply();
+        element.Loaded += (_, _) => Apply();
+    }
+
+    internal static ComboBox PopUpButton(IReadOnlyList<string> items, int selected)
+    {
+        var box = MacControls.PopUpButton(items, selected);
+        UseDarkControlPalette(box);
+        return box;
+    }
+
     internal static void ShowMenu(FrameworkElement anchor, IList<NativeMenuItem> items, Point? point = null)
     {
         if (WindowFrom(anchor) is { } window)
@@ -184,7 +211,7 @@ public class VideoPillButton : Button
         var color = IsEnabled ? TextColor : VideoEditorStyle.TextTertiary;
         var label = VideoEditorStyle.DrawText(this, Title, 12.5, color, 600);
         var x = (bounds.Width - label.Width - (symbol is null ? 0 : 16) - (chevron ? 12 : 0)) / 2;
-        drawing.DrawRoundedRectangle(Fill.ToBrush(), null, bounds, 8, 8);
+        drawing.DrawRoundedRectangle((IsEnabled ? Fill : Fill.WithAlpha(Fill.A / 255.0 * .4)).ToBrush(), null, bounds, 8, 8);
         if (IsMouseOver && IsEnabled) drawing.DrawRoundedRectangle(VideoEditorStyle.ControlHover.ToBrush(), null, bounds, 8, 8);
         if (symbol is not null)
         {
@@ -241,6 +268,7 @@ public sealed class InspectorSliderRow : DockPanel
         SetDock(header, Dock.Top);
         Children.Add(header);
         Slider = MacControls.Slider(Math.Clamp(value, min, max), min, max);
+        VideoEditorStyle.UseDarkControlPalette(Slider);
         Slider.Height = 18;
         Slider.VerticalAlignment = VerticalAlignment.Bottom;
         AutomationProperties.SetName(Slider, title);
@@ -284,10 +312,11 @@ public sealed class InspectorSwitchRow : DockPanel
     {
         MinHeight = 20;
         Toggle = MacControls.Checkbox("", value, useSwitch: true);
+        VideoEditorStyle.UseDarkControlPalette(Toggle);
         Toggle.Width = 36;
-        Toggle.Height = 20;
+        Toggle.Height = 16;
+        Toggle.Margin = new Thickness(8, 2, 0, 0);
         Toggle.VerticalAlignment = VerticalAlignment.Top;
-        Toggle.Margin = new Thickness(8, 0, 0, 0);
         AutomationProperties.SetName(Toggle, title);
         Toggle.Click += (_, _) => onToggle(Toggle.IsChecked == true);
         SetDock(Toggle, Dock.Right);
@@ -316,6 +345,7 @@ public sealed class InspectorSegmentRow : StackPanel
                 VideoEditorStyle.Label(label));
         }).ToArray();
         var grid = MacControls.Segmented(items, selected, onSelect);
+        VideoEditorStyle.UseDarkControlPalette(grid);
         grid.Height = 20;
         grid.Margin = new Thickness(0, title is null ? 0 : 6, 0, 0);
         foreach (var column in grid.ColumnDefinitions) column.Width = new GridLength(1, GridUnitType.Star);
@@ -324,6 +354,7 @@ public sealed class InspectorSegmentRow : StackPanel
         {
             AutomationProperties.SetName(segments[i], labels[i]);
             segments[i].FontSize = 12;
+            segments[i].Padding = new Thickness(4, 0, 4, 0);
         }
         Children.Add(grid);
         SetSelected(selected);

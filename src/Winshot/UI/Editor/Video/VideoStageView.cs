@@ -85,28 +85,36 @@ public sealed class VideoStageView : Grid
         frame.Source = image;
     }
 
-    protected override Size ArrangeOverride(Size size)
+    private static Rect FitCanvas(Size size, Size pixels)
     {
-        var layout = LayoutForDisplay;
-        var bounds = new Rect(size);
-        if (layout is null || size.Width <= 66 || size.Height <= 66 ||
-            layout.CanvasSize.Width <= 0 || layout.CanvasSize.Height <= 0)
-        {
-            CanvasRectInOverlay = Rect.Empty;
-            canvas.Arrange(new Rect(0, 0, 0, 0));
-            Overlay.Arrange(bounds);
-            return size;
-        }
-        var pixels = layout.CanvasSize;
+        if (size.Width <= 66 || size.Height <= 66 || pixels.Width <= 0 || pixels.Height <= 0 ||
+            !double.IsFinite(size.Width) || !double.IsFinite(size.Height)) return Rect.Empty;
         var scale = Math.Min((size.Width - 56) / pixels.Width, (size.Height - 56) / pixels.Height);
         var width = Math.Floor(pixels.Width * scale);
         var height = Math.Floor(pixels.Height * scale);
-        CanvasRectInOverlay = new Rect(Math.Floor((size.Width - width) / 2),
-            Math.Floor((size.Height - height) / 2), width, height);
-        canvas.Arrange(CanvasRectInOverlay);
-        canvas.Clip = new RectangleGeometry(new Rect(0, 0, width, height), 3, 3);
-        Overlay.Arrange(bounds);
-        var physicalWidth = width * VisualTreeHelper.GetDpi(this).DpiScaleX;
+        return new Rect(Math.Floor((size.Width - width) / 2), Math.Floor((size.Height - height) / 2), width, height);
+    }
+
+    protected override Size MeasureOverride(Size available)
+    {
+        var fit = FitCanvas(available, LayoutForDisplay?.CanvasSize ?? new Size());
+        canvas.Measure(fit.IsEmpty ? new Size() : fit.Size);
+        Overlay.Measure(available);
+        return new Size();
+    }
+
+    protected override Size ArrangeOverride(Size size)
+    {
+        var pixels = LayoutForDisplay?.CanvasSize ?? new Size();
+        CanvasRectInOverlay = FitCanvas(size, pixels);
+        var canvasBounds = CanvasRectInOverlay.IsEmpty ? new Rect() : CanvasRectInOverlay;
+        canvas.Measure(canvasBounds.Size);
+        canvas.Arrange(canvasBounds);
+        canvas.Clip = new RectangleGeometry(new Rect(canvasBounds.Size), 3, 3);
+        Overlay.Arrange(new Rect(size));
+        if (CanvasRectInOverlay.IsEmpty) return size;
+
+        var physicalWidth = canvasBounds.Width * VisualTreeHelper.GetDpi(this).DpiScaleX;
         var renderScale = Math.Ceiling(Math.Clamp(physicalWidth / pixels.Width, .1, 1) * 20) / 20;
         if (Math.Abs(playback.PreviewScale - renderScale) > .001) playback.PreviewScale = renderScale;
         return size;

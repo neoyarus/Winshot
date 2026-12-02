@@ -81,7 +81,7 @@ public sealed class VideoStageToolbar : Border
         Background = VideoEditorStyle.Stage.ToBrush();
         CropButton = new(L("Crop"), "crop", target.ToggleCrop) { Height = 26 };
         ResetCropButton = new(L("Reset"), action: target.ResetCrop) { Height = 26, Visibility = Visibility.Collapsed };
-        AspectPopup = MacControls.PopUpButton(AspectLabels, 0);
+        AspectPopup = VideoEditorStyle.PopUpButton(AspectLabels, 0);
         AspectPopup.Height = 24;
         AspectPopup.VerticalAlignment = VerticalAlignment.Center;
         AspectPopup.ToolTip = L("Aspect ratio");

@@ -273,7 +273,7 @@ public sealed class VideoInspectorView : Grid
         var tiles = styles.Select((style, index) =>
         {
             var image = style.Preview(36);
-            return new VideoSwatchGrid.Tile(VideoGradientCatalog.ID(index), (drawing, rect) =>
+            return new VideoSwatchGrid.Tile(VideoGradientCatalog.IdForStyleIndex(index), (drawing, rect) =>
             {
                 drawing.PushClip(new RectangleGeometry(rect, 8, 8));
                 drawing.DrawImage(image, rect);
@@ -382,7 +382,7 @@ public sealed class VideoInspectorView : Grid
             return;
         }
         Add(Toggle(L("Show pointer"), () => Look.Cursor.Show, (p, v) => p.Look.Cursor.Show = v),
-            Segments(L("Style"), [L("Windows"), L("Dot"), L("Ring")], () => (int)Look.Cursor.Appearance,
+            Segments(L("Style"), [L("macOS").Replace("macOS", "Windows", StringComparison.Ordinal), L("Dot"), L("Ring")], () => (int)Look.Cursor.Appearance,
                 (p, i) => p.Look.Cursor.Appearance = (VideoCursorAppearance)i),
             new InspectorCard(
                 Slider(L("Size"), .5, 4, () => Look.Cursor.Size, Multiplier, (p, v) => p.Look.Cursor.Size = v),
@@ -571,6 +571,7 @@ public sealed class VideoInspectorView : Grid
     private void BuildCaptionPanel(Guid id)
     {
         var input = MacControls.TextField(Project.Captions.First(c => c.Id == id).Text);
+        VideoEditorStyle.UseDarkControlPalette(input);
         input.Height = 64;
         input.AcceptsReturn = true;
         input.TextWrapping = TextWrapping.Wrap;
@@ -605,7 +606,7 @@ public sealed class VideoInspectorView : Grid
         var fonts = new[] { "System" }.Concat(Fonts.SystemFontFamilies.Select(font => font.Source)
             .Distinct(StringComparer.CurrentCultureIgnoreCase).Order(StringComparer.CurrentCultureIgnoreCase)).ToArray();
         int FontIndex() => Math.Max(0, Array.IndexOf(fonts, Text(Project).FontFamily));
-        var fontBox = MacControls.PopUpButton(fonts.Select((font, index) => index == 0 ? L("System") : font).ToArray(), FontIndex());
+        var fontBox = VideoEditorStyle.PopUpButton(fonts.Select((font, index) => index == 0 ? L("System") : font).ToArray(), FontIndex());
         fontBox.SelectionChanged += (_, _) =>
         {
             if (refreshing || fontBox.SelectedIndex < 0) return;
