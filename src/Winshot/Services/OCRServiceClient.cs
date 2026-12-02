@@ -44,16 +44,17 @@ public sealed class OCRRecognitionSession(TimeSpan timeout,
     {
         callerToken.ThrowIfCancellationRequested();
         var deadline = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
-        var task = startAttempt(fast, deadline.Token);
+        Task<IReadOnlyList<OCRTextObservation>>? task = null;
         try
         {
+            task = startAttempt(fast, deadline.Token);
             var lines = await task.WaitAsync(timeout, callerToken).ConfigureAwait(false);
             deadline.Dispose();
             return lines;
         }
         catch (Exception error) when (error is TimeoutException or OperationCanceledException)
         {
-            _ = task.ContinueWith(failed => _ = failed.Exception, CancellationToken.None,
+            _ = task?.ContinueWith(failed => _ = failed.Exception, CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             // WinRT may be slow to acknowledge cancellation. Return independently of that operation.
             _ = CancelAttemptAsync(deadline);

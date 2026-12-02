@@ -17,6 +17,7 @@ public sealed class GoogleDriveUploader
     private const string UploadURL = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart";
     private const string FolderType = "application/vnd.google-apps.folder";
     private const string UserEmailKey = "gdriveUserEmail";
+    private const string CredentialsKey = IntelligenceUploadSecrets.GoogleDriveRefreshToken;
 
     private readonly HttpClient _session;
     private readonly string? _tokenFile;
@@ -104,13 +105,16 @@ public sealed class GoogleDriveUploader
                     ["grant_type"] = "authorization_code", ["code_verifier"] = verifier,
                 });
                 var response = await JsonResponseAsync(request, deadline.Token).ConfigureAwait(false);
-                string access;
-                lock (_gate)
+                string access = MainThread.Sync(() =>
                 {
-                    CheckAccount(account);
-                    access = SaveTokenResponse(response, LoadTokens().RefreshToken, L("Invalid authentication response"));
-                    if (_tokenFile == null) Defaults.Remove(UserEmailKey);
-                }
+                    lock (_gate)
+                    {
+                        CheckAccount(account);
+                        var token = SaveTokenResponse(response, LoadTokens().RefreshToken, L("Invalid authentication response"));
+                        if (_tokenFile == null) Defaults.Remove(UserEmailKey);
+                        return token;
+                    }
+                });
                 _ = FetchUserEmailForAccountAsync(access, account);
                 return true;
             }
@@ -124,17 +128,20 @@ public sealed class GoogleDriveUploader
 
     public void SignOut()
     {
-        Account previous;
-        lock (_gate)
+        var previous = MainThread.Sync(() =>
         {
-            previous = ResetAccount();
-            if (_tokenFile == null)
+            lock (_gate)
             {
-                IntelligenceUploadSecrets.Set(IntelligenceUploadSecrets.GoogleDriveRefreshToken, null);
-                Defaults.Remove(UserEmailKey);
+                var account = ResetAccount();
+                if (_tokenFile == null)
+                {
+                    IntelligenceUploadSecrets.Set(CredentialsKey, null);
+                    Defaults.Remove(UserEmailKey);
+                }
+                else File.Delete(_tokenFile);
+                return account;
             }
-            else File.Delete(_tokenFile);
-        }
+        });
         _ = CancelAccountAsync(previous);
     }
 
@@ -264,7 +271,7 @@ public sealed class GoogleDriveUploader
             if (_tokenRefresh is { IsCompleted: false }) return _tokenRefresh;
             if (tokens.RefreshToken is not { Length: > 0 } refresh) throw Error(L("Not signed in"));
             var cancellation = account.Cancellation.Token;
-            return _tokenRefresh = RefreshAsync(account, refresh, cancellation);
+            return _tokenRefresh = ObserveBackgroundFault(Task.Run(() => RefreshAsync(account, refresh, cancellation)));
         }
     }
 
@@ -272,11 +279,14 @@ public sealed class GoogleDriveUploader
     {
         using var request = TokenRequest(new Dictionary<string, string> { ["refresh_token"] = refresh, ["grant_type"] = "refresh_token" });
         var response = await JsonResponseAsync(request, cancellation).ConfigureAwait(false);
-        lock (_gate)
+        return MainThread.Sync(() =>
         {
-            CheckAccount(account);
-            return SaveTokenResponse(response, refresh, L("Authentication expired"));
-        }
+            lock (_gate)
+            {
+                CheckAccount(account);
+                return SaveTokenResponse(response, refresh, L("Authentication expired"));
+            }
+        });
     }
 
     private Task<string> DestinationFolderAsync(string name, Account account)
@@ -287,8 +297,16 @@ public sealed class GoogleDriveUploader
             if (_cachedFolder is { } cache && cache.Name == name) return Task.FromResult(cache.ID);
             if (_folderRequests.TryGetValue(name, out var pending) && !pending.IsCompleted) return pending;
             int generation = _folderGeneration;
-            return _folderRequests[name] = FindFolderAsync(name, account, generation, account.Cancellation.Token);
+            return _folderRequests[name] = ObserveBackgroundFault(FindFolderAsync(name, account, generation, account.Cancellation.Token));
         }
+    }
+
+    private static Task<string> ObserveBackgroundFault(Task<string> request)
+    {
+        // A caller can cancel its wait while the shared request is still running.
+        _ = request.ContinueWith(failed => _ = failed.Exception, CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        return request;
     }
 
     private async Task<string> FindFolderAsync(string name, Account account, int generation, CancellationToken cancellation)
@@ -327,9 +345,12 @@ public sealed class GoogleDriveUploader
             using var lifetime = BindAccount(account, default);
             using var request = Authorized(HttpMethod.Get, "https://www.googleapis.com/oauth2/v2/userinfo", access);
             var response = await JsonResponseAsync(request, lifetime.Token).ConfigureAwait(false);
-            lock (_gate)
-                if (account == _account && _tokenFile == null && StringValue(response, "email") is { } email)
-                    Defaults.Set(UserEmailKey, email);
+            MainThread.Sync(() =>
+            {
+                lock (_gate)
+                    if (account == _account && _tokenFile == null && StringValue(response, "email") is { } email)
+                        Defaults.Set(UserEmailKey, email);
+            });
         }
         catch (Exception error) { Log.Debug($"Drive email lookup failed: {error.GetType().Name}"); }
     }
@@ -373,8 +394,8 @@ public sealed class GoogleDriveUploader
         if (string.IsNullOrEmpty(access) || string.IsNullOrEmpty(refresh)) throw Error(error);
         var duration = response["expires_in"] is JsonValue expiry && expiry.TryGetValue<double>(out var seconds) ? seconds : 3600;
         var json = JsonSerializer.Serialize(new TokenData(access, refresh, EpochNow + duration - 60), JsonOptions.Lenient);
-        if (_tokenFile == null) IntelligenceUploadSecrets.Set(IntelligenceUploadSecrets.GoogleDriveRefreshToken, json);
-        else AtomicFile.WriteAllText(_tokenFile, json);
+        if (_tokenFile == null) IntelligenceUploadSecrets.Set(CredentialsKey, json);
+        else AtomicFile.WriteAllBytes(_tokenFile, IntelligenceUploadSecrets.Protect(CredentialsKey, json));
         if (LoadTokens().AccessToken != access) throw Error(L("Could not save authentication"));
         return access;
     }
@@ -383,8 +404,8 @@ public sealed class GoogleDriveUploader
     {
         try
         {
-            string? json = _tokenFile == null ? IntelligenceUploadSecrets.Get(IntelligenceUploadSecrets.GoogleDriveRefreshToken) :
-                File.ReadAllText(_tokenFile);
+            string? json = _tokenFile == null ? IntelligenceUploadSecrets.Get(CredentialsKey) :
+                IntelligenceUploadSecrets.Unprotect(CredentialsKey, File.ReadAllBytes(_tokenFile));
             return json == null ? new() : JsonSerializer.Deserialize<TokenData>(json, JsonOptions.Lenient) ?? new();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)

@@ -1,6 +1,7 @@
 #if !OFFLINE
 using System.Globalization;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -89,6 +90,7 @@ public sealed class S3Uploader(HttpClient? session = null, S3Uploader.Config? co
         // repeated slashes with dot segments and normalize some escaping.
         var url = new Uri($"{endpoint.Scheme}://{host}{path}",
             new UriCreationOptions { DangerousDisablePathAndQueryCanonicalization = true });
+        contentType = MediaTypeHeaderValue.Parse(contentType).ToString();
         using var body = await Task.Run(() => new PreparedUploadBody(payload), cancellationToken).ConfigureAwait(false);
         using var request = new HttpRequestMessage(HttpMethod.Put, url);
         request.Headers.Host = host;

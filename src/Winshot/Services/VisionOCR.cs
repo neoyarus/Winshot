@@ -139,7 +139,7 @@ public static partial class VisionOCR
                     new Point(points.Max(p => p.X), points.Max(p => p.Y))) : null;
                 return new QRCodePayload(result.Text.Trim(), bounds);
             });
-            return codes.Concat(DetectMicroQRCodes(pixels, width, height))
+            return DetectNativeQRCodes(pixels, width, height).Concat(codes)
                 .Where(code => code.Value.Length > 0).DistinctBy(code => code.Value).ToArray();
         }
         catch (Exception error)
@@ -149,13 +149,16 @@ public static partial class VisionOCR
         }
     }
 
-    private static List<QRCodePayload> DetectMicroQRCodes(byte[] pixels, int width, int height)
+    private static List<QRCodePayload> DetectNativeQRCodes(byte[] pixels, int width, int height)
     {
         var codes = new List<QRCodePayload>();
         try
         {
-            _ = MicroQrNativeLibrary.Value;
-            using var reader = new ZXingCpp.BarcodeReader { Formats = ZXingCpp.BarcodeFormat.MicroQRCode };
+            EnsureMicroQrNativeLibrary();
+            using var reader = new ZXingCpp.BarcodeReader
+            {
+                Formats = new ZXingCpp.BarcodeFormats(ZXingCpp.BarcodeFormat.QRCode, ZXingCpp.BarcodeFormat.MicroQRCode),
+            };
             foreach (var code in reader.Read(pixels, width, height, ZXingCpp.ImageFormat.Lum, width))
             {
                 using (code)
@@ -171,10 +174,12 @@ public static partial class VisionOCR
         }
         catch (Exception error)
         {
-            Log.Debug($"Micro QR detection failed: {error.GetType().Name}");
+            Log.Debug($"Native QR detection failed: {error.GetType().Name}");
         }
         return codes;
     }
+
+    internal static void EnsureMicroQrNativeLibrary() => _ = MicroQrNativeLibrary.Value;
 
     internal static BitmapSource? CropSelection(BitmapSource image, Rect selection, Rect draw, out Rect region)
     {
@@ -190,7 +195,8 @@ public static partial class VisionOCR
         return BitmapUtil.Crop(image, new Int32Rect(left, top, right - left, bottom - top));
     }
 
-    internal static Rect MapBox(Rect box, BitmapSource image, Rect region) => box.IsEmpty ? Rect.Empty : new Rect(
+    /// <summary>Maps a rectangle from top-left source pixels into a caller's top-left view rectangle.</summary>
+    public static Rect MapBox(Rect box, BitmapSource image, Rect region) => box.IsEmpty ? Rect.Empty : new Rect(
         region.Left + box.Left / image.PixelWidth * region.Width, region.Top + box.Top / image.PixelHeight * region.Height,
         box.Width / image.PixelWidth * region.Width, box.Height / image.PixelHeight * region.Height);
 }

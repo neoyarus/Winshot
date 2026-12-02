@@ -11,10 +11,13 @@ public static class FaceDetection
         return Task.Run<IReadOnlyList<Rect>>(async () =>
         {
             if (!FaceDetector.IsSupported) return [];
+            var format = FaceDetector.IsBitmapPixelFormatSupported(BitmapPixelFormat.Gray8) ? BitmapPixelFormat.Gray8 :
+                FaceDetector.GetSupportedBitmapPixelFormats().FirstOrDefault();
+            if (format == BitmapPixelFormat.Unknown) return [];
             using var bgra = VisionOCR.CreateSoftwareBitmap(image);
-            using var gray = SoftwareBitmap.Convert(bgra, BitmapPixelFormat.Gray8);
+            using var supported = SoftwareBitmap.Convert(bgra, format);
             var detector = await FaceDetector.CreateAsync().AsTask(cancellationToken).ConfigureAwait(false);
-            var faces = await detector.DetectFacesAsync(gray).AsTask(cancellationToken).ConfigureAwait(false);
+            var faces = await detector.DetectFacesAsync(supported).AsTask(cancellationToken).ConfigureAwait(false);
             return faces.Select(face => face.FaceBox).Select(box => new Rect(box.X, box.Y, box.Width, box.Height)).ToArray();
         }, cancellationToken);
     }

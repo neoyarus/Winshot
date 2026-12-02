@@ -8,17 +8,18 @@ public static class BackgroundRemover
     private const int InputSize = 1024;
     private static readonly string ModelPath = Path.Combine(AppPaths.InstallDirectory, "Resources", "Models", "isnet-general-use.onnx");
     private static readonly Lazy<InferenceSession> Session = new(() => new InferenceSession(ModelPath));
+    private static readonly SemaphoreSlim InferenceGate = new(1, 1);
 
     public static bool IsAvailable => File.Exists(ModelPath);
 
-    public static Task<BitmapSource?> RemoveBackgroundAsync(BitmapSource image, bool trim = true,
+    public static async Task<BitmapSource?> RemoveBackgroundAsync(BitmapSource image, bool trim = true,
         CancellationToken cancellationToken = default)
     {
         if (!image.IsFrozen) image = (BitmapSource)image.GetCurrentValueAsFrozen();
-        return Task.Run(() =>
+        var mask = await CreateMaskAsync(image, cancellationToken).ConfigureAwait(false);
+        if (mask == null) return null;
+        return await Task.Run(() =>
         {
-            var mask = TryCreateMask(image, cancellationToken);
-            if (mask == null) return null;
             var scaled = BitmapUtil.Resize(mask.Bitmap, image.PixelWidth, image.PixelHeight);
             var alpha = BitmapUtil.GetBgraPixels(scaled, out _);
             var pixels = BitmapUtil.GetBgraPixels(image, out int stride);
@@ -42,26 +43,29 @@ public static class BackgroundRemover
                 PixelFormats.Bgra32, null, pixels, stride);
             result.Freeze();
             return trim ? BitmapUtil.Crop(result, new Int32Rect(left, top, right - left + 1, bottom - top + 1)) : result;
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
     }
+
+    public static Task<BitmapSource?> RemoveBackground(BitmapSource image) => RemoveBackgroundAsync(image);
 
     public static async void RemoveBackground(BitmapSource image, Action<BitmapSource?> completion, bool trim = true)
     {
-        var output = await RemoveBackgroundAsync(image, trim).ConfigureAwait(false);
+        BitmapSource? output = null;
+        try { output = await RemoveBackgroundAsync(image, trim).ConfigureAwait(false); }
+        catch (Exception error) { Log.Debug($"Background removal failed: {error.GetType().Name}"); }
         if (Application.Current != null) MainThread.Async(() => completion(output));
         else completion(output);
     }
 
     /// <summary>Connected foreground regions in top-left source pixel coordinates.</summary>
-    public static Task<IReadOnlyList<Rect>> DetectForegroundRegionsAsync(BitmapSource image,
+    public static async Task<IReadOnlyList<Rect>> DetectForegroundRegionsAsync(BitmapSource image,
         CancellationToken cancellationToken = default)
     {
         if (!image.IsFrozen) image = (BitmapSource)image.GetCurrentValueAsFrozen();
-        return Task.Run<IReadOnlyList<Rect>>(() =>
-        {
-            var mask = TryCreateMask(image, cancellationToken);
-            return mask == null ? [] : FindRegions(mask, image.PixelWidth, image.PixelHeight, cancellationToken);
-        }, cancellationToken);
+        var mask = await CreateMaskAsync(image, cancellationToken).ConfigureAwait(false);
+        if (mask == null) return [];
+        return await Task.Run(() => FindRegions(mask, image.PixelWidth, image.PixelHeight, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
     }
 
     private sealed record Mask(byte[] Pixels, int Width, int Height)
@@ -69,13 +73,23 @@ public static class BackgroundRemover
         public BitmapSource Bitmap => BitmapSource.Create(Width, Height, 96, 96, PixelFormats.Gray8, null, Pixels, Width);
     }
 
-    private static Mask? TryCreateMask(BitmapSource source, CancellationToken token)
+    private static async Task<Mask?> CreateMaskAsync(BitmapSource image, CancellationToken token)
     {
         if (!IsAvailable) return null;
+        // ISNet has large working tensors. Each inference gets the CPU session
+        // to itself so concurrent editor actions cannot multiply peak memory.
+        await InferenceGate.WaitAsync(token).ConfigureAwait(false);
+        try { return await Task.Run(() => TryCreateMask(image, token), token).ConfigureAwait(false); }
+        finally { InferenceGate.Release(); }
+    }
+
+    private static Mask? TryCreateMask(BitmapSource source, CancellationToken token)
+    {
         try
         {
             token.ThrowIfCancellationRequested();
-            var resized = BitmapUtil.Resize(source, InputSize, InputSize);
+            var rgb = source.Format == PixelFormats.Bgr32 ? source : new FormatConvertedBitmap(source, PixelFormats.Bgr32, null, 0);
+            var resized = BitmapUtil.Resize(rgb, InputSize, InputSize);
             var pixels = BitmapUtil.GetBgraPixels(resized, out _);
             int area = InputSize * InputSize;
             byte peak = 0;

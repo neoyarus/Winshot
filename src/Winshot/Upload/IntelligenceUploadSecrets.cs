@@ -15,7 +15,11 @@ public static class IntelligenceUploadSecrets
     public static string? Get(string key)
     {
         var bytes = Defaults.Data(key);
-        if (bytes == null) return null;
+        return bytes == null ? null : Unprotect(key, bytes);
+    }
+
+    internal static string? Unprotect(string key, byte[] bytes)
+    {
         try
         {
             var plaintext = ProtectedData.Unprotect(bytes, Encoding.UTF8.GetBytes(key), DataProtectionScope.CurrentUser);
@@ -28,11 +32,14 @@ public static class IntelligenceUploadSecrets
     public static void Set(string key, string? value)
     {
         if (string.IsNullOrEmpty(value)) { Defaults.Remove(key); return; }
+        Defaults.Set(key, Protect(key, value));
+    }
+
+    internal static byte[] Protect(string key, string value)
+    {
         var plaintext = Encoding.UTF8.GetBytes(value);
-        byte[] encrypted;
-        try { encrypted = ProtectedData.Protect(plaintext, Encoding.UTF8.GetBytes(key), DataProtectionScope.CurrentUser); }
+        try { return ProtectedData.Protect(plaintext, Encoding.UTF8.GetBytes(key), DataProtectionScope.CurrentUser); }
         finally { CryptographicOperations.ZeroMemory(plaintext); }
-        Defaults.Set(key, encrypted);
     }
 }
 #endif

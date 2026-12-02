@@ -15,12 +15,20 @@ public sealed class OCRTextObservation(string text, Rect boundingBox, IReadOnlyL
     {
         var (start, length) = range.GetOffsetAndLength(Text.Length);
         if (length == 0) return null;
+        int covered = start, end = start + length;
         Rect bounds = Rect.Empty;
         foreach (var word in Words)
-            if (word.Start < start + length && start < word.Start + word.Text.Length)
-                bounds.Union(word.Bounds);
-        return bounds.IsEmpty ? null : bounds;
+        {
+            if (word.Start >= end) break;
+            if (word.Start + word.Text.Length <= covered || word.Bounds.IsEmpty) continue;
+            if (word.Start > covered && !IsWhitespace(Text.AsSpan(covered, word.Start - covered))) return null;
+            bounds.Union(word.Bounds);
+            covered = Math.Min(end, word.Start + word.Text.Length);
+        }
+        return bounds.IsEmpty || !IsWhitespace(Text.AsSpan(covered, end - covered)) ? null : bounds;
     }
+
+    private static bool IsWhitespace(ReadOnlySpan<char> text) => text.IsEmpty || text.IsWhiteSpace();
 }
 
 public sealed record QRCodePayload(string Value, Rect? Bounds = null)

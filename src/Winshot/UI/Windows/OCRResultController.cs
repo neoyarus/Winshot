@@ -80,7 +80,7 @@ public sealed class OCRResultController
         var language = TranslationService.AvailableLanguages.FirstOrDefault(item => item.Code == TranslationService.TargetLanguage);
         if (language == default) language = TranslationService.AvailableLanguages[0];
         _languageCode = language.Code;
-        _languageName = Label(language.Name, 13, _primary);
+        _languageName = Label(L(language.Name), 13, _primary);
         _languageName.TextTrimming = TextTrimming.CharacterEllipsis;
         var languageContent = new DockPanel { Margin = new Thickness(6, 0, 8, 0) };
         var arrow = new Image
@@ -140,8 +140,8 @@ public sealed class OCRResultController
         _findBar = new Grid { Visibility = Visibility.Collapsed, Height = 32, Background = _surface };
         var findRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 12, 0) };
         findRow.Children.Add(_query);
-        findRow.Children.Add(Button("‹", 24, 24, () => Find(previous: true)));
-        findRow.Children.Add(Button("›", 24, 24, () => Find(previous: false)));
+        findRow.Children.Add(Button(L("‹"), 24, 24, () => Find(previous: true)));
+        findRow.Children.Add(Button(L("›"), 24, 24, () => Find(previous: false)));
         findRow.Children.Add(Button(L("Done"), 50, 24, CloseFind));
         _findBar.Children.Add(findRow);
         Add(right, Rule(_findBar, bottom: true), 1);
@@ -155,7 +155,8 @@ public sealed class OCRResultController
         var search = Button(L("AI Search"), 100, 24, OpenAISearch);
         search.Margin = new Thickness(0, 0, 10, 0);
         footer.Children.Add(search);
-        footer.Children.Add(Button(L("Copy  ⌘↩"), 100, 24, CopyAll));
+        var copy = Button(L("Copy  ⌘↩"), 100, 24, CopyAll);
+        footer.Children.Add(copy);
         Add(right, Rule(footer, bottom: false), 4);
 
         Content = root;
@@ -169,6 +170,16 @@ public sealed class OCRResultController
             Content = new Border { Child = root, Width = 720, Height = 460 },
         };
         Window.SourceInitialized += (_, _) => Window?.SetDarkTitleBar(dark);
+        Window.Activated += (_, _) =>
+        {
+            copy.Background = SystemAppearance.AccentColor.ToBrush();
+            copy.Foreground = Brushes.White;
+        };
+        Window.Deactivated += (_, _) =>
+        {
+            copy.Background = _buttonFill;
+            copy.Foreground = _primary;
+        };
         Window.PreviewKeyDown += PreviewKeyDown;
         Window.Closed += (_, _) =>
         {
@@ -223,10 +234,11 @@ public sealed class OCRResultController
         {
             section.RowDefinitions.Add(new RowDefinition { Height = new GridLength(36) });
             var row = new DockPanel { Margin = new Thickness(14, 0, 12, 6) };
+            var url = code.Url;
             var copy = Button(L("Copy"), 56, 24, () => Clipboard.SetText(code.Value));
-            Dock(row, copy, System.Windows.Controls.Dock.Right, 0);
-            if (code.Url is { } url)
-                Dock(row, Button(L("Open Link"), 86, 24, () => Shell.Open(url.AbsoluteUri)), System.Windows.Controls.Dock.Right, 8);
+            Dock(row, copy, System.Windows.Controls.Dock.Right, url == null ? 0 : 8);
+            if (url != null)
+                Dock(row, Button(L("Open Link"), 86, 24, () => Shell.Open(url.AbsoluteUri)), System.Windows.Controls.Dock.Right, 0);
             var value = new TextBox
             {
                 Text = code.Value, IsReadOnly = true, FontFamily = UIFonts.Monospaced, FontSize = 12,
@@ -268,10 +280,10 @@ public sealed class OCRResultController
     private void ShowLanguages(Button owner)
     {
         if (Window is not { } window) return;
-        var languages = TranslationService.AvailableLanguages.Select(language => new NativeMenuItem(language.Name, () =>
+        var languages = TranslationService.AvailableLanguages.Select(language => new NativeMenuItem(L(language.Name), () =>
         {
             _languageCode = language.Code;
-            _languageName.Text = language.Name;
+            _languageName.Text = L(language.Name);
             TranslationService.TargetLanguage = language.Code;
             if (_translated || !_translate.IsEnabled) PerformTranslation(language.Code);
         }) { IsChecked = language.Code == _languageCode }).ToList();

@@ -12,13 +12,15 @@ public static class AutoRedactor
         ("secret_assignment", "Secrets/Tokens"), ("hex_key", "Hex Keys"), ("bearer", "Bearer Tokens"),
     ];
 
+    public static IReadOnlyList<(string Key, string Label)> RedactTypes => RedactTypeNames;
+
     private static readonly (string Name, Regex Pattern)[] SensitivePatterns = CreatePatterns();
 
     private static (string Name, Regex Pattern)[] CreatePatterns()
     {
         (string Name, string Pattern)[] patterns =
         [
-            ("email", @"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"),
+            ("email", @"(?<![a-zA-Z0-9._%+\-])[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"),
             ("phone", @"(?:\+?1[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3}[-.\s]?\d{4}"),
             ("ssn", @"\b\d{3}[-\s]\d{2}[-\s]\d{4}\b"),
             ("credit_card", @"(?<!\d)\d{4}[-\s]*\d{4}[-\s]*\d{4}[-\s]*\d{1,7}(?!\d)"),
@@ -76,7 +78,7 @@ public static class AutoRedactor
 
     public static void RedactPII(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect,
         AnnotationTool redactTool, Color color, BitmapSource? sourceImage, Rect sourceImageBounds,
-        Action<IReadOnlyList<Annotation>> completion)
+        Action<List<Annotation>> completion)
     {
         var types = Defaults.StringArray("enabledRedactTypes");
         Redact(screenshot, selectionRect, captureDrawRect, redactTool, color, sourceImage, sourceImageBounds, completion, 2,
@@ -95,26 +97,26 @@ public static class AutoRedactor
 
     public static void RedactAllText(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect,
         AnnotationTool redactTool, Color color, BitmapSource? sourceImage, Rect sourceImageBounds,
-        Action<IReadOnlyList<Annotation>> completion) =>
+        Action<List<Annotation>> completion) =>
         Redact(screenshot, selectionRect, captureDrawRect, redactTool, color, sourceImage, sourceImageBounds, completion, 2,
             async (image, _) => (await VisionOCR.PerformTextRecognitionAsync(image).ConfigureAwait(false))
                 .Select(line => line.BoundingBox).ToArray());
 
     public static void RedactFaces(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect,
         AnnotationTool redactTool, Color color, BitmapSource? sourceImage, Rect sourceImageBounds,
-        Action<IReadOnlyList<Annotation>> completion) =>
+        Action<List<Annotation>> completion) =>
         Redact(screenshot, selectionRect, captureDrawRect, redactTool, color, sourceImage, sourceImageBounds, completion, 4,
             (image, _) => FaceDetection.DetectFacesAsync(image));
 
     public static void RedactPeople(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect,
         AnnotationTool redactTool, Color color, BitmapSource? sourceImage, Rect sourceImageBounds,
-        Action<IReadOnlyList<Annotation>> completion) =>
+        Action<List<Annotation>> completion) =>
         Redact(screenshot, selectionRect, captureDrawRect, redactTool, color, sourceImage, sourceImageBounds, completion, 4,
             (image, _) => BackgroundRemover.DetectForegroundRegionsAsync(image));
 
     private static async void Redact(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect,
         AnnotationTool tool, Color color, BitmapSource? sourceImage, Rect sourceImageBounds,
-        Action<IReadOnlyList<Annotation>> completion, double padding,
+        Action<List<Annotation>> completion, double padding,
         Func<BitmapSource, Rect, Task<IReadOnlyList<Rect>>> detect)
     {
         if (!screenshot.IsFrozen) screenshot = (BitmapSource)screenshot.GetCurrentValueAsFrozen();

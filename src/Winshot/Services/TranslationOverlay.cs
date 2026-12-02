@@ -1,9 +1,16 @@
 namespace Winshot;
 
+public static class TranslationOverlay
+{
+    public static void Translate(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect,
+        string targetLang, Action<string> onError, Action<List<Annotation>> completion) =>
+        TranslateOverlay.Translate(screenshot, selectionRect, captureDrawRect, targetLang, onError, completion);
+}
+
 public static class TranslateOverlay
 {
     public static async void Translate(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect,
-        string targetLang, Action<string> onError, Action<IReadOnlyList<Annotation>> completion)
+        string targetLang, Action<string> onError, Action<List<Annotation>> completion)
     {
         if (!screenshot.IsFrozen) screenshot = (BitmapSource)screenshot.GetCurrentValueAsFrozen();
         void Dispatch(Action action)
@@ -12,7 +19,22 @@ public static class TranslateOverlay
             else action();
         }
 
-        BitmapSource? image = VisionOCR.CropSelection(screenshot, selectionRect, captureDrawRect, out var region);
+        (BitmapSource? Image, Rect Region) crop;
+        try
+        {
+            crop = await Task.Run(() =>
+            {
+                var cropped = VisionOCR.CropSelection(screenshot, selectionRect, captureDrawRect, out var bounds);
+                return (cropped, bounds);
+            }).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            Log.Debug($"Translation crop failed: {error.GetType().Name}");
+            Dispatch(() => onError(L("Failed to process image")));
+            return;
+        }
+        var (image, region) = crop;
         if (image == null) { Dispatch(() => onError(L("Failed to process image"))); return; }
         IReadOnlyList<OCRTextObservation> lines;
         try { lines = await VisionOCR.PerformTextRecognitionAsync(image).ConfigureAwait(false); }
