@@ -26,6 +26,9 @@ public static class DevTests
             case "menu":
                 RunMenu(outDir, report);
                 break;
+            case "capturebench":
+                RunCaptureBench(outDir, report);
+                break;
             default:
                 report.Add("unknown test");
                 Finish(outDir, report);
@@ -102,6 +105,52 @@ public static class DevTests
         if (one != null) SelfTest.SavePng(one.Image, Path.Combine(outDir, "capture.png"));
         Finish(outDir, report);
     }
+
+    private static void RunCaptureBench(string outDir, List<string> report)
+    {
+        var s = ScreenInfo.UnderCursor;
+        var r = s.PixelBounds;
+        report.Add($"screen {s}");
+        for (int round = 0; round < 4; round++)
+        {
+            // A: BitBlt into a DIB section only.
+            var sw = Stopwatch.StartNew();
+            IntPtr screenDc = Native.GetDC(IntPtr.Zero), memDc = Native.CreateCompatibleDC(screenDc);
+            var bmi = new Native.BITMAPINFOHEADER { biSize = Marshal.SizeOf<Native.BITMAPINFOHEADER>(), biWidth = r.Width, biHeight = -r.Height, biPlanes = 1, biBitCount = 32 };
+            var hbmp = Native.CreateDIBSection(screenDc, ref bmi, 0, out var bits, IntPtr.Zero, 0);
+            var old = Native.SelectObject(memDc, hbmp);
+            double tSetup = sw.Elapsed.TotalMilliseconds;
+            Native.BitBlt(memDc, 0, 0, r.Width, r.Height, screenDc, r.X, r.Y, Native.SRCCOPY);
+            double tBlt = sw.Elapsed.TotalMilliseconds;
+            int stride = r.Width * 4;
+            var bmp = BitmapSource.Create(r.Width, r.Height, 96 * s.Scale, 96 * s.Scale, PixelFormats.Bgr32, null, bits, stride * r.Height, stride);
+            bmp.Freeze();
+            double tCreate = sw.Elapsed.TotalMilliseconds;
+            Native.SelectObject(memDc, old); Native.DeleteObject(hbmp); Native.DeleteDC(memDc); Native.ReleaseDC(IntPtr.Zero, screenDc);
+            report.Add($"round {round}: setup {tSetup:0.0} ms, BitBlt {tBlt - tSetup:0.0} ms, BitmapSource.Create {tCreate - tBlt:0.0} ms, total {sw.Elapsed.TotalMilliseconds:0.0} ms");
+
+            // B: memory section + InteropBitmap (no managed copy).
+            sw.Restart();
+            var section = CreateFileMapping(new IntPtr(-1), IntPtr.Zero, 0x04, 0, (uint)(stride * r.Height), null);
+            screenDc = Native.GetDC(IntPtr.Zero); memDc = Native.CreateCompatibleDC(screenDc);
+            hbmp = Native.CreateDIBSection(screenDc, ref bmi, 0, out bits, section, 0);
+            old = Native.SelectObject(memDc, hbmp);
+            Native.BitBlt(memDc, 0, 0, r.Width, r.Height, screenDc, r.X, r.Y, Native.SRCCOPY);
+            double tBlt2 = sw.Elapsed.TotalMilliseconds;
+            var interop = System.Windows.Interop.Imaging.CreateBitmapSourceFromMemorySection(section, r.Width, r.Height, PixelFormats.Bgr32, stride, 0);
+            double tWrap = sw.Elapsed.TotalMilliseconds;
+            interop.Freeze();
+            double tFreeze = sw.Elapsed.TotalMilliseconds;
+            Native.SelectObject(memDc, old); Native.DeleteObject(hbmp); Native.DeleteDC(memDc); Native.ReleaseDC(IntPtr.Zero, screenDc);
+            report.Add($"         section: BitBlt {tBlt2:0.0} ms, wrap {tWrap - tBlt2:0.0} ms, freeze {tFreeze - tWrap:0.0} ms, total {tFreeze:0.0} ms");
+            CloseHandle(section);
+        }
+        Finish(outDir, report);
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateFileMapping(IntPtr hFile, IntPtr lpAttributes, uint flProtect, uint dwMaximumSizeHigh, uint dwMaximumSizeLow, string? lpName);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr h);
 
     private static void RunMenu(string outDir, List<string> report)
     {
