@@ -9,7 +9,7 @@ public sealed partial class AppController
     public static bool RecordsEditablePointer => Defaults.Bool(EditablePointerDefaultsKey, true);
     public bool IsRecordingActive => _recordingEngine is not null;
 
-    private sealed record RecordingOutput(bool IsGif, string? AppName, DateTime StartDate, double BackingScale);
+    private sealed record RecordingOutput(bool IsGif, string? AppName, DateTimeOffset StartDate, double BackingScale);
 
     private RecordingEngine? _recordingEngine;
     private RecordingHUDPanel? _recordingHUDPanel;
@@ -42,8 +42,9 @@ public sealed partial class AppController
         var onStop = controller.SessionRecordingOnStop;
         var delay = controller.SessionRecordingDelay ?? Defaults.Integer("captureDelaySeconds");
         var hideHUD = controller.SessionHideRecordingHUD ?? Defaults.Bool("hideRecordingHUD");
-        var output = new RecordingOutput(_nextRecordingIsGif, controller.ResolvedAppName(), DateTime.Now, screen.Scale);
+        var output = new RecordingOutput(_nextRecordingIsGif, controller.ResolvedAppName(), DateTimeOffset.Now, screen.Scale);
         var webcam = controller.DetachWebcamPreview();
+        var previous = _previousApp;
         _recordingStartPending = true;
         _nextRecordingIsGif = false;
         DismissOverlays();
@@ -64,8 +65,17 @@ public sealed partial class AppController
 
             CloseWebcam(webcam);
             ShowSelectionBorder(captureRect, screen);
+            _previousApp = previous;
             ShowCountdown(delay, screen, new Point(captureRect.MidX, captureRect.MidY),
-                () => BeginRecording(captureRect, screen, fps, onStop, null, hideHUD, output),
+                () =>
+                {
+                    ReturnFocusIfNeeded();
+                    MainThread.Async(() =>
+                    {
+                        if (_recordingStartPending)
+                            BeginRecording(captureRect, screen, fps, onStop, null, hideHUD, output);
+                    });
+                },
                 CancelRecordingCountdown, clickThrough: true);
         });
     }
@@ -147,7 +157,8 @@ public sealed partial class AppController
                 {
                     if (!Enum.TryParse<WebcamShape>(Defaults.String("webcamShape"), ignoreCase: true, out var shape))
                         shape = WebcamShape.Circle;
-                    _webcamOverlay.Configure(WebcamPlacement.SavedPosition, WebcamSize.SavedPoints, shape, rect, WebcamPlacement.SavedFreeCenter);
+                    _webcamOverlay.Configure(WebcamPlacement.SavedPosition, WebcamSizeExtensions.SavedPoints, shape, rect, WebcamPlacement.SavedFreeCenter);
+                    _webcamOverlay.OnPreviewFailure = error => ShowFailureToast(error.Message);
                     _webcamOverlay.StartPreview(Defaults.String("selectedCameraDeviceUID"));
                 }
                 _webcamOverlay.SetDraggable(true);
@@ -156,29 +167,30 @@ public sealed partial class AppController
             else CloseWebcam(existingWebcam);
 
             EnterRecordingMenuBarMode();
-            var exclusions = new List<IntPtr> { _selectionBorderOverlay!.WindowNumber };
-            if (_recordingHUDPanel is { } recordingHUD) exclusions.Add(recordingHUD.WindowNumber);
+            var exclusions = new List<IntPtr> { _selectionBorderOverlay!.Handle };
+            if (_recordingHUDPanel is { } recordingHUD) exclusions.Add(recordingHUD.Handle);
             bool editable = onStop == "editor" && RecordsEditablePointer;
             IntPtr? cameraWindowID = null;
             if (editable)
             {
-                if (_mouseHighlightOverlay is { } mouse) exclusions.Add(mouse.WindowNumber);
-                if (_keystrokeOverlay is { } keys) exclusions.Add(keys.WindowNumber);
+                if (_mouseHighlightOverlay is { } mouse) exclusions.Add(mouse.Handle);
+                if (_keystrokeOverlay is { } keys) exclusions.Add(keys.Handle);
                 if (_webcamOverlay is { } webcam)
                 {
                     var recorder = new VideoCameraRecorder();
                     if (webcam.StartFrameTap((sample, time) => recorder.Append(sample, time)))
                     {
                         engine.CameraRecorder = recorder;
-                        recorder.RecordPlacement(webcam.Frame, rect);
+                        var frame = webcam.PixelBounds;
+                        recorder.RecordPlacement(new Rect(frame.X, frame.Y, frame.Width, frame.Height), rect);
                         webcam.OnFrameChanged = frame => recorder.RecordPlacement(frame, rect);
                         engine.OnCameraFinished = () => OnMain(() =>
                         {
                             webcam.OnFrameChanged = null;
                             webcam.StopFrameTap();
                         });
-                        cameraWindowID = webcam.WindowNumber;
-                        exclusions.Add(webcam.WindowNumber);
+                        cameraWindowID = webcam.Handle;
+                        exclusions.Add(webcam.Handle);
                     }
                 }
 
@@ -297,6 +309,7 @@ public sealed partial class AppController
     {
         if (webcam is null) return;
         webcam.OnFrameChanged = null;
+        webcam.OnPreviewFailure = null;
         webcam.StopFrameTap();
         webcam.StopPreview();
         webcam.Close();
@@ -309,7 +322,7 @@ public sealed partial class AppController
             case "finder": SaveFinishedRecording(path, output, reveal: true); break;
             case "clipboard": CopyRecordingToClipboard(path); break;
             case "save": SaveFinishedRecording(path, output, reveal: false); break;
-            default: VideoEditorWindowController.Open(path, exportFormat: output.IsGif ? VideoExportSettings.Format.Gif : null); break;
+            default: VideoEditorWindowController.Open(path, deleteOnClose: false, exportFormat: output.IsGif ? VideoExportSettings.Format.Gif : null); break;
         }
     }
 
@@ -320,7 +333,7 @@ public sealed partial class AppController
         int savedFps = Defaults.Integer(VideoExportSettings.GifFPSKey);
         int fps = savedFps is >= 5 and <= 30 ? savedFps : 15;
         var job = MediaExportCoordinator.Shared.Start(name, L("Exporting..."),
-            (cancellation, progress) => RecordingGIFConverter.Convert(source, destination, fps,
+            (cancellation, progress) => ExportRecordingGif(source, destination, fps,
                 1 / Math.Max(1, backingScale), cancellation, progress),
             error =>
             {
@@ -333,6 +346,29 @@ public sealed partial class AppController
                 }
             });
         MediaExportProgressController.Show(job);
+    }
+
+    private static async Task ExportRecordingGif(string source, string destination, int fps, double scale,
+        MediaExportCancellation cancellation, Action<double> progress)
+    {
+        using var stopExport = new CancellationTokenSource();
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        timer.Tick += (_, _) =>
+        {
+            if (cancellation.IsCancelled) stopExport.Cancel();
+        };
+        timer.Start();
+        try
+        {
+            await Task.Run(async () =>
+            {
+                cancellation.Check();
+                using var save = new AtomicMediaSave(destination);
+                await RecordingGIFConverter.Convert(source, save.StagingURL, fps, scale, stopExport.Token, progress);
+                save.Commit(beforePublish: cancellation.BeginPublication);
+            });
+        }
+        finally { timer.Stop(); }
     }
 
     private void SaveFinishedRecording(string source, RecordingOutput output, bool reveal)
@@ -411,7 +447,7 @@ public sealed partial class AppController
             var data = new DataObject();
             data.SetFileDropList(files);
             if (gif is not null) data.SetData("GIF", new MemoryStream(gif));
-            Clipboard.SetDataObject(data, copy: true);
+            await ImageEncoder.SetClipboard(data);
             PlayCopySound();
         }
         catch (Exception ex) { ShowFailureToast(ex.Message); }

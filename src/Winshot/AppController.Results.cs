@@ -3,7 +3,9 @@ namespace Winshot;
 public sealed partial class AppController
 {
     private OCRResultController? _ocrController;
+#if !OFFLINE
     private UploadToastController? _uploadToastController;
+#endif
     private UploadToastController? _errorToastController;
 
     public void RunOCR(BitmapSource image) =>
@@ -21,7 +23,6 @@ public sealed partial class AppController
         {
             if (!ReferenceEquals(_ocrController, controller)) return;
             _ocrController = null;
-            ReturnFocusIfNeeded();
         };
         _ocrController = controller;
         previous?.Close();
@@ -47,6 +48,7 @@ public sealed partial class AppController
 
     public void UploadImage(BitmapSource image)
     {
+#if !OFFLINE
         _uploadToastController?.Dismiss();
         var toast = _uploadToastController = new UploadToastController();
         toast.OnDismiss = () =>
@@ -93,6 +95,7 @@ public sealed partial class AppController
                 ImageUploader.Upload(image, completion: (result, error) => Finished(result?.Link, error, result?.DeleteURL ?? "", track: true));
                 break;
         }
+#endif
     }
 
     private void CopyText(string text)

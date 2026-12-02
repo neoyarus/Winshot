@@ -56,7 +56,7 @@ public sealed partial class AppController
         try
         {
             Release? release = await FindReleaseAsync(Defaults.Bool("betaUpdatesEnabled"));
-            if (_quitRequested) return;
+            if (_quitRequested || !_showUpdateCheckOutcome && !Defaults.Bool(AutomaticChecksKey, true)) return;
             if (release is not null && CompareReleaseVersions(release.Tag, AppInfo.Version) > 0)
             {
                 var alert = new Alert

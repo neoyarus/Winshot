@@ -14,6 +14,17 @@ public sealed partial class AppController
     private static HashSet<string> Extensions(string filter) =>
         new(filter.Split(';').Select(part => part[1..]), StringComparer.OrdinalIgnoreCase);
 
+    internal static string PrepareForwardedArgument(string argument)
+    {
+        if (argument.StartsWith("--", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(argument)) return argument;
+        if (!Path.IsPathRooted(argument) && Uri.TryCreate(argument, UriKind.Absolute, out _)) return argument;
+        try { return Path.GetFullPath(argument); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return argument;
+        }
+    }
+
     internal static (string? Action, string? Argument) ParseURLSchemeAction(string raw)
     {
         if (!Uri.TryCreate(raw, UriKind.Absolute, out var url) ||
@@ -187,10 +198,24 @@ public sealed partial class AppController
     {
         try
         {
-            if (Clipboard.GetImage() is { PixelWidth: > 0, PixelHeight: > 0 } image)
+            if (Clipboard.GetDataObject() is { } item)
             {
-                image.Freeze();
-                DetachedEditorWindowController.Open(image);
+                var formats = new[] { ImageEncoder.PngClipboardFormat, ImageEncoder.DibV5ClipboardFormat,
+                    DataFormats.Bitmap, "TIFF", "JPEG", "JFIF", "HEIC", "HEIF", "GIF", "WebP", "AVIF", DataFormats.FileDrop };
+                foreach (var format in formats)
+                {
+                    if (item.GetData(format, autoConvert: false) is not { } value) continue;
+                    var imageData = new DataObject();
+                    imageData.SetData(format, value, autoConvert: false);
+                    if (ClipboardPinService.Image(imageData) is not ClipboardPinResult.Image(var image)) continue;
+                    DetachedEditorWindowController.Open(image);
+                    return;
+                }
+            }
+            if (Clipboard.GetImage() is { PixelWidth: > 0, PixelHeight: > 0 } bitmap)
+            {
+                bitmap.Freeze();
+                DetachedEditorWindowController.Open(bitmap);
                 return;
             }
         }
@@ -198,11 +223,11 @@ public sealed partial class AppController
         Alert.Show(L("No Image on Clipboard"), L("Copy an image to the clipboard first, then try again."), Alert.Style.Informational);
     }
 
-    private void PinFromClipboard()
+    private async void PinFromClipboard()
     {
         try
         {
-            if (Clipboard.GetDataObject() is { } item && ClipboardPinService.Image(item) is ClipboardPinResult.Image(var image))
+            if (await ClipboardPinService.FromClipboard() is ClipboardPinResult.Image(var image))
             {
                 ShowPin(image);
                 return;

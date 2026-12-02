@@ -62,7 +62,9 @@ public partial class App : Application
     {
         var deadline = System.Diagnostics.Stopwatch.StartNew();
         var relaunch = RelaunchHandoff.IsRelaunch(args);
-        var payload = JsonSerializer.Serialize(args.Length > 0 ? args : ["--reopen"]);
+        var payload = JsonSerializer.Serialize(args.Length > 0
+            ? args.Select(AppController.PrepareForwardedArgument).ToArray()
+            : ["--reopen"]);
         do
         {
             try

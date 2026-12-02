@@ -30,6 +30,15 @@ public class AppControllerTests
     public void ParsesURLCommands(string url, string? command, string? argument) =>
         Assert.Equal((command, argument), AppController.ParseURLSchemeAction(url));
 
+    [Fact]
+    public void HandoffResolvesRelativePathsInTheSecondInstance()
+    {
+        const string relative = @"shots\my capture.png";
+        Assert.Equal(Path.GetFullPath(relative), AppController.PrepareForwardedArgument(relative));
+        Assert.Equal("winshot://ocr", AppController.PrepareForwardedArgument("winshot://ocr"));
+        Assert.Equal("--reopen", AppController.PrepareForwardedArgument("--reopen"));
+    }
+
     [Theory]
     [InlineData(true, true, -1576, -176, -1576, -20)]
     [InlineData(true, false, -324, -176, -324, -20)]

@@ -177,6 +177,7 @@ public sealed partial class AppController
     /// <summary>Shows the tray menu at the icon (macOS shows the status item menu on click).</summary>
     private void ShowStatusBarMenu(Point anchor)
     {
+        if (NativeMenu.IsOpen) return;
         if (IsRecordingActive)
         {
             // Recording mode: clicking the icon stops the recording (menu bar stop button).

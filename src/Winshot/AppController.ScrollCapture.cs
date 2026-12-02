@@ -5,6 +5,7 @@ public sealed partial class AppController
     private ScrollCaptureController? _scrollCaptureController;
     private ScrollCapturePreviewPanel? _scrollCapturePreviewPanel;
     private OverlayWindowController? _scrollCaptureOverlayController;
+    private int _scrollCaptureMaxHeight;
 
     /// <param name="rect">Selection in global physical pixels.</param>
     public void OverlayDidRequestScrollCapture(OverlayWindowController controller, Rect rect, ScreenInfo screen)
@@ -16,13 +17,14 @@ public sealed partial class AppController
         {
             ExcludedWindowIDs = _overlayControllers.Select(window => window.WindowNumber).ToList(),
         };
-        controller.SetScrollCaptureState(isActive: true, maxHeight: Defaults.Has("scrollMaxHeight") ? Defaults.Integer("scrollMaxHeight") : 30000);
+        _scrollCaptureMaxHeight = Defaults.Integer("scrollMaxHeight", 30000);
+        controller.SetScrollCaptureState(isActive: true, maxHeight: _scrollCaptureMaxHeight);
 
-        _scrollCapturePreviewPanel = ScrollCapturePreviewPanel.Create(rect, screen);
+        _scrollCapturePreviewPanel = ScrollCapturePreviewPanel.Create(rect, screen, controller.OverlayWindow);
         _scrollCapturePreviewPanel?.OrderFrontRegardless();
 
         void UpdateProgress() =>
-            controller.UpdateScrollCaptureProgress(session.StripCount, session.StitchedPixelSize, session.AutoScrollActive);
+            controller.UpdateScrollCaptureProgress(session.StripCount, session.StitchedPixelSize, _scrollCaptureMaxHeight, session.AutoScrollActive);
 
         session.OnStripAdded = _ => OnMain(() =>
         {
@@ -73,7 +75,7 @@ public sealed partial class AppController
     {
         if (_scrollCaptureController is not { } session) return;
         session.ToggleAutoScroll();
-        controller.UpdateScrollCaptureProgress(session.StripCount, session.StitchedPixelSize, session.IsActive && session.AutoScrollActive);
+        controller.UpdateScrollCaptureProgress(session.StripCount, session.StitchedPixelSize, _scrollCaptureMaxHeight, session.IsActive && session.AutoScrollActive);
     }
 
     private ScrollCaptureController? ClearScrollCapture()
@@ -108,7 +110,7 @@ public sealed partial class AppController
         var id = ScreenshotHistory.Shared.Add(image);
         var (copyImage, save, copyPath) = QuickCaptureMode.Current.ScrollCaptureDelivery(copyRequested);
         if (copyImage) ImageEncoder.CopyToClipboard(image);
-        if (save) ImageSaveService.SaveToConfiguredFolder(image, panelLevel: true, copyPathToClipboard: copyPath);
+        if (save) ImageSaveService.SaveToConfiguredFolder(image, panelLevel: FloatingPanelLevel, copyPathToClipboard: copyPath);
         PlayCopySound();
         ShowFloatingThumbnail(image);
         if (Defaults.Bool("quickCaptureOpenEditor"))

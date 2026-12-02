@@ -45,11 +45,13 @@ public sealed partial class AppController : OverlayWindowControllerDelegate
 
     public void OverlayDidRequestUpload(OverlayWindowController controller, BitmapSource image, CaptureAnnotationData? annotationData)
     {
+#if !OFFLINE
         RememberSelection(controller);
         AddToHistory(image, annotationData);
         DismissOverlays(refocusPreviousApp: false);
         UploadImage(image);
         ReturnFocus(forcePreviousApp: true);
+#endif
     }
 
     // UI Automation and Windows input hooks do not require these macOS permissions.
@@ -107,7 +109,14 @@ public sealed partial class AppController : OverlayWindowControllerDelegate
 
     public BitmapSource? OverlayCrossScreenImage(OverlayWindowController controller)
     {
-        if (!IsUsableSelection(controller.SelectionRect)) return null;
+        var raw = OverlayCrossScreenRawImage(controller);
+        return raw is null ? null : controller.OverlayView.CompositeSnappedWindow(raw);
+    }
+
+    public BitmapSource? OverlayCrossScreenRawImage(OverlayWindowController controller)
+    {
+        var selection = controller.OverlayView.PixelSnappedSelectionRect;
+        if (!IsUsableSelection(selection)) return null;
         var sources = _overlayControllers
             .Where(other => ReferenceEquals(other, controller) || IsUsableSelection(other.RemoteSelectionRect))
             .Where(other => other.ScreenshotImage is not null)
@@ -115,7 +124,7 @@ public sealed partial class AppController : OverlayWindowControllerDelegate
             .ToList();
 
         return sources.Count > 1
-            ? StitchCrossScreenCapture(controller.Screen.LocalToGlobalPixel(controller.SelectionRect), controller.Screen.Scale, sources)
+            ? StitchCrossScreenCapture(controller.Screen.LocalToGlobalPixel(selection), controller.Screen.Scale, sources)
             : null;
     }
 

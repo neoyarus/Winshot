@@ -62,8 +62,10 @@ public sealed partial class AppController
     internal bool ApplicationShouldTerminate(Action? terminate = null)
     {
         if (_quitRequested) return false;
-        if (_recordingStartPending) CancelRecordingCountdown();
         _quitRequested = true;
+        if (_recordingStartPending) CancelRecordingCountdown();
+        if (_scrollCaptureController is not null) ClearScrollCapture()?.CancelSession();
+        if (_captureCancellation is not null) DismissOverlays();
         var decision = _terminationCoordinator.Request(
             IsRecordingActive || MediaExportCoordinator.Shared.HasActiveJobs || ScreenshotHistory.Shared.HasPendingWrites,
             async () =>
@@ -76,8 +78,13 @@ public sealed partial class AppController
                     await waiter.Task;
                 }
 
-                await MediaExportCoordinator.Shared.WaitUntilIdle();
-                await ScreenshotHistory.Shared.WaitUntilIdle();
+                try { await ApplicationTerminationCoordinator.DrainPendingWork(); }
+                catch (Exception ex)
+                {
+                    _quitRequested = false;
+                    Log.Error("Draining pending work failed", ex);
+                    throw;
+                }
             },
             terminate ?? (() => Application.Current.Shutdown()));
 
@@ -138,7 +145,7 @@ public sealed partial class AppController
             CaptureShortcut(() => StartCapture(CaptureMode.Area)),
             CaptureShortcut(() => StartCapture(CaptureMode.FullScreen)),
             CaptureShortcut(() => ToggleRecording(CaptureMode.RecordArea)),
-            CaptureShortcut(() => ToggleRecording(CaptureMode.RecordFullScreen)),
+            CaptureShortcut(() => StartCapture(CaptureMode.RecordFullScreen)),
             ShowHistoryOverlay,
             CaptureShortcut(() => StartCapture(CaptureMode.Ocr)),
             CaptureShortcut(() => StartCapture(CaptureMode.Quick)),

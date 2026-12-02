@@ -4,6 +4,7 @@ namespace Winshot;
 
 public sealed partial class AppController : PinWindowControllerDelegate
 {
+    private const int FloatingPanelLevel = 3;
     private readonly List<FloatingThumbnailController> _thumbnailControllers = [];
     private readonly List<PinWindowController> _pinControllers = [];
 
@@ -39,8 +40,8 @@ public sealed partial class AppController : PinWindowControllerDelegate
         };
         controller.OnSuspended = ReflowThumbnails;
         controller.OnCopy = () => ImageEncoder.CopyToClipboard(controller.Image);
-        controller.OnSave = () => ImageSaveService.Save(controller.Image, panelLevel: true, completion: PlaySoundIfSaved);
-        controller.OnSaveAs = () => ImageSaveService.ShowSavePanel(controller.Image, panelLevel: true, completion: PlaySoundIfSaved);
+        controller.OnSave = () => ImageSaveService.Save(controller.Image, panelLevel: FloatingPanelLevel, completion: PlaySoundIfSaved);
+        controller.OnSaveAs = () => ImageSaveService.ShowSavePanel(controller.Image, panelLevel: FloatingPanelLevel, completion: PlaySoundIfSaved);
         controller.OnPin = () =>
         {
             AddToHistory(controller.Image, controller.AnnotationData);
@@ -62,11 +63,13 @@ public sealed partial class AppController : PinWindowControllerDelegate
                 },
                 onClose: () => ThumbnailEditorDidClose(controller)));
         };
+#if !OFFLINE
         controller.OnUpload = () =>
         {
             AddToHistory(controller.Image, controller.AnnotationData);
             UploadImage(controller.Image);
         };
+#endif
         controller.OnTransform = transformed =>
         {
             if (controller.HistoryEntryID is { } id)
@@ -193,23 +196,24 @@ public sealed partial class AppController : PinWindowControllerDelegate
 
         var template = Defaults.String(FilenameFormatter.UserDefaultsKey) ?? FilenameFormatter.DefaultTemplate;
         if (!template.Contains("{index}", StringComparison.Ordinal)) template += "-{index}";
-        var date = DateTime.Now;
-        var extension = ImageEncoder.FileExtension;
-        var saved = new List<FloatingThumbnailController>();
+        var date = DateTimeOffset.Now;
+        var saved = new List<int>();
         Exception? failure = null;
         var folder = panel.FolderName;
         MediaExportCoordinator.Shared.Start(Path.GetFileName(folder), L("Saving..."),
             (cancellation, progress) => Task.Run(() =>
             {
+                var format = ImageEncoder.CurrentFormat;
                 for (int i = 0; i < images.Length; i++)
                 {
                     cancellation.Check();
                     try
                     {
-                        var data = ImageEncoder.Encode(images[i]) ?? throw new InvalidDataException(L("Save failed"));
+                        var encoded = new ImageEncoder.PreparedImage(images[i], format);
+                        var data = encoded.Encode() ?? throw new InvalidDataException(L("Save failed"));
                         var name = FilenameFormatter.Format(template, index: i + 1, date: date);
-                        AtomicFile.WriteAllBytes(Path.Combine(folder, $"{name}.{extension}"), data);
-                        saved.Add(thumbnails[i]);
+                        AtomicFile.WriteAllBytes(Path.Combine(folder, $"{name}.{encoded.Format.FileExtension}"), data);
+                        saved.Add(i);
                     }
                     catch (Exception ex) { failure ??= ex; }
                     progress((i + 1d) / images.Length);
@@ -221,7 +225,9 @@ public sealed partial class AppController : PinWindowControllerDelegate
                 if (failure is not null) ShowFailureToast($"{L("Save failed")}: {failure.Message}");
                 if (saved.Count == 0) return;
                 PlayCopySound();
-                DismissThumbnails(saved.Where(thumb => !thumb.IsSuspended).ToArray());
+                DismissThumbnails(saved
+                    .Where(index => !thumbnails[index].IsSuspended && ReferenceEquals(thumbnails[index].Image, images[index]))
+                    .Select(index => thumbnails[index]).ToArray());
             });
     }
 

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 
 namespace Winshot;
 
@@ -17,6 +16,7 @@ public sealed partial class AppController
     private bool _nextRecordingIsGif;
     private string? _capturedWindowTitle;
     private string? _capturedAppName;
+    private IReadOnlyList<WindowInfo>? _captureWindowSnapshot;
     private Window? _countdownWindow;
     private DispatcherTimer? _countdownTimer;
     private long _captureStartedAt;
@@ -79,8 +79,11 @@ public sealed partial class AppController
         _restoreLastAreaPending = mode == CaptureMode.LastArea;
         _nextRecordingIsGif = mode == CaptureMode.RecordGif;
         RememberForeground();
+        NativeMenu.Cancel();
         _capturedWindowTitle = null;
         _capturedAppName = null;
+        _captureWindowSnapshot = null;
+        if (_screens.Count == 0) _screens = ScreenInfo.All;
 
         if (!Defaults.Bool("rememberLastTool", true))
         {
@@ -141,7 +144,7 @@ public sealed partial class AppController
             var pointer = ScreenInfo.CursorGlobalPixel;
             var priority = context.Screens.FirstOrDefault(screen => screen.ContainsGlobalPixel(pointer)) ?? context.Screens.FirstOrDefault();
             var dispatcher = Dispatcher.CurrentDispatcher;
-            var captures = await Task.Run(() => ScreenCaptureManager.CaptureAllScreensImmediately(
+            var captureTask = Task.Run(() => ScreenCaptureManager.CaptureAllScreensImmediately(
                 context, priorityScreen: priority, cancellationToken: token, onCapture: capture =>
                 {
                     dispatcher.Invoke(() =>
@@ -150,6 +153,8 @@ public sealed partial class AppController
                             InstallAndShowOverlay(capture, mode, targetLanguage, priority, delay > 0);
                     }, DispatcherPriority.Input);
                 }), token);
+            _ = ResolveWindowSnapshotAsync(session);
+            var captures = await captureTask;
 
             if (token.IsCancellationRequested) return;
             if (captures.Count == 0)
@@ -178,12 +183,30 @@ public sealed partial class AppController
         }
     }
 
+    private async Task ResolveWindowSnapshotAsync(CancellationTokenSource session)
+    {
+        try
+        {
+            var windows = await Task.Run(() => WindowList.Snapshot());
+            if (!ReferenceEquals(_captureCancellation, session)) return;
+            _captureWindowSnapshot = windows;
+            foreach (var controller in _overlayControllers)
+            {
+                if (controller.HasSelection) continue;
+                controller.SetWindowSnapshot(windows);
+                controller.RefreshSnapMode();
+            }
+        }
+        catch (Exception ex) { Log.Error("Resolving window snap targets failed", ex); }
+    }
+
     private void InstallAndShowOverlay(CapturedScreen capture, CaptureMode mode, string? targetLanguage, ScreenInfo? priority, bool autoStartRecord)
     {
         var controller = PooledController(capture.Screen);
         controller.OverlayDelegate = this;
         controller.CapturedWindowTitle = _capturedWindowTitle;
         controller.CapturedAppName = _capturedAppName;
+        controller.SetWindowSnapshot(_captureWindowSnapshot ?? []);
         switch (mode)
         {
             case CaptureMode.RecordArea:
@@ -241,6 +264,7 @@ public sealed partial class AppController
         session?.Cancel();
         session?.Dispose();
         _restoreLastAreaPending = false;
+        _captureWindowSnapshot = null;
         _selectionOwner = null;
         _selectionGlobalRect = Rect.Empty;
         foreach (var controller in _overlayControllers) controller.Dismiss();
@@ -256,9 +280,8 @@ public sealed partial class AppController
     {
         if (!IsUsableSelection(globalRect)) return;
         var bounds = screen.PixelBounds;
-        Defaults.Set("lastSelectionRect", globalRect.ToString(CultureInfo.InvariantCulture));
-        Defaults.Set("lastSelectionScreenFrame",
-            new Rect(bounds.X, bounds.Y, bounds.Width, bounds.Height).ToString(CultureInfo.InvariantCulture));
+        Defaults.Set("lastSelectionRect", new[] { globalRect.X, globalRect.Y, globalRect.Width, globalRect.Height });
+        Defaults.Set("lastSelectionScreenFrame", new[] { bounds.X, bounds.Y, bounds.Width, bounds.Height });
     }
 
     private static bool IsUsableSelection(Rect rect) => !rect.IsEmpty && rect.Width > 1 && rect.Height > 1 &&
@@ -266,6 +289,11 @@ public sealed partial class AppController
 
     private static Rect ReadSelectionRect(string key)
     {
+        if (Defaults.Decode<double[]>(key) is [var x, var y, var width, var height] &&
+            width >= 0 && height >= 0 && double.IsFinite(x) && double.IsFinite(y) &&
+            double.IsFinite(width) && double.IsFinite(height))
+            return new Rect(x, y, width, height);
+
         var value = Defaults.String(key);
         if (string.IsNullOrWhiteSpace(value)) return Rect.Empty;
         try { return Rect.Parse(value); }
@@ -312,7 +340,7 @@ public sealed partial class AppController
         _countdownWindow = window;
         window.MakeToolWindow();
         window.ExcludeFromCapture();
-        window.SetClickThrough(clickThrough);
+        if (clickThrough) window.SetClickThrough(true);
         int size = (int)Math.Round(140 * screen.Scale);
         window.SetPixelBounds(new Int32Rect((int)Math.Round(center.X - size / 2.0), (int)Math.Round(center.Y - size / 2.0), size, size));
         window.PreviewKeyDown += (_, args) =>

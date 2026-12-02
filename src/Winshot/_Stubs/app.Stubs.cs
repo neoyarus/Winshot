@@ -22,6 +22,7 @@ public interface OverlayWindowControllerDelegate
     void OverlayDidRemoteResizeSelection(OverlayWindowController controller, Rect globalRect);
     void OverlayDidFinishRemoteResize(OverlayWindowController controller, Rect globalRect);
     BitmapSource? OverlayCrossScreenImage(OverlayWindowController controller);
+    BitmapSource? OverlayCrossScreenRawImage(OverlayWindowController controller) => null;
     void OverlayDidChangeSnapMode(OverlayWindowController controller);
     void OverlayDidRequestRestoreLastSelection(OverlayWindowController controller) { }
 }
@@ -30,6 +31,8 @@ public interface OverlayWindowControllerDelegate
 public sealed class OverlayWindowController(ScreenInfo screen)
 {
     public ScreenInfo Screen { get; } = screen;
+    public OverlayView OverlayView { get; } = new();
+    public Window? OverlayWindow => null;
     public OverlayWindowControllerDelegate? OverlayDelegate { get; set; }
     public string? CapturedWindowTitle { get; set; }
     public string? CapturedAppName { get; set; }
@@ -47,6 +50,7 @@ public sealed class OverlayWindowController(ScreenInfo screen)
     public void WarmPanel() { }
     public void TearDown() { }
     public void SetScreenshot(BitmapSource image) { }
+    public void SetWindowSnapshot(IReadOnlyList<WindowInfo> candidates) { }
     public void ShowOverlay() { }
     public void MakeKey() { }
     public void Dismiss() { }
@@ -63,18 +67,19 @@ public sealed class OverlayWindowController(ScreenInfo screen)
     public void ClearSelection() { }
     public void SetRemoteSelection(Rect rect, Rect fullRect = default) { }
     public void RefreshSnapMode() { }
-    public void SetScrollCaptureState(bool isActive, int stripCount = 0, Size pixelSize = default,
-        bool autoScrolling = false, int maxHeight = 30000) { }
-    public void UpdateScrollCaptureProgress(int stripCount, Size pixelSize, bool autoScrolling) { }
+    public void SetScrollCaptureState(bool isActive, int stripCount = 0, Size pixelSize = default, int maxHeight = 0) { }
+    public void UpdateScrollCaptureProgress(int stripCount, Size pixelSize, int maxHeight, bool autoScrolling = false) { }
 }
 
 // STUB(overlay)
 public sealed record CaptureAnnotationData(BitmapSource RawImage, List<Annotation> Annotations, CaptureEditState? EditState = null);
 
 // STUB(overlay)
-public static class OverlayView
+public sealed class OverlayView
 {
     public static void ResetRememberedTool() { }
+    public Rect PixelSnappedSelectionRect => Rect.Empty;
+    public BitmapSource CompositeSnappedWindow(BitmapSource image) => image;
 }
 
 // STUB(model)
@@ -132,7 +137,7 @@ public sealed class CountdownView : FrameworkElement
 }
 
 // STUB(editor)
-public sealed record PinSource(Rect Rect, Point? ContentOrigin = null);
+public readonly record struct PinSource(Rect Rect, Point? ContentOrigin = null);
 
 // STUB(editor)
 public interface PinWindowControllerDelegate
@@ -154,7 +159,7 @@ public enum FloatingThumbnailCorner { BottomRight, BottomLeft, TopRight, TopLeft
 // STUB(editor)
 public sealed class FloatingThumbnailStackPlan
 {
-    public FloatingThumbnailStackPlan(List<string?> existingEntryIDs, string? newEntryID, bool stacking) { }
+    public FloatingThumbnailStackPlan(IReadOnlyList<string?> existingEntryIDs, string? newEntryID, bool stacking) { }
     public int? UpdateIndex => null;
     public IReadOnlyList<int> DismissIndices => [];
 }
@@ -203,9 +208,9 @@ public sealed class DetachedEditorWindowController
     }
 
     public static bool FocusEditor(string projectURL) => false;
-    public static void Open(BitmapSource image, AnnotationTool? tool = null, Color? color = null, double? strokeWidth = null,
+    public static DetachedEditorWindowController Open(BitmapSource image, AnnotationTool? tool = null, Color? color = null, double? strokeWidth = null,
         List<Annotation>? annotations = null, string? historyEntryID = null, bool fromCapture = false,
-        bool disableBeautify = false, CaptureEditState? editState = null, string? projectURL = null, Hooks? hooks = null) { }
+        bool disableBeautify = false, CaptureEditState? editState = null, string? projectURL = null, Hooks? hooks = null) => new();
 }
 
 // STUB(editor)
@@ -250,7 +255,6 @@ public sealed class ScreenshotHistory
     public EditableCapture? LoadEditableCapture(HistoryEntry entry) => null;
     public void RemoveEntry(string id) { }
     public void Clear() { }
-    public Task WaitUntilIdle() => Task.CompletedTask;
 }
 
 // STUB(services)
@@ -264,9 +268,29 @@ public sealed class CaptureSound
 // STUB(services)
 public static class ImageEncoder
 {
-    public static string FileExtension => "png";
-    public static byte[]? Encode(BitmapSource image) => null;
+    public enum Format { Png }
+    public static Format CurrentFormat => Format.Png;
+    public const string PngClipboardFormat = "PNG";
+    public static string DibV5ClipboardFormat => DataFormats.GetDataFormat(17).Name;
+
+    public sealed class PreparedImage
+    {
+        public PreparedImage(BitmapSource source, Format? format = null) { }
+        public Format Format => Format.Png;
+        public byte[]? Encode() => null;
+    }
+
     public static void CopyToClipboard(BitmapSource image) { }
+    internal static Task SetClipboard(DataObject data, Func<bool>? isCurrent = null) => Task.CompletedTask;
+}
+
+// STUB(services)
+public static class ImageEncoderFormatExtensions
+{
+    extension(ImageEncoder.Format format)
+    {
+        public string FileExtension => "png";
+    }
 }
 
 // STUB(services)
@@ -275,15 +299,15 @@ public static class ImageSaveService
     public static Action<string>? OnFailure { get; set; }
 
     public static void Save(BitmapSource image, SaveActionPreference? action = null, string? windowTitle = null,
-        string? appName = null, bool? panelLevel = null, Window? sheetWindow = null, bool activateApp = true,
+        string? appName = null, int? panelLevel = null, Window? sheetWindow = null, bool activateApp = true,
         bool? copyPathToClipboard = null, Action<bool>? completion = null) => completion?.Invoke(false);
 
     public static void SaveToConfiguredFolder(BitmapSource image, string? windowTitle = null, string? appName = null,
-        bool? panelLevel = null, Window? sheetWindow = null, bool activateApp = true,
+        int? panelLevel = null, Window? sheetWindow = null, bool activateApp = true,
         bool? copyPathToClipboard = null, Action<bool>? completion = null) => completion?.Invoke(false);
 
     public static void ShowSavePanel(BitmapSource image, string? suggestedFilename = null, string? windowTitle = null,
-        string? appName = null, bool? panelLevel = null, Window? sheetWindow = null, bool activateApp = true,
+        string? appName = null, int? panelLevel = null, Window? sheetWindow = null, bool activateApp = true,
         bool? copyPathToClipboard = null, Action<bool>? completion = null) => completion?.Invoke(false);
 
     public static void CreateSubfolders(string destination, string? below) { }
@@ -303,10 +327,10 @@ public static class FilenameFormatter
     public const string RecordingNoAppUserDefaultsKey = "recordingFilenameTemplateNoApp";
     public const string DefaultRecordingTemplate = "Recording {date} at {time}";
     public static string? AppNameForTemplate(string? name) => name;
-    public static string Format(string template, string? noAppTemplate = null, string? windowTitle = null,
-        string? appName = null, int? index = null, DateTime? date = null, string? fallback = null) => "";
+    public static string Format(string template, string? windowTitle = null,
+        string? appName = null, int? index = null, DateTimeOffset? date = null, string fallback = DefaultTemplate) => "";
     public static List<string> FormatRelativePath(string template, string? noAppTemplate = null, string? windowTitle = null,
-        string? appName = null, int? index = null, DateTime? date = null, string? fallback = null) => [];
+        string? appName = null, int? index = null, DateTimeOffset? date = null, string fallback = DefaultTemplate) => [];
 }
 
 // STUB(services)
@@ -335,6 +359,7 @@ public abstract record ClipboardPinResult
 public static class ClipboardPinService
 {
     public static ClipboardPinResult Image(IDataObject item) => new ClipboardPinResult.Unsupported();
+    public static Task<ClipboardPinResult> FromClipboard() => Task.FromResult<ClipboardPinResult>(new ClipboardPinResult.Unsupported());
 }
 
 // STUB(services)
@@ -352,6 +377,7 @@ public sealed class ApplicationTerminationCoordinator
 {
     public enum TerminateReply { TerminateNow, TerminateCancel }
     public TerminateReply Request(bool hasActiveWork, Func<Task> drain, Action terminate) => TerminateReply.TerminateNow;
+    public static Task DrainPendingWork() => Task.CompletedTask;
 }
 
 // STUB(services)
@@ -366,7 +392,6 @@ public sealed class MediaExportCoordinator
     public sealed class Job;
     public static MediaExportCoordinator Shared { get; } = new();
     public bool HasActiveJobs => false;
-    public Task WaitUntilIdle() => Task.CompletedTask;
     public Job Start(string title, string status, Func<MediaExportCancellation, Action<double>, Task> operation,
         Action<Exception?> completion) => new();
 }
@@ -374,6 +399,7 @@ public sealed class MediaExportCoordinator
 // STUB(services)
 public sealed class MediaExportCancellation
 {
+    public bool IsCancelled => false;
     public void Check() { }
     public void BeginPublication() { }
 }
@@ -382,6 +408,7 @@ public sealed class MediaExportCancellation
 public sealed class AtomicMediaSave : IDisposable
 {
     public AtomicMediaSave(string destinationURL) { }
+    public string StagingURL => throw new NotImplementedException();
     public void CopySource(string sourceURL, bool allowClone = true, Action? checkCancellation = null, Action<double>? progress = null) { }
     public void Commit(bool overwritingExisting = true, Action? beforePublish = null) { }
     public void Dispose() { }
@@ -419,7 +446,7 @@ public sealed class OCRResultController
 }
 
 // STUB(intelligence)
-public sealed record ImageUploadResult(string Link, string DeleteURL);
+public readonly record struct ImageUploadResult(string Link, string DeleteURL);
 
 // STUB(intelligence)
 public static class ImageUploader
@@ -432,7 +459,7 @@ public sealed class GoogleDriveUploader
 {
     public static GoogleDriveUploader Shared { get; } = new();
     public bool IsSignedIn => false;
-    public void UploadImage(BitmapSource image, Action<double>? progress = null, Action<string?, Exception?>? completion = null) { }
+    public void UploadImage(BitmapSource image, Action<string?, Exception?> completion, Action<double>? progress = null) { }
 }
 
 // STUB(intelligence)
@@ -440,7 +467,7 @@ public sealed class S3Uploader
 {
     public static S3Uploader Shared { get; } = new();
     public bool IsConfigured => false;
-    public void UploadImage(BitmapSource image, Action<double>? progress = null, Action<string?, Exception?>? completion = null) { }
+    public void UploadImage(BitmapSource image, Action<string?, Exception?> completion, Action<double>? progress = null) { }
 }
 
 // STUB(recording)
@@ -468,9 +495,8 @@ public sealed class CursorTelemetryRecorder
 }
 
 // STUB(recording)
-public sealed class RecordingHUDPanel
+public sealed class RecordingHUDPanel : Window
 {
-    public IntPtr WindowNumber => IntPtr.Zero;
     public bool UserHasDragged => false;
     public Action? OnStopRecording { get; set; }
     public Action? OnPauseRecording { get; set; }
@@ -478,49 +504,41 @@ public sealed class RecordingHUDPanel
     public void SetPaused(bool paused) { }
     public void Update(int elapsedSeconds) { }
     public void PositionOnScreen(Rect relativeTo, ScreenInfo screen) { }
-    public void OrderFrontRegardless() { }
-    public void Close() { }
 }
 
 // STUB(recording)
-public sealed class SelectionBorderOverlay
+public sealed class SelectionBorderOverlay : Window
 {
     public SelectionBorderOverlay(ScreenInfo screen) { }
-    public IntPtr WindowNumber => IntPtr.Zero;
     public void SetSelectionRect(Rect rect) { }
-    public void OrderFrontRegardless() { }
-    public void Close() { }
 }
 
 // STUB(recording)
-public sealed class MouseHighlightOverlay
+public sealed class MouseHighlightOverlay : Window
 {
     public MouseHighlightOverlay(ScreenInfo screen) { }
-    public IntPtr WindowNumber => IntPtr.Zero;
-    public void OrderFrontRegardless() { }
     public void StartMonitoring() { }
     public void StopMonitoring() { }
-    public void Close() { }
 }
 
 // STUB(recording)
-public sealed class KeystrokeOverlay
+public sealed class KeystrokeOverlay : Window
 {
     public KeystrokeOverlay(ScreenInfo screen) { }
-    public IntPtr WindowNumber => IntPtr.Zero;
-    public Action<ushort, uint, string?>? OnKey { get; set; }
+    public Action<ushort, uint, string>? OnKey { get; set; }
     public void SetRecordingRect(Rect rect) { }
-    public void OrderFrontRegardless() { }
     public void StartMonitoring() { }
     public void StopMonitoring() { }
-    public void Close() { }
 }
 
 // STUB(recording)
-public enum WebcamShape { Circle }
+public enum WebcamShape { Circle, RoundedRect }
 
 // STUB(recording)
-public static class WebcamSize
+public enum WebcamPosition { BottomRight, BottomLeft, TopRight, TopLeft }
+
+// STUB(recording)
+public static class WebcamSizeExtensions
 {
     public static double SavedPoints => 0;
 }
@@ -528,25 +546,22 @@ public static class WebcamSize
 // STUB(recording)
 public static class WebcamPlacement
 {
-    public static string SavedPosition => "";
+    public static WebcamPosition SavedPosition => WebcamPosition.BottomRight;
     public static Point? SavedFreeCenter => null;
 }
 
 // STUB(recording)
-public sealed class WebcamOverlay
+public sealed class WebcamOverlay : Window
 {
     public WebcamOverlay(ScreenInfo screen) { }
-    public Rect Frame => Rect.Empty;
-    public IntPtr WindowNumber => IntPtr.Zero;
     public Action<Rect>? OnFrameChanged { get; set; }
-    public void Configure(string position, double size, WebcamShape shape, Rect recordingRect, Point? freeCenter) { }
+    public Action<Exception>? OnPreviewFailure { get; set; }
+    public void Configure(WebcamPosition position, double size, WebcamShape shape, Rect recordingRect, Point? freeCenter = null) { }
     public void StartPreview(string? deviceUID) { }
     public void StopPreview() { }
     public void SetDraggable(bool draggable) { }
-    public void OrderFrontRegardless() { }
     public bool StartFrameTap(Action<BitmapSource, double> handler) => false;
     public void StopFrameTap() { }
-    public void Close() { }
 }
 
 // STUB(recording)
@@ -577,7 +592,8 @@ public static class MicrophoneDeviceSelection
 // STUB(recording)
 public static class RecordingGIFConverter
 {
-    public static Task Convert(string source, string to, int fps, double scale, MediaExportCancellation cancellation, Action<double> progress) =>
+    public static Task Convert(string source, string output, int fps, double scale, CancellationToken cancellation = default,
+        Action<double>? progress = null) =>
         Task.FromException(new NotImplementedException());
 }
 
