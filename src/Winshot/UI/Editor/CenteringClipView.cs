@@ -41,6 +41,9 @@ public class CenteringClipView : ScrollViewer
         Background = ColorExtensions.White(.15, 1).ToBrush();
         HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        // NSScrollView overlay scrollers instead of the Windows classic scroll bars.
+        Resources.MergedDictionaries.Add(MacControls.CreateResources());
+        Style = (Style)FindResource("MacOverlayScrollViewer");
         CanContentScroll = false;
         DocumentView.IsManipulationEnabled = false;
         IsManipulationEnabled = true;

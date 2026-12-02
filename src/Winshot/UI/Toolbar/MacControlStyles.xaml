@@ -231,6 +231,69 @@
         </Setter>
     </Style>
 
+    <!-- NSScrollView overlay scrollers (both axes): thin rounded thumbs drawn over the content, no track. -->
+    <ControlTemplate x:Key="MacOverlayThumb" TargetType="Thumb">
+        <Border Background="{DynamicResource MacTrack}" CornerRadius="3.5"/>
+    </ControlTemplate>
+    <ControlTemplate x:Key="MacInvisiblePage" TargetType="RepeatButton">
+        <Grid Background="Transparent"/>
+    </ControlTemplate>
+    <Style x:Key="MacOverlayScrollViewer" TargetType="ScrollViewer">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ScrollViewer">
+                    <Grid Background="{TemplateBinding Background}">
+                        <ScrollContentPresenter x:Name="PART_ScrollContentPresenter"
+                                                Margin="{TemplateBinding Padding}"
+                                                CanContentScroll="{TemplateBinding CanContentScroll}"/>
+                        <ScrollBar x:Name="PART_VerticalScrollBar" Orientation="Vertical" Width="7"
+                                   Margin="0,3,3,12" HorizontalAlignment="Right"
+                                   Maximum="{TemplateBinding ScrollableHeight}" ViewportSize="{TemplateBinding ViewportHeight}"
+                                   Value="{Binding VerticalOffset, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"
+                                   Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}">
+                            <ScrollBar.Template>
+                                <ControlTemplate TargetType="ScrollBar">
+                                    <Track x:Name="PART_Track" IsDirectionReversed="True" Orientation="Vertical">
+                                        <Track.DecreaseRepeatButton>
+                                            <RepeatButton Command="ScrollBar.PageUpCommand" Template="{StaticResource MacInvisiblePage}"/>
+                                        </Track.DecreaseRepeatButton>
+                                        <Track.Thumb>
+                                            <Thumb MinHeight="18" Template="{StaticResource MacOverlayThumb}"/>
+                                        </Track.Thumb>
+                                        <Track.IncreaseRepeatButton>
+                                            <RepeatButton Command="ScrollBar.PageDownCommand" Template="{StaticResource MacInvisiblePage}"/>
+                                        </Track.IncreaseRepeatButton>
+                                    </Track>
+                                </ControlTemplate>
+                            </ScrollBar.Template>
+                        </ScrollBar>
+                        <ScrollBar x:Name="PART_HorizontalScrollBar" Orientation="Horizontal" Height="7"
+                                   Margin="3,0,12,3" VerticalAlignment="Bottom"
+                                   Maximum="{TemplateBinding ScrollableWidth}" ViewportSize="{TemplateBinding ViewportWidth}"
+                                   Value="{Binding HorizontalOffset, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"
+                                   Visibility="{TemplateBinding ComputedHorizontalScrollBarVisibility}">
+                            <ScrollBar.Template>
+                                <ControlTemplate TargetType="ScrollBar">
+                                    <Track x:Name="PART_Track" Orientation="Horizontal">
+                                        <Track.DecreaseRepeatButton>
+                                            <RepeatButton Command="ScrollBar.PageLeftCommand" Template="{StaticResource MacInvisiblePage}"/>
+                                        </Track.DecreaseRepeatButton>
+                                        <Track.Thumb>
+                                            <Thumb MinWidth="18" Template="{StaticResource MacOverlayThumb}"/>
+                                        </Track.Thumb>
+                                        <Track.IncreaseRepeatButton>
+                                            <RepeatButton Command="ScrollBar.PageRightCommand" Template="{StaticResource MacInvisiblePage}"/>
+                                        </Track.IncreaseRepeatButton>
+                                    </Track>
+                                </ControlTemplate>
+                            </ScrollBar.Template>
+                        </ScrollBar>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <Style x:Key="MacComboItem" TargetType="ComboBoxItem">
         <Setter Property="Padding" Value="8,3"/>
         <Setter Property="Template">
