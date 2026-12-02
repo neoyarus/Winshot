@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Globalization;
 using Windows.Graphics.Imaging;
@@ -9,6 +10,15 @@ namespace Winshot;
 
 public static partial class VisionOCR
 {
+    private static readonly Lazy<bool> MicroQrNativeLibrary = new(() =>
+    {
+        NativeLibrary.SetDllImportResolver(typeof(ZXingCpp.BarcodeReader).Assembly, (name, _, _) =>
+            string.Equals(Path.GetFileNameWithoutExtension(name), "ZXing", StringComparison.OrdinalIgnoreCase)
+                ? NativeLibrary.Load(Path.Combine(AppPaths.InstallDirectory, "Winshot.ZXing.Native.dll"))
+                : IntPtr.Zero);
+        return true;
+    });
+
     public static IReadOnlyList<string> UserLanguages()
     {
         var languages = GlobalizationPreferences.Languages.ToList();
@@ -144,6 +154,7 @@ public static partial class VisionOCR
         var codes = new List<QRCodePayload>();
         try
         {
+            _ = MicroQrNativeLibrary.Value;
             using var reader = new ZXingCpp.BarcodeReader { Formats = ZXingCpp.BarcodeFormat.MicroQRCode };
             foreach (var code in reader.Read(pixels, width, height, ZXingCpp.ImageFormat.Lum, width))
             {

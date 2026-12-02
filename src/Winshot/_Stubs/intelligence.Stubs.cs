@@ -26,3 +26,26 @@ public static class EditorCommandShortcutManager
     public enum Action { Undo, Redo }
     public static Action? ActionFor(KeyEventArgs e) => null;
 }
+
+#if !OFFLINE
+// STUB(services)
+public static class FilenameFormatter
+{
+    public static string DefaultImageFilename(string? windowTitle = null, int? index = null, string fileExtension = "png") => "Screenshot.png";
+}
+
+// STUB(services)
+public sealed class MediaExportCancellation
+{
+    public void BeginPublication() { }
+}
+
+// STUB(services)
+public sealed class MediaExportCoordinator
+{
+    public sealed class Job;
+    public static MediaExportCoordinator Shared { get; } = new();
+    public Job Start(string title, string status, Func<MediaExportCancellation, Action<double>, Task> operation,
+        Action<Exception?> completion) => throw new NotImplementedException();
+}
+#endif
