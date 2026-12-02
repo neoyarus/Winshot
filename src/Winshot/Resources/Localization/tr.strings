@@ -614,6 +614,7 @@
 "Clear History?" = "Geçmiş Temizlensin mi?";
 "This will permanently delete all screenshots from history." = "Bu işlem, geçmişteki tüm ekran görüntülerini kalıcı olarak siler.";
 "Click \"Set\" and press a key combination with at least one modifier (⌘, ⌥, ⌃, ⇧) to set a shortcut." = "\"Ayarla\"ya tıklayın ve kısayol atamak için en az bir değiştirici tuş (⌘, ⌥, ⌃, ⇧) içeren bir tuş kombinasyonuna basın.";
+"Click a shortcut and press a key combination to change it, or + to add another." = "Bir kısayolu değiştirmek için üzerine tıklayın ve bir tuş kombinasyonuna basın. Başka bir kısayol eklemek için + düğmesine tıklayın.";
 "Files are uploaded to this folder in your Google Drive. Leave empty to use \"macshot\". macshot can only use folders it created itself, so a folder you made in Drive with the same name won't be reused. A new one is created instead. Everything stays private and nothing is shared publicly." = "Dosyalar, Google Drive'ınızdaki bu klasöre yüklenir. \"macshot\" kullanmak için boş bırakın. macshot yalnızca kendi oluşturduğu klasörleri kullanabilir; bu nedenle Drive'da aynı adla oluşturduğunuz bir klasör yeniden kullanılmaz, bunun yerine yeni bir klasör oluşturulur. Her şey gizli kalır, hiçbir şey herkesle paylaşılmaz.";
 
 "Pressure" = "Basınç";

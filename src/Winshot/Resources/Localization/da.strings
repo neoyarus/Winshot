@@ -616,6 +616,7 @@
 "Clear History?" = "Ryd historik?";
 "This will permanently delete all screenshots from history." = "Dette vil permanent slette alle skærmbilleder fra historikken.";
 "Click \"Set\" and press a key combination with at least one modifier (⌘, ⌥, ⌃, ⇧) to set a shortcut." = "Klik på \"Indstil\" og tryk på en tastekombination med mindst én modifikator (⌘, ⌥, ⌃, ⇧) for at angive en genvej.";
+"Click a shortcut and press a key combination to change it, or + to add another." = "Klik på en genvej, og tryk på en tastekombination for at ændre den, eller klik på + for at tilføje endnu en.";
 "Files are uploaded to this folder in your Google Drive. Leave empty to use \"macshot\". macshot can only use folders it created itself, so a folder you made in Drive with the same name won't be reused. A new one is created instead. Everything stays private and nothing is shared publicly." = "Filer uploades til denne mappe på dit Google Drev. Lad feltet være tomt for at bruge \"macshot\". macshot kan kun bruge mapper, som det selv har oprettet, så en mappe med samme navn, som du har lavet i Drev, genbruges ikke, i stedet oprettes en ny. Alt forbliver privat, intet deles offentligt.";
 
 "Pressure" = "Tryk";

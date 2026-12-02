@@ -620,6 +620,7 @@
 "Clear History?" = "Törli az előzményeket?";
 "This will permanently delete all screenshots from history." = "Ez véglegesen törli az összes képernyőképet az előzményekből.";
 "Click \"Set\" and press a key combination with at least one modifier (⌘, ⌥, ⌃, ⇧) to set a shortcut." = "Kattintson a \"Beállítás\" gombra, majd nyomjon meg egy billentyűkombinációt legalább egy módosítóbillentyűvel (⌘, ⌥, ⌃, ⇧) a gyorsbillentyű beállításához.";
+"Click a shortcut and press a key combination to change it, or + to add another." = "Egy gyorsbillentyű módosításához kattintson rá, majd nyomjon meg egy billentyűkombinációt. További gyorsbillentyű hozzáadásához kattintson a + gombra.";
 "Files are uploaded to this folder in your Google Drive. Leave empty to use \"macshot\". macshot can only use folders it created itself, so a folder you made in Drive with the same name won't be reused. A new one is created instead. Everything stays private and nothing is shared publicly." = "A fájlok ebbe a mappába töltődnek fel a Google Drive-on. Hagyd üresen a \"macshot\" használatához. A macshot csak az általa létrehozott mappákat tudja használni, ezért a Drive-ban általad létrehozott, azonos nevű mappát nem használja újra, helyette új mappát hoz létre. Minden privát marad, semmi nem kerül nyilvános megosztásra.";
 
 "Pressure" = "Nyomás";

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -171,6 +172,26 @@ public class EditorCommandShortcutTests : ShortcutDefaultsTest
     }
 
     [Fact]
+    public void EachRedoChordCanBeChangedOrRemovedOnItsOwn()
+    {
+        var other = new Chord("r", ModifierKeys.Control);
+        EditorCommandShortcutManager.SetShortcut(other, Command.Redo, 1);
+        Assert.Equal([Redo, other], EditorCommandShortcutManager.Shortcuts(Command.Redo));
+        Assert.False(EditorCommandShortcutManager.IsDefault(Command.Redo));
+        // Taking Undo's chord for a new Redo slot leaves Undo empty; an existing chord isn't added twice.
+        EditorCommandShortcutManager.SetShortcut(Undo, Command.Redo, 2);
+        EditorCommandShortcutManager.SetShortcut(Redo, Command.Redo, 1);
+        Assert.Equal([Redo, other, Undo], EditorCommandShortcutManager.Shortcuts(Command.Redo));
+        Assert.Empty(EditorCommandShortcutManager.Shortcuts(Command.Undo));
+        EditorCommandShortcutManager.RemoveShortcut(Command.Redo, 0);
+        Assert.Equal([other, Undo], EditorCommandShortcutManager.Shortcuts(Command.Redo));
+        EditorCommandShortcutManager.Reset(Command.Redo);
+        EditorCommandShortcutManager.Reset(Command.Undo);
+        Assert.True(EditorCommandShortcutManager.IsDefault(Command.Redo));
+        Assert.True(EditorCommandShortcutManager.IsDefault(Command.Undo));
+    }
+
+    [Fact]
     public void DisplayAndMenuUseTheConfiguredChords()
     {
         Assert.Equal("Ctrl+Shift+Z / Ctrl+Y", EditorCommandShortcutManager.DisplayString(Command.Redo));
@@ -213,7 +234,9 @@ public class ToolShortcutTests : ShortcutDefaultsTest
     {
         var pencil = ToolbarButtonAction.For(AnnotationTool.Pencil);
         Assert.Equal(pencil, ToolShortcutManager.LookupAction("p"));
+        Assert.True(ToolShortcutManager.IsDefault(Tool.Pencil));
         ToolShortcutManager.SetKey("j", Tool.Pencil);
+        Assert.False(ToolShortcutManager.IsDefault(Tool.Pencil));
         Assert.Equal("j", ToolShortcutManager.Key(Tool.Pencil));
         Assert.Equal(pencil, ToolShortcutManager.LookupAction("j"));
         Assert.Null(ToolShortcutManager.LookupAction("p"));
@@ -328,6 +351,109 @@ public class HotkeyManagerTests : ShortcutDefaultsTest
         Assert.Equal((0u, Mods.None), HotkeyManager.ReadHotkey(Slot.HistoryOverlay));
         Assert.Equal((0u, Mods.None), HotkeyManager.ReadHotkey(Slot.CaptureLastArea));
         Assert.Equal((0x81u, Mods.Control), HotkeyManager.ReadHotkey(Slot.QuickCapture));
+    }
+
+    [Fact]
+    public void AnActionKeepsUpToThreeShortcutsInOrder()
+    {
+        var slot = Slot.CaptureArea;
+        Assert.Empty(HotkeyManager.SetHotkey(slot, 1, 'X', Mods.Control | Mods.Win));
+        HotkeyManager.SetHotkey(slot, 2, 'X', Mods.Shift | Mods.Win);
+        Assert.Equal([('X', DefaultModifiers), ('X', Mods.Control | Mods.Win), ('X', Mods.Shift | Mods.Win)],
+            HotkeyManager.ReadHotkeys(slot).Select(h => ((char)h.KeyCode, h.Modifiers)));
+        // A fourth is ignored, a repeat of one it already has changes nothing.
+        HotkeyManager.SetHotkey(slot, 3, 'Q', Mods.Alt);
+        HotkeyManager.SetHotkey(slot, 0, 'X', Mods.Shift | Mods.Win);
+        Assert.Equal(3, HotkeyManager.ReadHotkeys(slot).Count);
+        Assert.Equal(('X', DefaultModifiers), ((char)HotkeyManager.ReadHotkey(slot).KeyCode, HotkeyManager.ReadHotkey(slot).Modifiers));
+        Assert.False(HotkeyManager.IsDefault(slot));
+        Assert.Equal("Ctrl+Shift+X", HotkeyManager.MenuShortcut(slot));
+
+        // Replacing one keeps its place; removing the first promotes the next.
+        HotkeyManager.SetHotkey(slot, 1, 0x2C, Mods.None);
+        Assert.Equal("PrtScn", HotkeyManager.DisplayString(HotkeyManager.ReadHotkeys(slot)[1].KeyCode, Mods.None));
+        HotkeyManager.RemoveHotkey(slot, 0);
+        Assert.Equal([(0x2Cu, Mods.None), ((uint)'X', Mods.Shift | Mods.Win)], HotkeyManager.ReadHotkeys(slot));
+        Assert.Equal("PrtScn", HotkeyManager.MenuShortcut(slot));
+
+        HotkeyManager.RemoveHotkey(slot, 0);
+        HotkeyManager.RemoveHotkey(slot, 0);
+        Assert.Empty(HotkeyManager.ReadHotkeys(slot));
+        Assert.Null(HotkeyManager.MenuShortcut(slot));
+        Assert.False(HotkeyManager.IsDefault(slot));
+
+        HotkeyManager.ResetHotkeys(slot);
+        Assert.Equal([('X', DefaultModifiers)], HotkeyManager.ReadHotkeys(slot).Select(h => ((char)h.KeyCode, h.Modifiers)));
+        Assert.True(HotkeyManager.IsDefault(slot));
+        Assert.False(Defaults.Has(slot.AdditionalKey));
+    }
+
+    [Fact]
+    public void ACombinationMovesBetweenActionsWithoutTouchingTheirOtherShortcuts()
+    {
+        HotkeyManager.SetHotkey(Slot.ScrollCapture, 0, 'Q', Mods.Alt);
+        HotkeyManager.SetHotkey(Slot.ScrollCapture, 1, 'W', Mods.Alt);
+        Assert.Equal([Slot.ScrollCapture], HotkeyManager.SetHotkey(Slot.RecordGIF, 0, 'W', Mods.Alt));
+        Assert.Equal([((uint)'Q', Mods.Alt)], HotkeyManager.ReadHotkeys(Slot.ScrollCapture));
+        Assert.Equal([((uint)'W', Mods.Alt)], HotkeyManager.ReadHotkeys(Slot.RecordGIF));
+
+        // Taking a default chord from another action leaves that action with none.
+        Assert.Equal([Slot.QuickCapture], HotkeyManager.SetHotkey(Slot.RecordGIF, 1, 'S', DefaultModifiers));
+        Assert.Empty(HotkeyManager.ReadHotkeys(Slot.QuickCapture));
+        // Its reset takes the default back.
+        Assert.Equal([Slot.RecordGIF], HotkeyManager.ResetHotkeys(Slot.QuickCapture));
+        Assert.Equal([((uint)'W', Mods.Alt)], HotkeyManager.ReadHotkeys(Slot.RecordGIF));
+        Assert.True(HotkeyManager.IsDefault(Slot.QuickCapture));
+    }
+
+    [Fact]
+    public void ImportedDuplicatesInExtraShortcutsKeepTheFirstAction()
+    {
+        HotkeyManager.SetHotkey(Slot.CaptureArea, 1, 'K', Mods.Alt);
+        Defaults.SetNode(Slot.ClearHistory.AdditionalKey, JsonNode.Parse("""[{"keyCode":75,"modifiers":1},{"keyCode":76,"modifiers":1},"junk",{"keyCode":0,"modifiers":2}]"""));
+        HotkeyManager.SaveHotkey(Slot.ClearHistory, 'J', Mods.Alt);
+        Assert.Equal([((uint)'J', Mods.Alt), ((uint)'K', Mods.Alt), ((uint)'L', Mods.Alt)], HotkeyManager.ReadHotkeys(Slot.ClearHistory));
+        HotkeyManager.ResolveDuplicateHotkeys();
+        Assert.Equal([((uint)'J', Mods.Alt), ((uint)'L', Mods.Alt)], HotkeyManager.ReadHotkeys(Slot.ClearHistory));
+        Assert.Equal(2, HotkeyManager.ReadHotkeys(Slot.CaptureArea).Count);
+    }
+
+    [Fact]
+    public void PrintScreenAndFunctionKeysWorkWithoutAModifier()
+    {
+        Assert.True(HotkeyManager.IsBindable(0x2C, Mods.None));
+        Assert.True(HotkeyManager.IsBindable(0x2C, Mods.Control));
+        Assert.True(HotkeyManager.IsBindable(0x71, Mods.None));
+        Assert.False(HotkeyManager.IsBindable('X', Mods.None));
+        Assert.False(HotkeyManager.IsBindable(0x11, Mods.Control));
+        Assert.Equal("PrtScn", HotkeyManager.KeyString(0x2C));
+        Assert.Equal("Ctrl+PrtScn", HotkeyManager.DisplayString(0x2C, Mods.Control));
+        Assert.Equal(Mods.Win, LowLevelHotkeys.ModifierFlag(0x5C));
+        Assert.Equal(Mods.Control, LowLevelHotkeys.ModifierFlag(0xA3));
+        Assert.Equal(Mods.None, LowLevelHotkeys.ModifierFlag(0x2C));
+        Assert.True(LowLevelHotkeys.Matches(0x2C, Mods.None, 0x2C, false, false, false, false));
+        Assert.False(LowLevelHotkeys.Matches(0x2C, Mods.None, 0x2C, false, true, false, false));
+    }
+
+    [Fact]
+    public void EveryShortcutOfAnActionIsRegistered()
+    {
+        var armed = new Dictionary<int, (uint KeyCode, Mods Modifiers)>();
+        int id = 0;
+        var manager = new HotkeyManager((key, mods, _) =>
+        {
+            armed.Add(++id, (key, mods));
+            return id;
+        }, registration => armed.Remove(registration));
+        HotkeyManager.SetHotkey(Slot.CaptureArea, 1, 0x2C, Mods.None);
+        HotkeyManager.SetHotkey(Slot.CaptureArea, 2, 'X', Mods.Shift | Mods.Win);
+        manager.Register(Slot.CaptureArea, () => { });
+        Assert.Equal([((uint)'X', DefaultModifiers), (0x2Cu, Mods.None), ((uint)'X', Mods.Shift | Mods.Win)], armed.Values);
+        HotkeyManager.RemoveHotkey(Slot.CaptureArea, 1);
+        manager.ReloadBindings();
+        Assert.Equal(2, armed.Count);
+        manager.UnregisterAll();
+        Assert.Empty(armed);
     }
 
     [Fact]

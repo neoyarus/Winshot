@@ -609,6 +609,7 @@
 "Clear History?" = "清除历史记录？";
 "This will permanently delete all screenshots from history." = "这将从历史记录中永久删除所有截图。";
 "Click \"Set\" and press a key combination with at least one modifier (⌘, ⌥, ⌃, ⇧) to set a shortcut." = "点击\"设置\"，然后按下包含至少一个修饰键（⌘、⌥、⌃、⇧）的组合键来设置快捷键。";
+"Click a shortcut and press a key combination to change it, or + to add another." = "点击要更改的快捷键，然后按下新的组合键。点击 + 可添加另一个快捷键。";
 "Files are uploaded to this folder in your Google Drive. Leave empty to use \"macshot\". macshot can only use folders it created itself, so a folder you made in Drive with the same name won't be reused. A new one is created instead. Everything stays private and nothing is shared publicly." = "文件将上传到您 Google Drive 中的此文件夹。留空则使用\"macshot\"。macshot 只能使用由它自己创建的文件夹，因此您在 Drive 中自行创建的同名文件夹不会被重复使用，而是会新建一个文件夹。所有内容均保持私密, , 不会公开共享任何内容。";
 
 "Pressure" = "压感";

@@ -3,12 +3,12 @@ using System.Runtime.InteropServices;
 namespace Winshot;
 
 /// <summary>
-/// Claims Win-key chords that Windows reserves for itself (e.g. Win+Shift+S for Snipping Tool,
-/// Win+Shift+R) so a Winshot shortcut recorded with the Win key works like any other global hotkey.
+/// Claims combinations that <c>RegisterHotKey</c> can't get: chords Windows reserves for itself (Win+Shift+S,
+/// Win+Shift+R), chords another app already registered (a GPU driver's Ctrl+Shift+S), and PrtScn.
 ///
-/// <c>RegisterHotKey</c> cannot take a chord Explorer already registered, so for those chords a
-/// low-level keyboard hook (<c>WH_KEYBOARD_LL</c>, the technique PowerToys uses) sees the key
-/// before the system's hotkey processing, swallows it and raises the callback instead.
+/// A low-level keyboard hook (<c>WH_KEYBOARD_LL</c>, the technique PowerToys uses) sees the key before the system's
+/// hotkey and PrtScn processing, swallows it and raises the callback instead. While Settings records a shortcut, the
+/// same hook captures every key (<see cref="BeginCapture"/>) so Windows doesn't act on the combination being recorded.
 /// The hook runs on its own thread with a message loop so a busy UI thread can never delay typing.
 /// </summary>
 internal static class LowLevelHotkeys
@@ -24,6 +24,13 @@ internal static class LowLevelHotkeys
     private static Dispatcher? _dispatcher;
     /// <summary>Virtual keys whose key-down we swallowed; their key-up is swallowed too.</summary>
     private static readonly HashSet<uint> SwallowedKeys = new();
+
+    // Recording: every key goes to the handler (virtual key, modifiers held, key down) and nothing reaches Windows.
+    private static Action<uint, GlobalHotkeys.Modifiers, bool>? _capture;
+    private static readonly HashSet<uint> CaptureHeld = new();
+    private static long _captureActivity;
+    /// <summary>Stop swallowing keys after this long without a key, even if the UI never ends the recording.</summary>
+    private const long CaptureFailsafeMilliseconds = 30_000;
 
     /// <summary>Marks our own injected dummy key so the hook ignores it.</summary>
     private static readonly IntPtr InjectedMarker = new(0x57534831); // "WSH1"
@@ -46,20 +53,39 @@ internal static class LowLevelHotkeys
     public static bool Remove(int id)
     {
         bool removed;
-        bool empty;
-        lock (Lock)
-        {
-            removed = Bindings.RemoveAll(b => b.Id == id) > 0;
-            empty = Bindings.Count == 0;
-        }
-        if (empty) StopHook();
+        lock (Lock) removed = Bindings.RemoveAll(b => b.Id == id) > 0;
+        StopHookIfUnused();
         return removed;
     }
 
     public static void RemoveAll()
     {
         lock (Lock) Bindings.Clear();
-        StopHook();
+        StopHookIfUnused();
+    }
+
+    /// <summary>
+    /// Sends every key press and release to <paramref name="onKey"/> on the UI thread, with the modifiers held at
+    /// that moment, and keeps them all from Windows and other apps until <see cref="EndCapture"/>.
+    /// </summary>
+    public static void BeginCapture(Action<uint, GlobalHotkeys.Modifiers, bool> onKey)
+    {
+        _dispatcher ??= Application.Current?.Dispatcher;
+        lock (Lock)
+        {
+            _capture = onKey;
+            CaptureHeld.Clear();
+            foreach (int vk in new[] { VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN })
+                if (KeyDown(vk)) CaptureHeld.Add((uint)vk);
+            _captureActivity = Environment.TickCount64;
+        }
+        EnsureHook();
+    }
+
+    public static void EndCapture()
+    {
+        lock (Lock) _capture = null;
+        StopHookIfUnused();
     }
 
     /// <summary>Exact-modifier chord match (pure; unit-tested).</summary>
@@ -71,6 +97,16 @@ internal static class LowLevelHotkeys
                && bound.HasFlag(GlobalHotkeys.Modifiers.Shift) == shift
                && bound.HasFlag(GlobalHotkeys.Modifiers.Win) == win;
     }
+
+    /// <summary>The modifier flag a modifier key sets (none for other keys).</summary>
+    public static GlobalHotkeys.Modifiers ModifierFlag(uint vk) => vk switch
+    {
+        0x11 or 0xA2 or 0xA3 => GlobalHotkeys.Modifiers.Control,
+        0x12 or 0xA4 or 0xA5 => GlobalHotkeys.Modifiers.Alt,
+        0x10 or 0xA0 or 0xA1 => GlobalHotkeys.Modifiers.Shift,
+        0x5B or 0x5C => GlobalHotkeys.Modifiers.Win,
+        _ => GlobalHotkeys.Modifiers.None,
+    };
 
     private static void EnsureHook()
     {
@@ -85,12 +121,13 @@ internal static class LowLevelHotkeys
         }
     }
 
-    private static void StopHook()
+    private static void StopHookIfUnused()
     {
         Thread? t;
         uint tid;
         lock (Lock)
         {
+            if (Bindings.Count > 0 || _capture != null) return;
             t = _thread;
             tid = _threadId;
             _thread = null;
@@ -136,6 +173,8 @@ internal static class LowLevelHotkeys
                 bool up = msg == Native.WM_KEYUP || msg == Native.WM_SYSKEYUP;
                 uint vk = data.vkCode;
 
+                if ((down || up) && Capture(vk, down)) return new IntPtr(1);
+
                 if (up)
                 {
                     lock (SwallowedKeys)
@@ -148,28 +187,60 @@ internal static class LowLevelHotkeys
 
                     bool ctrl = KeyDown(VK_CONTROL), alt = KeyDown(VK_MENU), shift = KeyDown(VK_SHIFT);
                     bool win = KeyDown(VK_LWIN) || KeyDown(VK_RWIN);
-                    Binding? hit = null;
-                    if (win)
-                    {
-                        lock (Lock)
-                            hit = Bindings.FirstOrDefault(b => Matches(b.VirtualKey, b.Modifiers, vk, ctrl, alt, shift, win));
-                    }
+                    Binding? hit;
+                    lock (Lock)
+                        hit = Bindings.FirstOrDefault(b => Matches(b.VirtualKey, b.Modifiers, vk, ctrl, alt, shift, win));
                     if (hit != null)
                     {
                         lock (SwallowedKeys) SwallowedKeys.Add(vk);
-                        // Another key "between" Win down and up keeps the Start menu closed on release.
-                        keybd_event(DummyKey, 0, 0, InjectedMarker);
-                        keybd_event(DummyKey, 0, KEYEVENTF_KEYUP, InjectedMarker);
-                        var cb = hit.Callback;
-                        var d = _dispatcher;
-                        if (d != null) d.BeginInvoke(() => SafeInvoke(cb));
-                        else ThreadPool.QueueUserWorkItem(_ => SafeInvoke(cb));
+                        if (win)
+                        {
+                            // Another key "between" Win down and up keeps the Start menu closed on release.
+                            keybd_event(DummyKey, 0, 0, InjectedMarker);
+                            keybd_event(DummyKey, 0, KEYEVENTF_KEYUP, InjectedMarker);
+                        }
+                        Post(hit.Callback);
                         return new IntPtr(1);
                     }
                 }
             }
         }
         return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+    }
+
+    /// <summary>While recording, hands the key to the recorder and swallows it. False when not recording.</summary>
+    private static bool Capture(uint vk, bool down)
+    {
+        Action<uint, GlobalHotkeys.Modifiers, bool>? capture;
+        GlobalHotkeys.Modifiers modifiers = GlobalHotkeys.Modifiers.None;
+        lock (Lock)
+        {
+            capture = _capture;
+            if (capture == null) return false;
+            long now = Environment.TickCount64;
+            if (now - _captureActivity > CaptureFailsafeMilliseconds)
+            {
+                _capture = null;
+                return false;
+            }
+            _captureActivity = now;
+            // The keys are swallowed, so Windows' own key state never sees them: track the modifiers here.
+            if (IsModifier(vk))
+            {
+                if (down) CaptureHeld.Add(vk);
+                else CaptureHeld.Remove(vk);
+            }
+            foreach (uint held in CaptureHeld) modifiers |= ModifierFlag(held);
+        }
+        Post(() => capture(vk, modifiers, down));
+        return true;
+    }
+
+    private static void Post(Action callback)
+    {
+        var d = _dispatcher;
+        if (d != null) d.BeginInvoke(() => SafeInvoke(callback));
+        else ThreadPool.QueueUserWorkItem(_ => SafeInvoke(callback));
     }
 
     private static void SafeInvoke(Action cb)
@@ -179,7 +250,7 @@ internal static class LowLevelHotkeys
 
     private static bool KeyDown(int vk) => (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
 
-    private static bool IsModifier(uint vk) => vk is 0x10 or 0x11 or 0x12 or 0x5B or 0x5C or 0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5;
+    private static bool IsModifier(uint vk) => ModifierFlag(vk) != GlobalHotkeys.Modifiers.None;
 
     // MARK: - Interop
 
@@ -187,6 +258,7 @@ internal static class LowLevelHotkeys
     private const int WM_QUIT = 0x0012;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const int VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12, VK_LWIN = 0x5B, VK_RWIN = 0x5C;
+    private const int VK_LSHIFT = 0xA0, VK_RSHIFT = 0xA1, VK_LCONTROL = 0xA2, VK_RCONTROL = 0xA3, VK_LMENU = 0xA4, VK_RMENU = 0xA5;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct KBDLLHOOKSTRUCT

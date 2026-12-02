@@ -61,6 +61,8 @@ public static class SymbolIcons
         ["xmark"] = "x",
         ["xmark.circle"] = "x-circle",
         ["xmark.circle.fill"] = "x-circle-fill",
+        ["plus.circle"] = "plus-circle",
+        ["plus.circle.fill"] = "plus-circle-fill",
         ["arrow.up.and.down.and.arrow.left.and.right"] = "arrows-out-cardinal",
         ["arrow.up.forward.app"] = "arrow-square-up-right",
         ["arrow.up.right.square"] = "arrow-square-up-right",

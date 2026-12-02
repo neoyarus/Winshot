@@ -23,27 +23,34 @@ public static class GlobalHotkeys
     private static bool _hooked;
 
     /// <summary>
-    /// Registers a hotkey; returns an id (&gt; 0) or 0 when another app already owns the combination.
-    /// Win-key chords that Windows reserves for itself (Win+Shift+S, Win+Shift+R, ...) are claimed through
-    /// <see cref="LowLevelHotkeys"/> instead, so they still work.
+    /// Registers a hotkey; returns an id (&gt; 0), or 0 when it cannot be registered at all.
+    /// A combination Windows or another app already owns (Win+Shift+S, a GPU driver's Ctrl+Shift+S, ...) is claimed
+    /// through <see cref="LowLevelHotkeys"/> instead, like PowerToys does, and so is PrtScn: the hook sees the key
+    /// before Windows' Snipping Tool and screenshot handling, the way Lightshot takes it over.
     /// </summary>
     public static int Register(uint virtualKey, Modifiers modifiers, Action callback)
     {
         EnsureHook();
         int id = ++_nextId;
+        if (virtualKey == HotkeyManager.PrintScreenKey)
+        {
+            LowLevelHotkeys.Add(id, virtualKey, modifiers, callback);
+            Callbacks[id] = callback;
+            return id;
+        }
         if (!Native.RegisterHotKey(MessageWindow.Shared.Handle, id, (uint)(modifiers | Modifiers.NoRepeat), virtualKey))
         {
             int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-            if (err == 1409 && modifiers.HasFlag(Modifiers.Win))
+            if (err == 1409)
             {
+                // ERROR_HOTKEY_ALREADY_REGISTERED: Windows or another app owns the chord.
                 LowLevelHotkeys.Add(id, virtualKey, modifiers, callback);
                 Callbacks[id] = callback;
-                Log.Info($"Hotkey vk=0x{virtualKey:X2} mods={modifiers} is reserved by Windows; claimed with the keyboard hook");
+                Log.Info($"Hotkey vk=0x{virtualKey:X2} mods={modifiers} is registered elsewhere; claimed with the keyboard hook");
                 return id;
             }
-            // 1409 = ERROR_HOTKEY_ALREADY_REGISTERED (another app owns the chord);
             // 1459 = ERROR_REQUIRES_INTERACTIVE_WINDOW_STATION (no desktop session, e.g. a service shell).
-            Log.Warn($"RegisterHotKey failed for vk=0x{virtualKey:X2} mods={modifiers} (Win32 error {err}{(err == 1409 ? ": already registered by another app" : "")})");
+            Log.Warn($"RegisterHotKey failed for vk=0x{virtualKey:X2} mods={modifiers} (Win32 error {err})");
             return 0;
         }
         Callbacks[id] = callback;
@@ -62,20 +69,6 @@ public static class GlobalHotkeys
     {
         foreach (var id in Callbacks.Keys.ToList()) Unregister(id);
         LowLevelHotkeys.RemoveAll();
-    }
-
-    /// <summary>
-    /// True if the combination can be used right now: it is free system-wide, or it is a Win-key chord
-    /// (Windows-reserved Win chords are claimed with the keyboard hook).
-    /// </summary>
-    public static bool IsAvailable(uint virtualKey, Modifiers modifiers)
-    {
-        EnsureHook();
-        if (modifiers.HasFlag(Modifiers.Win)) return true;
-        const int probeId = 0x4FFF;
-        if (!Native.RegisterHotKey(MessageWindow.Shared.Handle, probeId, (uint)(modifiers | Modifiers.NoRepeat), virtualKey)) return false;
-        Native.UnregisterHotKey(MessageWindow.Shared.Handle, probeId);
-        return true;
     }
 
     public static Modifiers FromWpf(ModifierKeys m)

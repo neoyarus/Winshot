@@ -76,6 +76,7 @@ public sealed partial class SettingsWindowController
             window.Activated += (_, _) => RefreshTheme();
             window.Deactivated += (_, _) => StopShortcutRecording();
             window.PreviewKeyDown += WindowKeyDown;
+            window.PreviewKeyUp += (_, e) => RecordShortcutKeyUp(e);
             window.Closed += (_, _) =>
             {
                 SaveScrollOffsets();

@@ -616,6 +616,7 @@
 "Clear History?" = "Rensa historik?";
 "This will permanently delete all screenshots from history." = "Detta kommer permanent att ta bort alla skärmdumpar från historiken.";
 "Click \"Set\" and press a key combination with at least one modifier (⌘, ⌥, ⌃, ⇧) to set a shortcut." = "Klicka på \"Ange\" och tryck på en tangentkombination med minst en modifierare (⌘, ⌥, ⌃, ⇧) för att ange en genväg.";
+"Click a shortcut and press a key combination to change it, or + to add another." = "Klicka på en genväg och tryck på en tangentkombination för att ändra den, eller klicka på + för att lägga till ytterligare en.";
 "Files are uploaded to this folder in your Google Drive. Leave empty to use \"macshot\". macshot can only use folders it created itself, so a folder you made in Drive with the same name won't be reused. A new one is created instead. Everything stays private and nothing is shared publicly." = "Filer laddas upp till den här mappen i din Google Drive. Lämna tomt för att använda \"macshot\". macshot kan bara använda mappar som det själv har skapat, så en mapp med samma namn som du har skapat i Drive återanvänds inte, en ny skapas i stället. Allt förblir privat, inget delas offentligt.";
 
 "Pressure" = "Tryck";

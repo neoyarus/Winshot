@@ -612,6 +612,7 @@
 "Clear History?" = "Ștergi istoricul?";
 "This will permanently delete all screenshots from history." = "Aceasta va șterge definitiv toate capturile de ecran din istoric.";
 "Click \"Set\" and press a key combination with at least one modifier (⌘, ⌥, ⌃, ⇧) to set a shortcut." = "Apasă \"Setează\" și tastează o combinație de taste cu cel puțin un modificator (⌘, ⌥, ⌃, ⇧) pentru a seta o scurtătură.";
+"Click a shortcut and press a key combination to change it, or + to add another." = "Dă clic pe o scurtătură și apasă o combinație de taste pentru a o schimba sau dă clic pe + pentru a adăuga alta.";
 "Files are uploaded to this folder in your Google Drive. Leave empty to use \"macshot\". macshot can only use folders it created itself, so a folder you made in Drive with the same name won't be reused. A new one is created instead. Everything stays private and nothing is shared publicly." = "Fișierele sunt încărcate în acest folder din Google Drive-ul tău. Lasă gol pentru a folosi \"macshot\". macshot poate folosi doar folderele create de el însuși, așa că un folder creat de tine în Drive cu același nume nu va fi refolosit, în schimb, se creează unul nou. Totul rămâne privat, nimic nu este distribuit public.";
 
 "Pressure" = "Presiune";

@@ -30,7 +30,7 @@ public static class EditorCommandShortcutManager
     private static readonly Action[] Actions = Enum.GetValues<Action>();
     private static string DefaultsKey(Action action) => "editorCommandShortcuts." + action.ToString().ToLowerInvariant();
 
-    private static List<Shortcut> DefaultShortcuts(Action action) => action switch
+    internal static List<Shortcut> DefaultShortcuts(Action action) => action switch
     {
         Action.Undo => [new("z", ModifierKeys.Control)],
         Action.Redo => [new("z", ModifierKeys.Control | ModifierKeys.Shift), new("y", ModifierKeys.Control)],
@@ -83,6 +83,34 @@ public static class EditorCommandShortcutManager
         Save(action, [shortcut]);
     }
 
+    /// <summary>Sets the chord at <paramref name="index"/> (adds one past the end), taking it from the other action.</summary>
+    public static void SetShortcut(Shortcut shortcut, Action action, int index)
+    {
+        if (!IsValid(shortcut)) return;
+        var mine = Shortcuts(action);
+        int existing = mine.IndexOf(shortcut);
+        if (existing >= 0 && existing != index) return;
+        foreach (var other in Actions)
+        {
+            if (other == action) continue;
+            var theirs = Shortcuts(other);
+            if (theirs.RemoveAll(s => s == shortcut) > 0) Save(other, theirs);
+        }
+        if (index >= 0 && index < mine.Count) mine[index] = shortcut;
+        else mine.Add(shortcut);
+        Save(action, mine);
+    }
+
+    public static void RemoveShortcut(Action action, int index)
+    {
+        var shortcuts = Shortcuts(action);
+        if (index < 0 || index >= shortcuts.Count) return;
+        shortcuts.RemoveAt(index);
+        Save(action, shortcuts);
+    }
+
+    public static bool IsDefault(Action action) => Shortcuts(action).SequenceEqual(DefaultShortcuts(action));
+
     public static void Disable(Action action) => Save(action, []);
     public static void Reset(Action action) => Defaults.Remove(DefaultsKey(action));
 
@@ -111,7 +139,7 @@ public static class EditorCommandShortcutManager
     public static void ApplyPrimaryMenuShortcut(Action action, NativeMenuItem item) =>
         item.Shortcut = MenuShortcut(action);
 
-    private static string DisplayString(Shortcut shortcut) => PlatformText.ShortcutDisplay(
+    internal static string DisplayString(Shortcut shortcut) => PlatformText.ShortcutDisplay(
         shortcut.Modifiers, shortcut.Character == " " ? L("Space") : shortcut.Character.ToUpperInvariant());
 }
 

@@ -17,9 +17,9 @@ and recordings (`%APPDATA%\Winshot`, `%LOCALAPPDATA%\Winshot`), like macshot kee
 ## Shortcuts
 
 macshot's ⌘ shortcuts map to Ctrl on Windows (⌘⇧X → Ctrl+Shift+X, ⌘C → Ctrl+C, …), ⌥ → Alt.
-If another app already owns a global shortcut, rebind it in Settings → Shortcuts. Win-key chords that
-Windows reserves for itself (e.g. Win+Shift+S) can be assigned too — Winshot claims them with a
-low-level keyboard hook.
+Each action can have up to three global shortcuts (Settings → Shortcuts: click one to change it, + to add another),
+and PrtScn can be one of them. Combinations Windows or another app already uses (Win+Shift+S, PrtScn, a graphics
+driver's Ctrl+Shift+S) are taken over while Winshot runs, with a low-level keyboard hook like PowerToys uses.
 
 ## Windows differences (unavoidable ones only)
 

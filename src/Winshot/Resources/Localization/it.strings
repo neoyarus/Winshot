@@ -598,6 +598,7 @@
 "Clear History?" = "Cancellare la cronologia?";
 "This will permanently delete all screenshots from history." = "Tutti gli screenshot verranno eliminati definitivamente dalla cronologia.";
 "Click \"Set\" and press a key combination with at least one modifier (⌘, ⌥, ⌃, ⇧) to set a shortcut." = "Fai clic su \"Imposta\" e premi una combinazione di tasti con almeno un modificatore (⌘, ⌥, ⌃, ⇧) per impostare una scorciatoia.";
+"Click a shortcut and press a key combination to change it, or + to add another." = "Fai clic su una scorciatoia e premi una combinazione di tasti per modificarla, oppure fai clic su + per aggiungerne un’altra.";
 "Files are uploaded to this folder in your Google Drive. Leave empty to use \"macshot\". macshot can only use folders it created itself, so a folder you made in Drive with the same name won't be reused. A new one is created instead. Everything stays private and nothing is shared publicly." = "I file vengono caricati in questa cartella nel tuo Google Drive. Lascia vuoto per usare \"macshot\". macshot può usare solo le cartelle che ha creato, quindi una cartella con lo stesso nome creata da te in Drive non verrà riutilizzata, ne verrà creata una nuova. Tutto rimane privato, nulla viene condiviso pubblicamente.";
 
 "Pressure" = "Pressione";

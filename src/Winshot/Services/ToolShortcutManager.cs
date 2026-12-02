@@ -88,6 +88,8 @@ public static class ToolShortcutManager
 
     public static string Key(Action action) => Key(action, Defaults.Json(DefaultsKey) as JsonObject);
 
+    public static bool IsDefault(Action action) => Key(action) == DefaultKey(action);
+
     public static void SetKey(string key, Action action)
     {
         lock (Sync)

@@ -10,6 +10,8 @@ namespace Winshot;
 /// The original Defaults keys store Windows VK_* values and RegisterHotKey
 /// MOD_* flags (Alt=1, Control=2, Shift=4, Win=8). NoRepeat is registration-only.
 /// A true hotkeyDisabled_{slot} overrides both a saved chord and its default.
+/// An action can have up to <see cref="MaxHotkeysPerSlot"/> shortcuts: the first lives in the original keys,
+/// the others in {prefix}Additional as [{"keyCode":…,"modifiers":…}].
 /// </remarks>
 public sealed class HotkeyManager
 {
@@ -24,9 +26,12 @@ public sealed class HotkeyManager
         GlobalHotkeys.Modifiers.Alt | GlobalHotkeys.Modifiers.Control |
         GlobalHotkeys.Modifiers.Shift | GlobalHotkeys.Modifiers.Win;
 
+    public const int MaxHotkeysPerSlot = 3;
+    public const uint PrintScreenKey = 0x2C; // VK_SNAPSHOT
+
     public static HotkeyManager Shared { get; } = new(GlobalHotkeys.Register, GlobalHotkeys.Unregister);
     private readonly Dictionary<HotkeySlot, Action> _callbacks = [];
-    private readonly Dictionary<HotkeySlot, int> _registrations = [];
+    private readonly Dictionary<HotkeySlot, List<int>> _registrations = [];
     private readonly Func<uint, GlobalHotkeys.Modifiers, Action, int> _register;
     private readonly Action<int> _unregister;
     public bool IsSuspended { get; private set; }
@@ -45,12 +50,16 @@ public sealed class HotkeyManager
 
     private void Arm(HotkeySlot slot, Action callback)
     {
-        if (_registrations.Remove(slot, out int id)) _unregister(id);
+        if (_registrations.Remove(slot, out var ids))
+            foreach (int registered in ids) _unregister(registered);
         if (IsSuspended) return;
-        var (key, mods) = ReadHotkey(slot);
-        if (!IsBindable(key, mods)) return;
-        id = _register(key, mods, () => InvokeHotkey(callback));
-        if (id != 0) _registrations[slot] = id;
+        List<int> armed = [];
+        foreach (var (key, mods) in ReadHotkeys(slot))
+        {
+            int id = _register(key, mods, () => InvokeHotkey(callback));
+            if (id != 0) armed.Add(id);
+        }
+        if (armed.Count > 0) _registrations[slot] = armed;
     }
 
     private static void InvokeHotkey(Action callback)
@@ -95,7 +104,8 @@ public sealed class HotkeyManager
 
     private void Disarm()
     {
-        foreach (int id in _registrations.Values) _unregister(id);
+        foreach (var ids in _registrations.Values)
+            foreach (int id in ids) _unregister(id);
         _registrations.Clear();
     }
 
@@ -130,6 +140,111 @@ public sealed class HotkeyManager
         return IsBindable(key, mods) ? (key, mods) : default;
     }
 
+    /// <summary>Every shortcut of an action, first one first (empty when none).</summary>
+    public static List<(uint KeyCode, GlobalHotkeys.Modifiers Modifiers)> ReadHotkeys(HotkeySlot slot)
+    {
+        var primary = ReadHotkey(slot);
+        if (primary.KeyCode == 0) return [];
+        List<(uint, GlobalHotkeys.Modifiers)> hotkeys = [primary];
+        if (Defaults.Json(slot.AdditionalKey) is JsonArray extras)
+        {
+            foreach (var item in extras.OfType<JsonObject>())
+            {
+                if (hotkeys.Count == MaxHotkeysPerSlot) break;
+                if (!TryNumber(item["keyCode"], out long key) || !TryNumber(item["modifiers"], out long mods)) continue;
+                var hotkey = ((uint)Math.Clamp(key, 0, 0xFF), (GlobalHotkeys.Modifiers)(uint)Math.Clamp(mods, 0, 0xF) & BindingModifiers);
+                if (IsBindable(hotkey.Item1, hotkey.Item2) && !hotkeys.Contains(hotkey)) hotkeys.Add(hotkey);
+            }
+        }
+        return hotkeys;
+    }
+
+    /// <summary>A JSON number however it was stored (a node read from disk or one built in memory).</summary>
+    private static bool TryNumber(JsonNode? node, out long value)
+    {
+        value = 0;
+        if (node is not JsonValue number || number.GetValueKind() != JsonValueKind.Number) return false;
+        try { value = number.Deserialize<long>(); return true; }
+        catch (Exception e) when (e is JsonException or FormatException or OverflowException) { return false; }
+    }
+
+    public static List<(uint KeyCode, GlobalHotkeys.Modifiers Modifiers)> DefaultHotkeys(HotkeySlot slot) =>
+        slot.DefaultKeyCode == 0 ? [] : [(slot.DefaultKeyCode, slot.DefaultModifiers)];
+
+    public static bool IsDefault(HotkeySlot slot) => ReadHotkeys(slot).SequenceEqual(DefaultHotkeys(slot));
+
+    /// <summary>Stores an action's shortcuts in order; an empty list leaves the action without one.</summary>
+    public static void SaveHotkeys(HotkeySlot slot, IEnumerable<(uint KeyCode, GlobalHotkeys.Modifiers Modifiers)> hotkeys)
+    {
+        var list = hotkeys.Select(h => (h.KeyCode, Modifiers: h.Modifiers & BindingModifiers))
+            .Where(h => IsBindable(h.KeyCode, h.Modifiers)).Distinct().Take(MaxHotkeysPerSlot).ToList();
+        if (list.Count == 0)
+        {
+            DisableHotkey(slot);
+            Defaults.Remove(slot.AdditionalKey);
+            return;
+        }
+        SaveHotkey(slot, list[0].KeyCode, list[0].Modifiers);
+        if (list.Count == 1) Defaults.Remove(slot.AdditionalKey);
+        else Defaults.SetNode(slot.AdditionalKey, new JsonArray(list.Skip(1)
+            .Select(h => (JsonNode)new JsonObject { ["keyCode"] = (long)h.KeyCode, ["modifiers"] = (long)h.Modifiers }).ToArray()));
+    }
+
+    /// <summary>
+    /// Sets the shortcut at <paramref name="index"/> (or adds one when index is the count). A combination belongs to
+    /// one action, so it is taken from any other action that had it; those actions are returned.
+    /// </summary>
+    public static List<HotkeySlot> SetHotkey(HotkeySlot slot, int index, uint keyCode, GlobalHotkeys.Modifiers modifiers)
+    {
+        modifiers &= BindingModifiers;
+        if (!IsBindable(keyCode, modifiers)) return [];
+        var hotkey = (keyCode, modifiers);
+        var mine = ReadHotkeys(slot);
+        int existing = mine.IndexOf(hotkey);
+        if (existing >= 0 && existing != index) return [];
+        var displaced = TakeFromOtherSlots(slot, hotkey);
+        if (index >= 0 && index < mine.Count) mine[index] = hotkey;
+        else if (mine.Count < MaxHotkeysPerSlot) mine.Add(hotkey);
+        else return displaced;
+        SaveHotkeys(slot, mine);
+        return displaced;
+    }
+
+    public static void RemoveHotkey(HotkeySlot slot, int index)
+    {
+        var hotkeys = ReadHotkeys(slot);
+        if (index < 0 || index >= hotkeys.Count) return;
+        hotkeys.RemoveAt(index);
+        SaveHotkeys(slot, hotkeys);
+    }
+
+    /// <summary>Back to the action's single default shortcut (or none), taking it from another action if needed.</summary>
+    public static List<HotkeySlot> ResetHotkeys(HotkeySlot slot)
+    {
+        var defaults = DefaultHotkeys(slot);
+        var displaced = defaults.SelectMany(hotkey => TakeFromOtherSlots(slot, hotkey)).Distinct().ToList();
+        Defaults.Remove(slot.KeyCodeKey);
+        Defaults.Remove(slot.ModifiersKey);
+        Defaults.Remove(slot.AdditionalKey);
+        Defaults.Remove(slot.DisabledKey);
+        return displaced;
+    }
+
+    private static List<HotkeySlot> TakeFromOtherSlots(HotkeySlot slot, (uint, GlobalHotkeys.Modifiers) hotkey)
+    {
+        List<HotkeySlot> displaced = [];
+        foreach (var other in Enum.GetValues<HotkeySlot>())
+        {
+            if (other == slot) continue;
+            var hotkeys = ReadHotkeys(other);
+            if (!hotkeys.Remove(hotkey)) continue;
+            SaveHotkeys(other, hotkeys);
+            displaced.Add(other);
+        }
+        return displaced;
+    }
+
+    /// <summary>Replaces all of an action's shortcuts with one (0/None resets to the default).</summary>
     public static List<HotkeySlot> AssignHotkey(HotkeySlot slot, uint keyCode, GlobalHotkeys.Modifiers modifiers)
     {
         modifiers &= BindingModifiers;
@@ -137,24 +252,25 @@ public sealed class HotkeyManager
         {
             Defaults.Remove(slot.KeyCodeKey);
             Defaults.Remove(slot.ModifiersKey);
+            Defaults.Remove(slot.AdditionalKey);
             Defaults.Remove(slot.DisabledKey);
             return [];
         }
         if (!IsBindable(keyCode, modifiers)) return [];
-        var displaced = Enum.GetValues<HotkeySlot>()
-            .Where(other => other != slot && ReadHotkey(other) == (keyCode, modifiers)).ToList();
-        foreach (var other in displaced) DisableHotkey(other);
-        SaveHotkey(slot, keyCode, modifiers);
+        var displaced = TakeFromOtherSlots(slot, (keyCode, modifiers));
+        SaveHotkeys(slot, [(keyCode, modifiers)]);
         return displaced;
     }
 
+    /// <summary>Imported or hand-edited settings can repeat a combination: the first action keeps it.</summary>
     public static void ResolveDuplicateHotkeys()
     {
         HashSet<(uint, GlobalHotkeys.Modifiers)> taken = [];
         foreach (var slot in Enum.GetValues<HotkeySlot>())
         {
-            var binding = ReadHotkey(slot);
-            if (binding.KeyCode != 0 && !taken.Add(binding)) DisableHotkey(slot);
+            var hotkeys = ReadHotkeys(slot);
+            var kept = hotkeys.Where(taken.Add).ToList();
+            if (kept.Count != hotkeys.Count) SaveHotkeys(slot, kept);
         }
     }
 
@@ -165,21 +281,29 @@ public sealed class HotkeyManager
         Defaults.Remove(slot.DisabledKey);
     }
 
-    public static void DisableHotkey(HotkeySlot slot) => Defaults.Set(slot.DisabledKey, true);
+    public static void DisableHotkey(HotkeySlot slot)
+    {
+        Defaults.Set(slot.DisabledKey, true);
+        Defaults.Remove(slot.AdditionalKey);
+    }
+
     public static bool IsFunctionKey(uint keyCode) => keyCode is >= 0x70 and <= 0x83;
+
+    /// <summary>Keys that work without a modifier: F1–F20 and PrtScn (claimed from Windows like Lightshot does).</summary>
+    public static bool WorksAlone(uint keyCode) => IsFunctionKey(keyCode) || keyCode == PrintScreenKey;
 
     internal static bool IsBindable(uint keyCode, GlobalHotkeys.Modifiers modifiers) =>
         keyCode is > 0 and < 0xff &&
         keyCode is not (0x10 or 0x11 or 0x12 or 0x5b or 0x5c or >= 0xa0 and <= 0xa5) &&
-        (modifiers != 0 || IsFunctionKey(keyCode));
+        (modifiers != 0 || WorksAlone(keyCode));
 
     public static string DisplayString(HotkeySlot slot) => MenuShortcut(slot) ?? L("None");
 
-    public static string? MenuShortcut(HotkeySlot slot)
-    {
-        var (key, mods) = ReadHotkey(slot);
-        return key == 0 ? null : PlatformText.ShortcutDisplay(GlobalHotkeys.ToWpf(mods), KeyString(key));
-    }
+    public static string DisplayString(uint keyCode, GlobalHotkeys.Modifiers modifiers) =>
+        PlatformText.ShortcutDisplay(GlobalHotkeys.ToWpf(modifiers), KeyString(keyCode));
+
+    public static string? MenuShortcut(HotkeySlot slot) =>
+        ReadHotkeys(slot) is [var (key, mods), ..] ? DisplayString(key, mods) : null;
 
     public static string? MenuShortcut(string slot) =>
         Enum.TryParse<HotkeySlot>(slot, ignoreCase: true, out var value) && Enum.IsDefined(value)
@@ -197,7 +321,7 @@ public sealed class HotkeyManager
         {
             0x20 => "Space", 0x0D => "Enter", 0x09 => "Tab", 0x08 => "Backspace", 0x2E => "Delete",
             0x1B => "Esc", 0x25 => "←", 0x27 => "→", 0x26 => "↑", 0x28 => "↓",
-            0x24 => "Home", 0x23 => "End", 0x21 => "PgUp", 0x22 => "PgDn",
+            0x24 => "Home", 0x23 => "End", 0x21 => "PgUp", 0x22 => "PgDn", PrintScreenKey => "PrtScn",
             _ => KeyboardShortcutMatcher.CurrentLayoutCharacter(keyCode)?.ToUpperInvariant()
                 ?? KeyboardShortcutMatcher.KeyName(keyCode) ?? $"Key {keyCode}",
         };
@@ -223,6 +347,7 @@ public static class HotkeySlotExtensions
 
         public string KeyCodeKey => slot.DefaultsPrefix + "KeyCode";
         public string ModifiersKey => slot.DefaultsPrefix + "Modifiers";
+        public string AdditionalKey => slot.DefaultsPrefix + "Additional";
         public string DisabledKey => $"hotkeyDisabled_{(int)slot}";
 
         public string Label => slot switch

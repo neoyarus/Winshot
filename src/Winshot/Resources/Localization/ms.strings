@@ -620,6 +620,7 @@
 "Clear History?" = "Kosongkan Sejarah?";
 "This will permanently delete all screenshots from history." = "Ini akan memadamkan semua tangkapan skrin daripada sejarah secara kekal.";
 "Click \"Set\" and press a key combination with at least one modifier (⌘, ⌥, ⌃, ⇧) to set a shortcut." = "Klik \"Tetapkan\" dan tekan kombinasi kekunci dengan sekurang-kurangnya satu pengubah suai (⌘, ⌥, ⌃, ⇧) untuk menetapkan pintasan.";
+"Click a shortcut and press a key combination to change it, or + to add another." = "Klik pintasan dan tekan kombinasi kekunci untuk mengubahnya, atau klik + untuk menambah pintasan lain.";
 "Files are uploaded to this folder in your Google Drive. Leave empty to use \"macshot\". macshot can only use folders it created itself, so a folder you made in Drive with the same name won't be reused. A new one is created instead. Everything stays private and nothing is shared publicly." = "Fail dimuat naik ke folder ini dalam Google Drive anda. Biarkan kosong untuk menggunakan \"macshot\". macshot hanya boleh menggunakan folder yang diciptakannya sendiri, jadi folder dengan nama yang sama yang anda cipta dalam Drive tidak akan digunakan semula, folder baharu akan dicipta sebaliknya. Semua maklumat kekal peribadi, tiada apa yang dikongsi secara awam.";
 
 "Pressure" = "Tekanan";
