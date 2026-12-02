@@ -126,19 +126,7 @@ internal sealed class StudioMp4Writer : IDisposable
         (writer, video, audio) = Open(path, plan, audioTrackCount, frameDuration, null);
     }
 
-    private static bool HasFaultingEncoder(ID3D11Device device)
-    {
-        using var dxgi = device.QueryInterface<IDXGIDevice>();
-        dxgi.GetAdapter(out var adapter).CheckError();
-        using (adapter)
-        {
-            // amdh264enc64.dll 32.0.32029.2010 intermittently faults when finalizing Studio's MP4s.
-            const long affectedVersion = (32L << 48) | (32029L << 16) | 2010;
-            return adapter.Description.VendorId == 0x1002 &&
-                adapter.CheckInterfaceSupport(typeof(IDXGIDevice).GUID, out long version).Success &&
-                version == affectedVersion;
-        }
-    }
+    private static bool HasFaultingEncoder(ID3D11Device device) => !HardwareEncoderPolicy.AllowsHardwareEncoding(device);
 
     private static (IMFSinkWriter Writer, int Video, int[] Audio) Open(string path, VideoExportEncodingPlan plan,
         int audioTrackCount, double frameDuration, IMFDXGIDeviceManager? manager)

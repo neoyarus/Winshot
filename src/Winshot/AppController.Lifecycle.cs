@@ -24,6 +24,8 @@ public sealed partial class AppController
         LaunchCleanup.RunAll();
         _ = ScreenshotHistory.Shared;
         CaptureSound.Shared.WarmUp();
+        // Block hardware video encoders that crashed Winshot before (driver bugs); see HardwareEncoderPolicy.
+        Task.Run(HardwareEncoderPolicy.ScanForEncoderCrashes);
         _pinFromHistoryObserver = AppNotifications.Observe("macshot.pinFromHistory", value =>
         {
             if (value is BitmapSource image) MainThread.Async(() => ShowPin(image));

@@ -15,6 +15,9 @@ public sealed class MP4WriterSession : IDisposable
     private readonly IMFDXGIDeviceManager? _manager;
     private RecordingVideoProcessor? _processor;
     private ID3D11Texture2D? _gpuFrame;
+    /// <summary>Set when GPU-converted NV12 frames feed the software encoder (hardware encoder disallowed).</summary>
+    private ID3D11Device? _readbackDevice;
+    private ID3D11Texture2D? _staging;
     private readonly int _width, _height, _video, _system = -1, _mic = -1;
     private readonly long _interval;
     private readonly OfflineAudioTrack[] _offlineAudio;
@@ -73,9 +76,16 @@ public sealed class MP4WriterSession : IDisposable
             {
                 try
                 {
-                    _manager = CreateManager(device);
+                    // Drivers whose hardware encoder crashes the process get the software encoder; frames are
+                    // still converted to NV12 on the GPU and read back (HardwareEncoderPolicy).
+                    bool hardware = HardwareEncoderPolicy.AllowsHardwareEncoding(device);
+                    if (hardware) _manager = CreateManager(device);
                     (_writer, _video, _system, _mic) = CreateWriter(url, width, height, fps, system, mic, quality, bitrate, codec, duration, _manager, fragmented, _offlineAudio, rotationDegrees);
-                    try { _processor = new RecordingVideoProcessor(device, width, height, fps); }
+                    try
+                    {
+                        _processor = new RecordingVideoProcessor(device, width, height, fps);
+                        if (!hardware) _readbackDevice = device;
+                    }
                     catch (Exception ex) { Log.Debug($"D3D11 video processing unavailable: {ex.Message}"); }
                     return;
                 }
@@ -465,6 +475,11 @@ public sealed class MP4WriterSession : IDisposable
         {
             long slice = Math.Min(duration, maximum);
             if (_gpuFrame is not { } texture) WriteBytes(_video, _frame!, time, slice);
+            else if (_readbackDevice is not null)
+            {
+                ReadBackNv12(texture);
+                WriteBytes(_video, _frame!, time, slice);
+            }
             else
             {
                 using var buffer = MFCreateDXGISurfaceBuffer(typeof(ID3D11Texture2D).GUID, texture, 0, false);
@@ -475,6 +490,34 @@ public sealed class MP4WriterSession : IDisposable
             time += slice;
             duration -= slice;
         }
+    }
+
+    /// <summary>Copies a GPU NV12 frame into <see cref="_frame"/> for the software encoder.</summary>
+    private unsafe void ReadBackNv12(ID3D11Texture2D texture)
+    {
+        var device = _readbackDevice!;
+        _staging ??= device.CreateTexture2D(new Texture2DDescription(Vortice.DXGI.Format.NV12, (uint)_width, (uint)_height, 1, 1,
+            BindFlags.None, ResourceUsage.Staging, CpuAccessFlags.Read));
+        var context = device.ImmediateContext;
+        context.CopyResource(_staging, texture);
+        var map = context.Map(_staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+        try
+        {
+            _frame ??= new byte[checked(_width * _height * 3 / 2)];
+            byte* source = (byte*)map.DataPointer;
+            int pitch = (int)map.RowPitch;
+            fixed (byte* destination = _frame)
+            {
+                for (int y = 0; y < _height; y++)
+                    Buffer.MemoryCopy(source + (long)y * pitch, destination + (long)y * _width, _width, _width);
+                // NV12: the interleaved UV plane follows the Y plane at RowPitch × Height.
+                byte* uv = source + (long)pitch * _height;
+                byte* uvDestination = destination + (long)_width * _height;
+                for (int y = 0; y < _height / 2; y++)
+                    Buffer.MemoryCopy(uv + (long)y * pitch, uvDestination + (long)y * _width, _width, _width);
+            }
+        }
+        finally { context.Unmap(_staging, 0); }
     }
 
     private unsafe void WriteBytes(int stream, byte[] data, long time, long duration)
@@ -540,6 +583,8 @@ public sealed class MP4WriterSession : IDisposable
             _writer.Dispose();
             _manager?.Dispose();
             _gpuFrame?.Dispose();
+            _staging?.Dispose();
+            _staging = null;
             _processor?.Dispose();
             _media.Dispose();
             _frame = null;
