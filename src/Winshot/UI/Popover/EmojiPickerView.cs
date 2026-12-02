@@ -64,10 +64,12 @@ public class EmojiPickerView : Canvas
         scroll = new ScrollViewer
         {
             Content = grid,
+            Style = MacControls.OverlayScrollStyle,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             PanningMode = PanningMode.VerticalOnly,
         };
+        MacControls.Theme(scroll);
         MacControls.Place(this, scroll, Pad - grid.Inset, GridY, Cols * CellSize + 2 * grid.Inset);
         double tabWidth = (Width - 2 * Pad) / (AllIndex + 1);
         for (int i = 0; i <= AllIndex; i++)
@@ -168,9 +170,39 @@ public class EmojiPickerView : Canvas
         PopoverHelper.Dismiss();
     }
 
-    internal static TextBlock CreateEmoji(string emoji, double size) =>
-        new() { Text = emoji, FontFamily = EmojiFont, FontSize = size, HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center, Foreground = MacControls.Brush(ToolbarLayout.IconColor) };
+    internal static FrameworkElement CreateEmoji(string emoji, double size) => new EmojiGlyph(emoji, size);
+
+    internal static void DrawEmoji(DrawingContext dc, string emoji, double size, Rect bounds, Visual visual)
+    {
+        var tint = ToolbarLayout.IconColor;
+        if (ToolbarEmoji.Image(emoji, size, tint) is { } bitmap)
+        {
+            var extent = ToolbarEmoji.Extent(size);
+            dc.DrawImage(bitmap, new Rect(bounds.X + (bounds.Width - extent) / 2,
+                bounds.Y + (bounds.Height - extent) / 2, extent, extent));
+        }
+        else
+        {
+            MacControls.DrawText(dc, emoji, bounds, size, tint, alignment: TextAlignment.Center, family: EmojiFont, visual: visual);
+        }
+    }
+
+    private sealed class EmojiGlyph : FrameworkElement
+    {
+        private readonly string emoji;
+        private readonly double size;
+
+        public EmojiGlyph(string emoji, double size)
+        {
+            this.emoji = emoji;
+            this.size = size;
+            IsHitTestVisible = false;
+            MacControls.ObserveColors(this, InvalidateVisual);
+        }
+
+        protected override Size MeasureOverride(Size availableSize) => new(size + 2, size + 2);
+        protected override void OnRender(DrawingContext dc) => DrawEmoji(dc, emoji, size, new Rect(RenderSize), this);
+    }
 
     protected override void OnRender(DrawingContext dc) =>
         dc.DrawRectangle(MacControls.Brush(ToolbarLayout.IconColor.WithAlpha(0.08)), null,
@@ -229,8 +261,7 @@ public sealed class EmojiGridView : FrameworkElement
         int start = Math.Max(0, (int)(top / CellSize) * Cols);
         int end = Math.Min(emojis.Count, ((int)Math.Ceiling((top + viewport) / CellSize) + 1) * Cols);
         for (int i = start; i < end; i++)
-            MacControls.DrawText(dc, emojis[i], CellRect(i), 22, ToolbarLayout.IconColor,
-                alignment: TextAlignment.Center, family: EmojiPickerView.EmojiFont, visual: this);
+            EmojiPickerView.DrawEmoji(dc, emojis[i], 22, CellRect(i), this);
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)

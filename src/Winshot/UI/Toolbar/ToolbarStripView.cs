@@ -19,6 +19,9 @@ public class ToolbarStripView : Panel
         MacControls.ObserveColors(this, InvalidateVisual);
     }
 
+    public ToolbarStripView(System.Windows.Controls.Orientation orientation)
+        : this(orientation == System.Windows.Controls.Orientation.Horizontal ? Orientation.Horizontal : Orientation.Vertical) { }
+
     public Orientation StripOrientation => orientation;
     public IReadOnlyList<ToolbarButtonView> ButtonViews => buttonViews;
     public bool PassesThrough { get; set; }

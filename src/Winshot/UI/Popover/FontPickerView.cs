@@ -41,6 +41,14 @@ public class FontPickerView : ScrollViewer
         {
             if (fonts.SelectedItem is string { Length: > 0 } name) OnSelect?.Invoke(name);
         };
+        MacControls.Theme(fonts);
+        fonts.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            if (e.OriginalSource is not DependencyObject source || ItemsControl.ContainerFromElement(fonts, source) is not ListBoxItem item ||
+                !item.IsSelected || item.DataContext is not string family || family.Length == 0) return;
+            OnSelect?.Invoke(family);
+            e.Handled = true;
+        };
         Content = fonts;
     }
 
@@ -65,6 +73,8 @@ public class FontPickerView : ScrollViewer
     private static ControlTemplate ListTemplate()
     {
         var scroll = new FrameworkElementFactory(typeof(ScrollViewer), "Scroller");
+        scroll.SetValue(StyleProperty, MacControls.OverlayScrollStyle);
+        scroll.SetValue(PaddingProperty, new Thickness(0, 4, 0, 4));
         scroll.SetValue(CanContentScrollProperty, true);
         scroll.SetValue(VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
         scroll.AppendChild(new FrameworkElementFactory(typeof(ItemsPresenter)));
@@ -103,13 +113,20 @@ public class FontPickerView : ScrollViewer
             };
             Loaded += (_, _) =>
             {
-                if (VisualTreeHelper.GetParent(this) is ContentPresenter { TemplatedParent: ListBoxItem item })
-                    item.Selected += (_, _) => InvalidateVisual();
-                if (VisualTreeHelper.GetParent(this) is ContentPresenter { TemplatedParent: ListBoxItem container })
-                    container.Unselected += (_, _) => InvalidateVisual();
+                if (VisualTreeHelper.GetParent(this) is not ContentPresenter { TemplatedParent: ListBoxItem item }) return;
+                item.Selected += SelectionChanged;
+                item.Unselected += SelectionChanged;
+            };
+            Unloaded += (_, _) =>
+            {
+                if (VisualTreeHelper.GetParent(this) is not ContentPresenter { TemplatedParent: ListBoxItem item }) return;
+                item.Selected -= SelectionChanged;
+                item.Unselected -= SelectionChanged;
             };
             MacControls.ObserveColors(this, InvalidateVisual);
         }
+
+        private void SelectionChanged(object sender, RoutedEventArgs e) => InvalidateVisual();
 
         protected override void OnRender(DrawingContext dc)
         {

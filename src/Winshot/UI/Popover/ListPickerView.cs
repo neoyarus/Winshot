@@ -6,7 +6,11 @@ namespace Winshot;
 public class ListPickerView : StackPanel
 {
     public sealed record Item(string Title, bool IsSelected, ImageSource? Icon = null, bool IsEnabled = true,
-        string? Subtitle = null);
+        string? Subtitle = null)
+    {
+        public string Key { get; init; } = Title;
+        public Item(string key, string title, bool isSelected) : this(title, isSelected) => Key = key;
+    }
 
     private const double RowHeight = 28;
     private const double Pad = 6;
@@ -28,7 +32,10 @@ public class ListPickerView : StackPanel
         }
     }
 
-    public Action<int>? OnSelect { get; set; }
+    public Action<string>? OnSelect { get; set; }
+    public Action<int>? OnSelectIndex { get; set; }
+
+    public void SetItems(IReadOnlyList<Item> value) => Items = value;
 
     public Size PreferredSize
     {
@@ -49,7 +56,11 @@ public class ListPickerView : StackPanel
             int index = i;
             var item = items[i];
             var drawing = new Row(item);
-            var button = MacControls.Button(drawing, _ => OnSelect?.Invoke(index), bordered: false);
+            var button = MacControls.Button(drawing, _ =>
+            {
+                OnSelect?.Invoke(item.Key);
+                OnSelectIndex?.Invoke(index);
+            }, bordered: false);
             button.ClickMode = ClickMode.Press;
             button.Height = RowHeight;
             button.IsEnabled = item.IsEnabled;
@@ -66,6 +77,7 @@ public class ListPickerView : StackPanel
         }
         MinWidth = 140;
         if (items.Count == 0) MinHeight = 2 * Pad;
+        PopoverHelper.Resize(this, PreferredSize);
     }
 
     public void ScrollToSelected()

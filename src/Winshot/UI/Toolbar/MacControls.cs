@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
-using System.Windows.Markup;
 
 namespace Winshot;
 
@@ -102,6 +101,8 @@ public static class MacControls
 
     public static TextBox TextField(string text = "", string? placeholder = null, double width = double.NaN) =>
         Configure(new TextBox { Text = text, Tag = placeholder, Width = width }, "MacTextField");
+
+    internal static Style OverlayScrollStyle => (Style)Styles["MacScrollViewer"];
 
     public static Button Button(object? content, Action<Button>? clicked = null, bool bordered = true)
     {

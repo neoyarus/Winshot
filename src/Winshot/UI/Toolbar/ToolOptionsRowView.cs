@@ -52,7 +52,9 @@ public class ToolOptionsRowView : Canvas
     public static Color SavedOutlineColor => Defaults.Color("annotationOutlineColor") ?? Colors.White;
     public FrameworkElement? ViewWithTag(int tag) => tagged.GetValueOrDefault(tag);
 
-    public void Rebuild(Annotation annotation)
+    public void Rebuild(Annotation annotation) => RebuildForAnnotation(annotation);
+
+    public void RebuildForAnnotation(Annotation annotation)
     {
         if (EditingAnnotation != annotation)
         {
@@ -65,7 +67,10 @@ public class ToolOptionsRowView : Canvas
     public void ClearEditingAnnotation()
     {
         if (EditingAnnotation is { } annotation && editingSnapshot is { } snapshot)
+        {
             OverlayView?.PushPropertyChangeUndo(annotation, snapshot);
+            OverlayView?.InvalidateLoupeCaches();
+        }
         EditingAnnotation = null;
         editingSnapshot = null;
     }
@@ -215,7 +220,7 @@ public class ToolOptionsRowView : Canvas
         if (EditingAnnotation is not { } annotation) return;
         editingSnapshot ??= annotation.Clone();
         change(annotation);
-        ov.CachedCompositedImage = null;
+        ov.InvalidateLoupeCaches();
     }
 
     private void AddStroke(AnnotationTool tool, OverlayView ov)
@@ -246,11 +251,15 @@ public class ToolOptionsRowView : Canvas
         var styles = Enum.GetValues<LineStyle>();
         var current = EditingAnnotation?.LineStyle ?? ov.CurrentLineStyle;
         bool restrict = tool is AnnotationTool.Rectangle or AnnotationTool.Ellipse &&
-            (EditingAnnotation != null ? EditingAnnotation.OutlineColor != null : Defaults.Bool("annotationOutlineEnabled"));
+            (EditingAnnotation?.OutlineColor != null || Defaults.Bool("annotationOutlineEnabled"));
         if (restrict && current != LineStyle.Solid)
         {
             current = LineStyle.Solid;
-            if (EditingAnnotation != null) Edit(ov, annotation => annotation.LineStyle = LineStyle.Solid);
+            if (EditingAnnotation is { } annotation)
+            {
+                annotation.LineStyle = LineStyle.Solid;
+                ov.InvalidateLoupeCaches();
+            }
             else ov.CurrentLineStyle = LineStyle.Solid;
         }
 
@@ -314,7 +323,6 @@ public class ToolOptionsRowView : Canvas
                     annotation.LoupeOutlineEnabled = on;
                     if (on) annotation.OutlineColor ??= ov.CurrentLoupeOutlineColor;
                 });
-                if (EditingAnnotation != null) ov.InvalidateLoupeCaches();
             }
             else
             {
@@ -373,14 +381,19 @@ public class ToolOptionsRowView : Canvas
 
     private void EditHighlights(OverlayView ov, Action<Annotation> update)
     {
-        if (EditingAnnotation != null) Edit(ov, update);
-        else
-            foreach (var annotation in ov.Annotations)
-            {
-                if (annotation.Tool != AnnotationTool.Highlight) continue;
-                update(annotation);
-                ov.CachedCompositedImage = null;
-            }
+        if (EditingAnnotation != null)
+        {
+            Edit(ov, update);
+            return;
+        }
+        bool changed = false;
+        foreach (var annotation in ov.Annotations)
+        {
+            if (annotation.Tool != AnnotationTool.Highlight) continue;
+            update(annotation);
+            changed = true;
+        }
+        if (changed) ov.InvalidateLoupeCaches();
     }
 
     private void AddNumber(OverlayView ov)
@@ -655,6 +668,7 @@ public class ToolOptionsRowView : Canvas
         Segments(modes.Select(mode => (object)mode.Label).ToArray(),
             EditingAnnotation is { } annotation ? (int)annotation.CensorMode : defaultMode, index =>
             {
+                ov.CurrentCensorMode = modes[index];
                 Defaults.Set("censorMode", (int)modes[index]);
                 Edit(ov, edited =>
                 {
@@ -736,9 +750,8 @@ public class ToolOptionsRowView : Canvas
         {
             ov.BeautifyBackgroundEnabled = on;
             Defaults.Set("beautifyBackgroundEnabled", on);
-            ov.CachedCompositedImage = null;
+            ov.InvalidateBeautifyPreview();
             ov.RebuildToolbarLayout();
-            ov.InvalidateVisual();
             ov.OnContentChanged?.Invoke();
         }, gap: 4).IsEnabled = enabled;
 
@@ -747,7 +760,6 @@ public class ToolOptionsRowView : Canvas
             BeautifySlider(L("Blur"), ov.BeautifyBackgroundBlur, 0, 50, usesBackground, value =>
             {
                 ov.BeautifyBackgroundBlur = value;
-                ov.CachedCompositedImage = null;
                 SaveBeautify(ov, "beautifyBgBlur", value);
             });
 
@@ -779,7 +791,7 @@ public class ToolOptionsRowView : Canvas
     private static void SaveBeautify(OverlayView ov, string key, object value)
     {
         Defaults.SetObject(key, value);
-        ov.InvalidateVisual();
+        ov.InvalidateBeautifyPreview();
         ov.OnContentChanged?.Invoke();
     }
 

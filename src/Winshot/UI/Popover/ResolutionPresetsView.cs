@@ -13,8 +13,8 @@ public sealed class ResolutionPresetsView : Canvas
     private const double Pad = 8;
     private const double TotalWidth = 281;
 
-    public IReadOnlyList<Row> RatioRows { get; set; } = [];
-    public IReadOnlyList<Row> ResolutionRows { get; set; } = [];
+    public List<Row> RatioRows { get; set; } = [];
+    public List<Row> ResolutionRows { get; set; } = [];
     public bool KeepRatioOn { get; set; }
     public Action<bool>? OnToggleKeepRatio { get; set; }
     public bool ShowsKeepRatioToggle { get; set; } = true;

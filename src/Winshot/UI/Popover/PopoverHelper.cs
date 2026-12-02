@@ -12,6 +12,7 @@ public static class PopoverHelper
     private static Popup? activePopover;
     private static PopoverChrome? chrome;
     private static FrameworkElement? anchor;
+    private static UIElement? focusBeforePopup;
     private static long? dismissedAt;
     private static DateTime lastDismissedAt = DateTime.MinValue;
 
@@ -22,6 +23,7 @@ public static class PopoverHelper
     public static void Show(FrameworkElement contentView, Size size, Rect relativeTo, FrameworkElement view,
         Edge preferredEdge = Edge.Bottom)
     {
+        var previousFocus = focusBeforePopup ?? Keyboard.FocusedElement as UIElement;
         Dismiss();
         if (PresentationSource.FromVisual(view) == null) return;
 
@@ -66,6 +68,7 @@ public static class PopoverHelper
             Reset(popup);
         };
         anchor = view;
+        focusBeforePopup = previousFocus;
         view.Unloaded += AnchorUnloaded;
         activePopover = popup;
         chrome = host;
@@ -76,6 +79,21 @@ public static class PopoverHelper
         Edge preferredEdge = Edge.Bottom) =>
         Show(contentView, size, new Rect(at.X - 1, at.Y - 1, 2, 2), parentView, preferredEdge);
 
+    public static void Show(FrameworkElement contentView, Size size, Rect relativeTo, FrameworkElement view, PlacementMode preferredEdge) =>
+        Show(contentView, size, relativeTo, view, ToEdge(preferredEdge));
+
+    public static void ShowAtPoint(FrameworkElement contentView, Size size, Point at, FrameworkElement parentView,
+        PlacementMode preferredEdge) =>
+        ShowAtPoint(contentView, size, at, parentView, ToEdge(preferredEdge));
+
+    private static Edge ToEdge(PlacementMode placement) => placement switch
+    {
+        PlacementMode.Top => Edge.Top,
+        PlacementMode.Left => Edge.Left,
+        PlacementMode.Right => Edge.Right,
+        _ => Edge.Bottom
+    };
+
     public static void Dismiss()
     {
         if (activePopover is not { } popup) return;
@@ -85,14 +103,28 @@ public static class PopoverHelper
 
     private static void Reset(Popup popup)
     {
+        var host = chrome;
+        var previousFocus = focusBeforePopup;
+        bool restoreFocus = host?.IsKeyboardFocusWithin == true || Keyboard.FocusedElement == null;
         dismissedAt = Environment.TickCount64;
         lastDismissedAt = DateTime.UtcNow;
         activePopover = null;
         chrome = null;
         if (anchor != null) anchor.Unloaded -= AnchorUnloaded;
         anchor = null;
+        focusBeforePopup = null;
         popup.Child = null;
+        host?.DetachContent();
         popup.PlacementTarget = null;
+        if (restoreFocus && previousFocus is { } element)
+        {
+            element.Dispatcher.BeginInvoke(() =>
+            {
+                if (activePopover == null && PresentationSource.FromVisual(element) != null &&
+                    (Keyboard.FocusedElement == null || host?.IsKeyboardFocusWithin == true))
+                    Keyboard.Focus(element);
+            }, DispatcherPriority.Input);
+        }
     }
 
     private static void AnchorUnloaded(object sender, RoutedEventArgs e) => Dismiss();
@@ -136,7 +168,14 @@ public static class PopoverHelper
         if (PresentationSource.FromVisual(child) is not HwndSource source) return;
         Native.SetWindowPos(source.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
             Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
-        Native.SetWindowDisplayAffinity(source.Handle, Native.WDA_EXCLUDEFROMCAPTURE);
+        if (!Native.SetWindowDisplayAffinity(source.Handle, Native.WDA_EXCLUDEFROMCAPTURE))
+        {
+            child.Dispatcher.BeginInvoke(() =>
+            {
+                if (PresentationSource.FromVisual(child) is HwndSource current && current == source)
+                    Native.SetWindowDisplayAffinity(current.Handle, Native.WDA_EXCLUDEFROMCAPTURE);
+            }, DispatcherPriority.ContextIdle);
+        }
     }
 
     internal static FrameworkElement Preview(FrameworkElement content, Size size, Edge edge = Edge.Bottom) =>
@@ -148,6 +187,7 @@ public static class PopoverHelper
         private const double Arrow = 8;
         private const double Radius = 8;
         private readonly PanelDrawing drawing;
+        private readonly Border contentFrame;
         private readonly Edge preferredEdge;
         private Edge edge;
         private double arrowCenter;
@@ -166,13 +206,15 @@ public static class PopoverHelper
                 Effect = new DropShadowEffect { BlurRadius = 14, ShadowDepth = 2, Opacity = 0.3 }
             };
             Children.Add(drawing);
-            Children.Add(content);
+            contentFrame = new Border { Child = content };
+            Children.Add(contentFrame);
             Resize(size);
             MacControls.ObserveColors(this, Refresh);
         }
 
         public FrameworkElement ContentView { get; }
         public Size ContentSize { get; private set; }
+        public void DetachContent() => contentFrame.Child = null;
 
         public void Resize(Size size)
         {
@@ -180,7 +222,7 @@ public static class PopoverHelper
             // Reserve the same arrow space on both axes. Flipping is independent of WPF's measure pass.
             Width = size.Width + 2 * (Shade + Arrow);
             Height = size.Height + 2 * (Shade + Arrow);
-            ContentView.Margin = new Thickness(Shade + Arrow);
+            contentFrame.Margin = new Thickness(Shade + Arrow);
             arrowCenter = edge is Edge.Bottom or Edge.Top ? size.Width / 2 : size.Height / 2;
             drawing.InvalidateVisual();
         }

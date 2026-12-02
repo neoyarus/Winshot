@@ -7,6 +7,7 @@ namespace Winshot;
 public class ColorPickerView : Canvas
 {
     private const int Cols = 6;
+    private const int SlotCount = 7;
     private const double SwatchSize = 24;
     private const double Pad = 6;
     private const double SlotSize = 20;
@@ -17,7 +18,7 @@ public class ColorPickerView : Canvas
     private const double HexHeight = 22;
     private const double PickerWidth = Cols * (SwatchSize + Pad) + Pad;
     private readonly TextBox hexField;
-    private IReadOnlyList<Color?> customColors = new Color?[7];
+    private readonly Color[] customColors = new Color[SlotCount];
     private IReadOnlyList<Color> presetColors;
     private int selectedColorSlot;
     private double hue;
@@ -81,18 +82,24 @@ public class ColorPickerView : Canvas
     public Color SelectedColor { get; private set; }
     public double OpacityValue { get; private set; } = 1;
     public Action<int>? OnCustomSlotSelected { get; set; }
-    public Action<IReadOnlyList<Color?>>? OnCustomColorsChanged { get; set; }
+    public Action<List<Color>>? OnCustomColorsChanged { get; set; }
 
-    public IReadOnlyList<Color?> CustomColors
+    /// <summary>Transparent colors represent empty custom slots.</summary>
+    public IReadOnlyList<Color> CustomColors
     {
-        get => customColors;
-        set { customColors = value.ToArray(); InvalidateVisual(); }
+        get => Array.AsReadOnly(customColors);
+        set
+        {
+            for (int i = 0; i < SlotCount; i++)
+                customColors[i] = i < value.Count ? value[i] : Colors.Transparent;
+            InvalidateVisual();
+        }
     }
 
     public int SelectedColorSlot
     {
         get => selectedColorSlot;
-        set { selectedColorSlot = value; InvalidateVisual(); }
+        set { selectedColorSlot = Math.Clamp(value, 0, SlotCount - 1); InvalidateVisual(); }
     }
 
     public IReadOnlyList<Color> PresetColors
@@ -138,7 +145,7 @@ public class ColorPickerView : Canvas
 
     private Rect SlotRect(int index)
     {
-        double total = customColors.Count * SlotSize + (customColors.Count - 1) * SlotGap;
+        double total = SlotCount * SlotSize + (SlotCount - 1) * SlotGap;
         return new Rect((PickerWidth - total) / 2 + index * (SlotSize + SlotGap), SlotsY, SlotSize, SlotSize);
     }
 
@@ -158,12 +165,13 @@ public class ColorPickerView : Canvas
             }
         }
 
-        for (int i = 0; i < customColors.Count; i++)
+        for (int i = 0; i < SlotCount; i++)
         {
             var box = SlotRect(i);
             var center = new Point(box.Left + SlotSize / 2, box.Top + SlotSize / 2);
             bool selected = selectedColorSlot == i;
-            if (customColors[i] is { } color)
+            var color = customColors[i];
+            if (color.A != 0)
             {
                 dc.DrawEllipse(MacControls.Brush(color), null, center, 10, 10);
                 if (selected) dc.DrawEllipse(null, MacControls.Pen(icon, 2.5), center, 12, 12);
@@ -288,11 +296,12 @@ public class ColorPickerView : Canvas
                 return;
             }
 
-        for (int i = 0; i < customColors.Count; i++)
+        for (int i = 0; i < SlotCount; i++)
             if (SlotRect(i).Contains(point))
             {
                 SelectedColorSlot = i;
-                if (customColors[i] is { } saved) SelectColor(saved, notify: true);
+                var saved = customColors[i];
+                if (saved.A != 0) SelectColor(saved, notify: true);
                 OnCustomSlotSelected?.Invoke(i);
                 return;
             }
@@ -380,11 +389,9 @@ public class ColorPickerView : Canvas
 
     public void SaveToSelectedSlot(Color color)
     {
-        if (SelectedColorSlot < 0 || SelectedColorSlot >= customColors.Count) return;
-        var slots = customColors.ToArray();
-        slots[SelectedColorSlot] = color.WithAlpha(1);
-        CustomColors = slots;
-        OnCustomColorsChanged?.Invoke(customColors);
+        customColors[SelectedColorSlot] = color.WithAlpha(1);
+        InvalidateVisual();
+        OnCustomColorsChanged?.Invoke(customColors.ToList());
     }
 }
 

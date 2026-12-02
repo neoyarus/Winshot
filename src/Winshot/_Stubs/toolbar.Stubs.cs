@@ -8,12 +8,12 @@ public partial class OverlayView : FrameworkElement
     public bool IsEditorMode { get; set; }
     public AnnotationTool CurrentTool { get; set; }
     public IReadOnlyList<Annotation> Annotations => [];
-    public BitmapSource? CachedCompositedImage { get; set; }
     public TextEditingController TextEditor { get; } = new();
     public bool ArrowReversed { get; set; }
     public int PencilSmoothMode { get; set; }
     public bool PencilPressureEnabled { get; set; }
     public bool SmartMarkerEnabled { get; set; }
+    public CensorMode CurrentCensorMode { get; set; }
     public LineStyle CurrentLineStyle { get; set; }
     public ArrowStyle CurrentArrowStyle { get; set; }
     public RectFillStyle CurrentRectFillStyle { get; set; }
@@ -47,6 +47,7 @@ public partial class OverlayView : FrameworkElement
     public void SetActiveLoupeMagnification(double value) { }
     public void PushPropertyChangeUndo(Annotation annotation, Annotation snapshot) { }
     public void InvalidateLoupeCaches() { }
+    public void InvalidateBeautifyPreview() { }
     public void UpdateCursorForCurrentTool() { }
     public void RebuildToolbarLayout() { }
     public void ApplyTextFormattingToSelectedAnnotations() { }
