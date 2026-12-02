@@ -1,19 +1,56 @@
 # Winshot
 
 Native Windows screenshot & screen recording tool — a Windows port of
-[macshot](https://github.com/sw33tLie/macshot) by sw33tLie, keeping its UI, UX and feature set.
+[macshot](https://github.com/sw33tLie/macshot) by sw33tLie, keeping its UI, UX and feature set:
+capture & annotate, OCR & QR, translate, auto-redact, background removal, beautify, scroll capture,
+pins, floating thumbnails, history, uploads (imgbb / Google Drive / S3), screen & GIF recording and the
+Studio video editor.
 
 Built with C# / .NET 10 / WPF. Lives in the system tray; no Electron.
+
+## Install
+
+Run `Winshot-Setup-<version>.exe` (per-user install, no administrator rights). It registers the
+`winshot://` URL scheme and `.winshot` editable projects. Uninstalling keeps your settings, history
+and recordings (`%APPDATA%\Winshot`, `%LOCALAPPDATA%\Winshot`), like macshot keeps its Library data.
+
+## Shortcuts
+
+macshot's ⌘ shortcuts map to Ctrl on Windows (⌘⇧X → Ctrl+Shift+X, ⌘C → Ctrl+C, …), ⌥ → Alt.
+If another app already owns a global shortcut, rebind it in Settings → Shortcuts. Win-key chords that
+Windows reserves for itself (e.g. Win+Shift+S) can be assigned too — Winshot claims them with a
+low-level keyboard hook.
+
+## Windows differences (unavoidable ones only)
+
+- Menu bar icon → system tray icon; Finder → File Explorer; Retina → high-DPI wording.
+- macOS-only items are absent: permission onboarding, Liquid Glass, Dock behaviour, Apple's on-device
+  translation (Google Translate is used), SF Symbol names for the tray icon (presets remain).
+- Icons: SF Symbols may not be used outside Apple platforms, so the closest Phosphor glyphs (MIT) are used.
+- OCR uses Windows OCR (install a language's OCR pack in Windows Settings to recognise that language);
+  QR via ZXing; background removal via a bundled ISNet model (ONNX Runtime).
+- HEIC / AVIF saving needs Microsoft's HEIF / AV1 codec extensions; without them Winshot saves PNG.
+- Recording uses Windows.Graphics.Capture + Media Foundation. Hardware H.264 encoders that are known to
+  crash (AMD Adrenalin 32.0.32029.2010's `amdh264enc64.dll`), or that ever crashed Winshot, are bypassed in
+  favour of the Windows software encoder (see `src/Winshot/Capture/HardwareEncoderPolicy.cs`,
+  `tools/EncoderProbe`).
 
 ## Build
 
 ```
 %USERPROFILE%\.dotnet\dotnet.exe build Winshot.sln -c Release
+%USERPROFILE%\.dotnet\dotnet.exe test tests/Winshot.Tests/Winshot.Tests.csproj
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 1.0.0
 ```
 
-Installer: `scripts\build-installer.ps1` (Inno Setup 6).
+The installer script runs the tests, fetches the background-removal model (`scripts/fetch-models.ps1`;
+set `WINSHOT_PYTHON` to a Python with `onnx` + `onnxconverter-common` to store it as FP16), publishes a
+self-contained ReadyToRun build and packages it with Inno Setup 6.
+
+Headless checks: `Winshot.exe --selftest <outDir> [filter]`. Desktop-session dev helpers:
+`scripts/ui.ps1`, `scripts/run-interactive.ps1` (`--devtest`). Porting rules: `PORTING.md`.
 
 ## License
 
 GPL-3.0, like macshot (see `LICENSE`). Icons: Phosphor Icons (MIT), see
-`src/Winshot/Resources/Icons/PHOSPHOR-LICENSE.txt`. Contributor porting rules: `PORTING.md`.
+`src/Winshot/Resources/Icons/PHOSPHOR-LICENSE.txt`. Background removal model: ISNet (Apache-2.0).
