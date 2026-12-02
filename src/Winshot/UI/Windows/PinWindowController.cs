@@ -24,7 +24,7 @@ public static class PinPlacementExtensions
     }
 }
 
-/// <summary>Physical desktop rectangle and the content's top-left offset within the pinned image, in pixels.</summary>
+/// <summary>Physical desktop rectangle and the content's top-left offset within the pinned image, in DIPs.</summary>
 public readonly record struct PinSource(Rect Rect, Point? ContentOrigin = null);
 
 public interface PinWindowControllerDelegate
@@ -56,24 +56,30 @@ public class PinWindowController
     public PinWindowController(BitmapSource image, PinSource? source = null)
     {
         this.image = image;
-        var preferred = ScreenInfo.UnderCursor;
+        var preferred = EditorWindowChrome.PreferredScreen();
+        double displayScale = preferred?.Scale ?? 1;
         var placement = PinPlacement.Current;
         var screens = ScreenInfo.All.Select(screen => EditorWindowChrome.PixelRect(screen.PixelBounds)).ToList();
-        var workArea = EditorWindowChrome.PixelRect(preferred.PixelWorkArea);
+        var workArea = preferred == null ? new Rect(0, 0, 1440, 900) : EditorWindowChrome.PixelRect(preferred.PixelWorkArea);
         Rect? sourceFrame = null;
         if (placement == PinPlacement.CaptureLocation && source is { } location)
         {
             var imagePixels = new Size(image.PixelWidth, image.PixelHeight);
-            sourceFrame = CaptureLocationFrame(imagePixels, location, screens);
+            var imageScale = BitmapUtil.ScaleOf(image);
+            Point? offset = location.ContentOrigin is { } origin ? new Point(origin.X * imageScale, origin.Y * imageScale) : null;
+            sourceFrame = CaptureLocationFrame(imagePixels, location with { ContentOrigin = offset }, screens);
         }
         var points = BitmapUtil.PointSize(image);
-        var frame = sourceFrame ?? InitialFrame(new Size(points.Width * preferred.Scale, points.Height * preferred.Scale),
+        var frame = sourceFrame ?? InitialFrame(new Size(points.Width * displayScale, points.Height * displayScale),
             null, PinPlacement.ScreenCenter, screens, workArea);
         initialWindowSize = frame.Size;
         pinView = BuildView(image, Close, OpenInEditor, ResetZoom, out zoomLabel);
         var host = new Border { Padding = new Thickness(ShadowInset), Child = pinView };
         window = EditorWindowChrome.Panel(host, exclude: false);
-        window.SetPixelBounds(EditorWindowChrome.PixelFrame(AddShadowArea(frame, preferred.Scale)));
+        double windowDpi = sourceFrame != null
+            ? EditorWindowChrome.PreferredScreen(new Point(frame.X + frame.Width / 2, frame.Y + frame.Height / 2))?.Scale ?? displayScale
+            : displayScale;
+        window.SetPixelBounds(EditorWindowChrome.PixelFrame(AddShadowArea(frame, windowDpi)));
         window.Closed += (_, _) =>
         {
             closed = true;
@@ -205,8 +211,8 @@ public class PinWindowController
         Size size = new(initialWindowSize.Width * newScale, initialWindowSize.Height * newScale);
         Rect frame = new(pivot.X - fractionX * size.Width, pivot.Y - fractionY * size.Height, size.Width, size.Height);
         scale = newScale;
-        var screen = ScreenInfo.FromGlobalPixel(pivot);
-        window.SetPixelBounds(EditorWindowChrome.PixelFrame(AddShadowArea(frame, screen.Scale)));
+        double dpi = EditorWindowChrome.PreferredScreen(pivot)?.Scale ?? window.DpiScale;
+        window.SetPixelBounds(EditorWindowChrome.PixelFrame(AddShadowArea(frame, dpi)));
         ((TextBlock)zoomLabel.Content).Text = $"{Math.Round(scale * 100)}%";
     }
 
@@ -220,7 +226,7 @@ public class PinWindowController
     {
         var frame = EditorWindowChrome.PixelRect(window.PixelBounds);
         double inset = ShadowInset * window.DpiScale;
-        frame.Inflate(-inset, -inset);
+        frame.Inflate(-Math.Min(inset, (frame.Width - 1) / 2), -Math.Min(inset, (frame.Height - 1) / 2));
         return frame;
     }
 
@@ -281,4 +287,3 @@ public class PinWindowController
         }
     }
 }
-

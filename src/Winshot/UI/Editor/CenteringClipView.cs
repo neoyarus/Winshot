@@ -173,4 +173,3 @@ public class CenteringClipView : ScrollViewer
         e.Handled = true;
     }
 }
-

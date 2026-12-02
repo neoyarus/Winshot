@@ -17,6 +17,7 @@ public class UploadToastController
 
     public void Show(string status)
     {
+        if (EditorWindowChrome.PreferredScreen() is not { } display) return;
         if (window != null)
         {
             dismissTask?.Stop();
@@ -24,7 +25,7 @@ public class UploadToastController
             window.Close();
         }
         animatingOut = false;
-        screen = ScreenInfo.UnderCursor;
+        screen = display;
         toast = new ToastView(status, AnimateOut);
         window = EditorWindowChrome.Panel(toast, exclude: false);
         window.SetPixelBounds(EditorWindowChrome.PixelFrame(Frame(56, hidden: true)));
@@ -64,7 +65,7 @@ public class UploadToastController
 
     private Rect Frame(double height, bool hidden = false)
     {
-        var display = screen ?? ScreenInfo.UnderCursor;
+        var display = screen!;
         var full = display.PixelBounds;
         var work = display.PixelWorkArea;
         double width = ToastWidth * display.Scale;
@@ -242,4 +243,3 @@ public class UploadToastController
         }
     }
 }
-

@@ -1,4 +1,5 @@
 using System.Windows.Controls;
+using System.Windows.Interop;
 using static Winshot.ImageContextMenu;
 
 namespace Winshot;
@@ -14,13 +15,16 @@ public sealed class HistoryOverlayController
     private CancellationTokenSource? animation;
     private Rect panelFrame;
     private bool dragInProgress;
-    private bool menuOrDialogOpen;
+    private bool contextMenuOpen;
+    private bool dialogOpen;
+    private DispatcherTimer? shareOwnerTimeout;
+    private readonly Dictionary<string, Task> pendingTransforms = [];
     public Action? OnDismiss { get; set; }
 
     public void Show()
     {
         if (panel != null) return;
-        var screen = ScreenInfo.UnderCursor;
+        if (EditorWindowChrome.PreferredScreen() is not { } screen) { OnDismiss?.Invoke(); return; }
         Rect pixels = EditorWindowChrome.PixelRect(screen.PixelBounds);
         Rect work = EditorWindowChrome.PixelRect(screen.PixelWorkArea);
         var backdrop = new Border { Background = Colors.Black.WithAlpha(1 / 255.0).ToBrush() };
@@ -38,13 +42,25 @@ public sealed class HistoryOverlayController
         win.SetPixelBounds(EditorWindowChrome.PixelFrame(HiddenFrame()));
         win.Deactivated += (_, _) =>
         {
-            if (!menuOrDialogOpen && !dragInProgress && panel == win) Dismiss();
+            if (!contextMenuOpen && !dialogOpen && !dragInProgress && panel == win) Dismiss();
         };
-        win.Show();
+        if (HwndSource.FromHwnd(win.Handle) is { } source) source.AddHook(HorizontalWheelHook);
+        win.MakeKeyAndOrderFront();
         contentView.Focus();
         ReloadEntries();
         historyObserver = AppNotifications.Observe(ScreenshotHistory.DidChange, _ => ReloadEntries());
         Animate(win, panelFrame, -3, 1);
+    }
+
+    private nint HorizontalWheelHook(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
+    {
+        const int horizontalMouseWheel = 0x020E;
+        if (message == horizontalMouseWheel && contentView is { } view)
+        {
+            view.ScrollBy((short)((long)wParam >> 16) * 2.0 / 3);
+            handled = true;
+        }
+        return 0;
     }
 
     private Rect HiddenFrame()
@@ -84,6 +100,8 @@ public sealed class HistoryOverlayController
     {
         if (panel is not { } win) return;
         panel = null;
+        shareOwnerTimeout?.Stop();
+        shareOwnerTimeout = null;
         historyObserver?.Dispose();
         historyObserver = null;
         backdropWindow?.Close();
@@ -127,26 +145,29 @@ public sealed class HistoryOverlayController
         ReloadEntries();
     }
 
-    public void OpenInEditor(int index)
+    public async void OpenInEditor(int index)
     {
         if (EntryAt(index) is not { } entry) return;
         var history = ScreenshotHistory.Shared;
-        if (entry.HasAnnotations && history.LoadEditableCapture(entry) is { } editable)
+        var owner = panel;
+        var (editable, image) = await Task.Run(() =>
         {
-            Dismiss(immediate: true);
+            var data = entry.HasAnnotations ? history.LoadEditableCapture(entry) : null;
+            return (data, data == null ? history.LoadImage(entry) : null);
+        });
+        if (owner == null || panel != owner || (editable == null && image == null)) return;
+        Dismiss(immediate: true);
+        if (editable != null)
             DetachedEditorWindowController.Open(editable.RawImage, annotations: editable.Annotations,
                 historyEntryID: entry.Id, editState: editable.EditState);
-        }
-        else if (history.LoadImage(entry) is { } image)
-        {
-            Dismiss(immediate: true);
-            DetachedEditorWindowController.Open(image, historyEntryID: entry.Id, disableBeautify: true);
-        }
+        else
+            DetachedEditorWindowController.Open(image!, historyEntryID: entry.Id, disableBeautify: true);
     }
 
-    public void PinToScreen(int index)
+    public async void PinToScreen(int index)
     {
-        if (LoadImage(index) is not { } image) return;
+        var owner = panel;
+        if (await LoadImage(index) is not { } image || owner == null || panel != owner) return;
         Dismiss();
         AppController.Shared.ShowPin(image);
     }
@@ -160,37 +181,63 @@ public sealed class HistoryOverlayController
             EditorWindowChrome.QuickLook(image, file);
     }
 
-    public void SaveToFile(int index)
+    public async void SaveToFile(int index)
     {
-        if (EntryAt(index) is not { } entry || ScreenshotHistory.Shared.LoadImage(entry) is not { } image) return;
+        if (EntryAt(index) is not { } entry) return;
+        var owner = panel;
+        if (await Task.Run(() => ScreenshotHistory.Shared.LoadImage(entry)) is not { } image ||
+            owner == null || panel != owner) return;
         var template = Defaults.String(FilenameFormatter.UserDefaultsKey) ?? FilenameFormatter.DefaultTemplate;
-        var filename = $"{FilenameFormatter.Format(template, date: entry.Timestamp.LocalDateTime)}.{ImageEncoder.FileExtension}";
-        menuOrDialogOpen = true;
-        ImageSaveService.ShowSavePanel(image, suggestedFilename: filename, sheetWindow: panel, completion: _ => menuOrDialogOpen = false);
+        var filename = $"{FilenameFormatter.Format(template, date: entry.Timestamp)}.{ImageEncoder.FileExtension}";
+        dialogOpen = true;
+        ImageSaveService.ShowSavePanel(image, suggestedFilename: filename, sheetWindow: panel, completion: _ => dialogOpen = false);
     }
 
-    public void UploadEntry(int index)
-    {
 #if !OFFLINE
-        if (LoadImage(index) is not { } image) return;
+    public async void UploadEntry(int index)
+    {
+        var owner = panel;
+        if (await LoadImage(index) is not { } image || owner == null || panel != owner) return;
         Dismiss(immediate: true);
         AppController.Shared.UploadImage(image);
-#endif
     }
+#endif
 
-    public void RunOCR(int index)
+    public async void RunOCR(int index)
     {
-        if (LoadImage(index) is not { } image) return;
+        var owner = panel;
+        if (await LoadImage(index) is not { } image || owner == null || panel != owner) return;
         Dismiss(immediate: true);
         AppController.Shared.RunOCR(image);
     }
 
-    public void TransformEntry(int index, ImageContextTransform transform)
+    public async void TransformEntry(int index, ImageContextTransform transform)
     {
-        if (EntryAt(index) is not { } entry || ScreenshotHistory.Shared.LoadImage(entry) is not { } image) return;
-        var result = image.MacshotTransformed(transform);
-        ScreenshotHistory.Shared.UpdateEntry(entry.Id, result, null, null);
-        ReloadEntries();
+        if (EntryAt(index) is not { } entry) return;
+        var prior = pendingTransforms.GetValueOrDefault(entry.Id) ?? Task.CompletedTask;
+        var task = TransformAfter(prior, entry.Id);
+        pendingTransforms[entry.Id] = task;
+        try { await task; }
+        finally
+        {
+            if (pendingTransforms.GetValueOrDefault(entry.Id) == task) pendingTransforms.Remove(entry.Id);
+        }
+
+        async Task TransformAfter(Task previous, string id)
+        {
+            try
+            {
+                await previous;
+                var history = ScreenshotHistory.Shared;
+                if (history.Entries.FirstOrDefault(item => item.Id == id) is not { } current) return;
+                var image = await Task.Run(() => history.LoadImage(current)?.MacshotTransformed(transform));
+                if (image == null) return;
+                var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                history.UpdateEntry(id, image, null, null, completion: _ => published.TrySetResult());
+                await published.Task;
+            }
+            catch (Exception ex) { Log.Error("Could not transform history image", ex); }
+        }
     }
 
     public void OpenEntry(int index)
@@ -205,17 +252,32 @@ public sealed class HistoryOverlayController
     {
         if (EntryAt(index) is not { } entry || panel is not { } win) return;
         var file = ScreenshotHistory.Shared.FileURL(entry);
-        // Windows needs a live HWND for Share. Drop the backdrop and fade the panel while the picker owns focus.
-        backdropWindow?.Hide();
+        // Keep the HWND alive for the shell's deferred DataRequested event.
+        backdropWindow?.Close();
+        backdropWindow = null;
         animation?.Cancel();
         win.Opacity = 0;
-        menuOrDialogOpen = true;
-        try { await ShareService.Share(file, win.Handle); }
-        catch (Exception ex) { Log.Error("Could not share history image", ex); }
-        Dismiss();
+        dialogOpen = true;
+        var leftForShare = false;
+        win.Deactivated += (_, _) => leftForShare = true;
+        win.Activated += (_, _) =>
+        {
+            if (leftForShare && panel == win) Dismiss(immediate: true);
+        };
+        try
+        {
+            await ShareService.Share(file, win.Handle);
+            if (panel == win) shareOwnerTimeout = MainThread.AsyncAfter(30, () => Dismiss(immediate: true));
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Could not share history image", ex);
+            Dismiss(immediate: true);
+        }
     }
 
-    private static BitmapSource? LoadImage(int index) => EntryAt(index) is { } entry ? ScreenshotHistory.Shared.LoadImage(entry) : null;
+    private static Task<BitmapSource?> LoadImage(int index) => EntryAt(index) is { } entry
+        ? Task.Run(() => ScreenshotHistory.Shared.LoadImage(entry)) : Task.FromResult<BitmapSource?>(null);
 
     public void ShowContextMenu(int globalIndex, Point point, FrameworkElement view)
     {
@@ -249,9 +311,9 @@ public sealed class HistoryOverlayController
         items.Add(NativeMenuItem.Separator());
         items.Add(Item(L("Delete"), "trash", () => DeleteEntry(CurrentIndex()), "Delete"));
 
-        menuOrDialogOpen = true;
+        contextMenuOpen = true;
         try { NativeMenu.Show(items, view.PointToScreen(point), owner.Handle); }
-        finally { if (panel == owner && owner.IsActive) menuOrDialogOpen = false; }
+        finally { contextMenuOpen = false; }
     }
 
     internal static FrameworkElement RenderView(IReadOnlyList<HistoryEntry> entries)
@@ -437,11 +499,16 @@ public sealed class HistoryOverlayController
 
         protected override void OnMouseWheel(MouseWheelEventArgs e)
         {
-            scrollOffset = Math.Clamp(scrollOffset - e.Delta * 2.0 / 3, 0, MaxScroll);
-            UpdateHover(e.GetPosition(this));
+            ScrollBy(-e.Delta * 2.0 / 3);
+            e.Handled = true;
+        }
+
+        public void ScrollBy(double delta)
+        {
+            scrollOffset = Math.Clamp(scrollOffset + delta, 0, MaxScroll);
+            UpdateHover(Mouse.GetPosition(this));
             PrefetchPreviews();
             InvalidateVisual();
-            e.Handled = true;
         }
 
         private int IndexAt(Point point)
@@ -569,4 +636,3 @@ public sealed class HistoryOverlayController
         }
     }
 }
-

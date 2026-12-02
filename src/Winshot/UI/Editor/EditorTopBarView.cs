@@ -131,4 +131,3 @@ public class EditorTopBarView : DockPanel
         NativeMenu.Show(items, zoomButton.PointToScreen(new Point(0, -2)), window.Handle, alignBottom: true);
     }
 }
-

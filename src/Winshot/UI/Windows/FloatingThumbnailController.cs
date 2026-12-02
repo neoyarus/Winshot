@@ -199,7 +199,10 @@ public class FloatingThumbnailController
         return screen.LocalToGlobalPixel(new Point(x, y));
     }
 
-    public void Show(Point origin, FloatingThumbnailCorner corner) => Show(origin, corner, ScreenInfo.FromGlobalPixel(origin));
+    public void Show(Point origin, FloatingThumbnailCorner corner)
+    {
+        if (EditorWindowChrome.PreferredScreen(origin) is { } display) Show(origin, corner, display);
+    }
 
     public void Show(Point origin, FloatingThumbnailCorner corner, ScreenInfo screen)
     {
@@ -393,7 +396,7 @@ public class FloatingThumbnailController
     private void SlideBackIn(Point origin)
     {
         if (window is not { } win) return;
-        targetFrame.Location = origin;
+        SetTargetOrigin(origin);
         win.Opacity = RestingAlpha;
         win.SetPixelBounds(EditorWindowChrome.PixelFrame(Offscreen(targetFrame)));
         win.OrderFrontRegardless();
@@ -403,8 +406,20 @@ public class FloatingThumbnailController
     public void MoveTo(Point origin)
     {
         if (window == null || slidingOut || gestureFrame != null || targetFrame.Location == origin) return;
-        targetFrame.Location = origin;
+        SetTargetOrigin(origin);
         if (!IsSuspended && window.IsVisible) Animate(targetFrame, .25, 0, RestingAlpha);
+    }
+
+    private void SetTargetOrigin(Point origin)
+    {
+        if (screen is { } previous && EditorWindowChrome.PreferredScreen(origin) is { } next &&
+            next.HMonitor != previous.HMonitor)
+        {
+            double ratio = next.Scale / previous.Scale;
+            screen = next;
+            targetFrame.Size = new Size(targetFrame.Width * ratio, targetFrame.Height * ratio);
+        }
+        targetFrame.Location = origin;
     }
 
     public void HideWindow()
@@ -667,4 +682,3 @@ public class FloatingThumbnailController
         }
     }
 }
-

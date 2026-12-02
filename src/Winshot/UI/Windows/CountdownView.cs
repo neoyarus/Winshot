@@ -19,4 +19,3 @@ public class CountdownView : FrameworkElement
         EditorWindowChrome.DrawCentered(context, Remaining.ToString(), bounds, 52, Colors.White, 700, mono: true);
     }
 }
-

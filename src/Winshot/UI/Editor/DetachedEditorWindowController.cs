@@ -23,17 +23,19 @@ public class DetachedEditorWindowController : OverlayViewDelegate
     private string? projectURL;
     private readonly string defaultWindowTitle = $"{L("macshot Editor")} · {DateTime.Now:HH:mm:ss}";
     private Guid lastSavedUndoState;
-    private CaptureEditState lastSavedEditState;
+    private EditorView.EditSnapshot lastSavedEditState;
     private ulong contentRevision;
     private ulong newestHistorySaveRevision;
     private bool screenshotNeverOutput;
     private bool closingAfterSave;
+    private bool closeAfterProjectQueue;
     private bool allowClose;
     private Hooks hooks;
     private HistorySave? pendingDragSave;
     private readonly List<ProjectWrite> pendingProjectWrites = [];
     private bool isWritingProject;
     private string? requestedProjectURL;
+    private string? writingProjectURL;
 
     public static DetachedEditorWindowController Open(BitmapSource image, AnnotationTool? tool = null, Color? color = null,
         double? strokeWidth = null, List<Annotation>? annotations = null, string? historyEntryID = null, bool fromCapture = false,
@@ -66,7 +68,8 @@ public class DetachedEditorWindowController : OverlayViewDelegate
 
     private static bool WindowUsesPath(DetachedEditorWindowController controller, string target) =>
         (controller.projectURL != null && string.Equals(ProjectPath(controller.projectURL), target, StringComparison.OrdinalIgnoreCase)) ||
-        (controller.requestedProjectURL != null && string.Equals(ProjectPath(controller.requestedProjectURL), target, StringComparison.OrdinalIgnoreCase));
+        (controller.writingProjectURL != null && string.Equals(ProjectPath(controller.writingProjectURL), target, StringComparison.OrdinalIgnoreCase)) ||
+        controller.pendingProjectWrites.Any(pending => string.Equals(ProjectPath(pending.Path), target, StringComparison.OrdinalIgnoreCase));
 
     private static string ProjectPath(string path)
     {
@@ -89,10 +92,11 @@ public class DetachedEditorWindowController : OverlayViewDelegate
         if (color.HasValue) view.CurrentColor = color.Value;
         if (strokeWidth.HasValue) view.CurrentStrokeWidth = strokeWidth.Value;
         if (disableBeautify) view.BeautifyEnabled = false;
+        if (editState != null) view.RestoreEditState(editState);
+        view.EnsureCustomBeautifyBackgroundLoaded();
         view.ApplySelection(new Rect(BitmapUtil.PointSize(image)));
         if (annotations is { Count: > 0 }) view.SetAnnotations(annotations);
-        if (editState != null) view.ApplyCaptureEditState(editState);
-        view.EnsureCustomBeautifyBackgroundLoaded();
+        view.RefreshEffectsPreview();
 
         topBar.OnDone = CommitToHistory;
         topBar.OnSaveProject = () => SaveMacshotProject();
@@ -105,7 +109,7 @@ public class DetachedEditorWindowController : OverlayViewDelegate
             RefreshDoneButtonVisibility();
         };
         lastSavedUndoState = view.UndoStateIdentity;
-        lastSavedEditState = view.CaptureEditState();
+        lastSavedEditState = view.SnapshotEditState();
         window = new Window
         {
             Content = container, ResizeMode = ResizeMode.CanResize, UseLayoutRounding = true
@@ -138,15 +142,16 @@ public class DetachedEditorWindowController : OverlayViewDelegate
     private void Show(BitmapSource image)
     {
         var win = window!;
-        var screen = ScreenInfo.UnderCursor;
-        var work = EditorWindowChrome.PixelRect(screen.PixelWorkArea);
+        var screen = EditorWindowChrome.PreferredScreen();
+        var work = screen == null ? new Rect(0, 0, 1440, 900) : EditorWindowChrome.PixelRect(screen.PixelWorkArea);
+        double dpi = screen?.Scale ?? 1;
         var pointSize = BitmapUtil.PointSize(image);
-        win.MinWidth = Math.Min(800, work.Width * .9 / screen.Scale);
-        win.MinHeight = Math.Min(400, work.Height * .9 / screen.Scale);
-        win.MaxWidth = work.Width / screen.Scale;
-        win.MaxHeight = work.Height / screen.Scale;
-        var width = Math.Min(work.Width * .9, Math.Max(800, pointSize.Width + 106) * screen.Scale);
-        var height = Math.Min(work.Height * .9, Math.Max(400, pointSize.Height + 156) * screen.Scale);
+        win.MinWidth = Math.Min(800, work.Width * .9 / dpi);
+        win.MinHeight = Math.Min(400, work.Height * .9 / dpi);
+        win.MaxWidth = work.Width / dpi;
+        win.MaxHeight = work.Height / dpi;
+        var width = Math.Min(work.Width * .9, Math.Max(800, pointSize.Width + 106) * dpi);
+        var height = Math.Min(work.Height * .9, Math.Max(400, pointSize.Height + 156) * dpi);
         win.SetPixelBounds(EditorWindowChrome.PixelFrame(EditorWindowChrome.Center(new Size(width, height), work)));
         win.MakeKeyAndOrderFront();
         win.UpdateLayout();
@@ -188,7 +193,7 @@ public class DetachedEditorWindowController : OverlayViewDelegate
     }
 
     private bool IsDirty() =>
-        screenshotNeverOutput || view.UndoStateIdentity != lastSavedUndoState || !Equals(view.CaptureEditState(), lastSavedEditState);
+        screenshotNeverOutput || view.UndoStateIdentity != lastSavedUndoState || !Equals(view.SnapshotEditState(), lastSavedEditState);
 
     public void SaveMacshotProject(object? sender = null) => SaveProject(choosingLocation: projectURL == null && requestedProjectURL == null);
     public void SaveMacshotProjectAs(object? sender = null) => SaveProject(choosingLocation: true);
@@ -257,6 +262,7 @@ public class DetachedEditorWindowController : OverlayViewDelegate
     private void StartProjectWrite(ProjectWrite request)
     {
         isWritingProject = true;
+        writingProjectURL = request.Path;
         try { MacshotProjectFile.Write(request.Snapshot, request.Path, (_, error) => FinishProjectWrite(request, error)); }
         catch (Exception ex) { FinishProjectWrite(request, ex); }
     }
@@ -270,7 +276,7 @@ public class DetachedEditorWindowController : OverlayViewDelegate
             projectURL = request.Path;
             screenshotNeverOutput = false;
             lastSavedUndoState = request.Save.UndoState;
-            lastSavedEditState = request.Save.EditState;
+            lastSavedEditState = request.Save.EditSnapshot;
             RefreshDoneButtonVisibility();
             PlayCopySound();
             AutoSaveToHistoryIfNeeded(request.Save);
@@ -278,16 +284,22 @@ public class DetachedEditorWindowController : OverlayViewDelegate
         else if (error is not OperationCanceledException)
             AppController.Shared.ShowFailureToast(LF("Could not save the project: %@", error!.Message));
         bool clean = success && !IsDirty() && pendingProjectWrites.Count == 0;
-        foreach (var completion in request.Completions) completion(clean);
         isWritingProject = false;
+        writingProjectURL = null;
         if (pendingProjectWrites.Count == 0)
-        {
             requestedProjectURL = projectURL;
-            return;
+        else
+        {
+            var next = pendingProjectWrites[0];
+            pendingProjectWrites.RemoveAt(0);
+            StartProjectWrite(next);
         }
-        var next = pendingProjectWrites[0];
-        pendingProjectWrites.RemoveAt(0);
-        StartProjectWrite(next);
+        foreach (var completion in request.Completions) completion(clean);
+        if (!isWritingProject && closeAfterProjectQueue)
+        {
+            closeAfterProjectQueue = false;
+            MainThread.Async(() => window?.Close());
+        }
     }
 
     private void WindowShouldClose(object? sender, CancelEventArgs e)
@@ -296,7 +308,12 @@ public class DetachedEditorWindowController : OverlayViewDelegate
         view.CommitTextFieldIfNeeded();
         if (!IsDirty() && !isWritingProject) return;
         e.Cancel = true;
-        if (closingAfterSave || isWritingProject) return;
+        if (closingAfterSave) return;
+        if (isWritingProject)
+        {
+            closeAfterProjectQueue = true;
+            return;
+        }
 
         var alert = new Alert
         {
@@ -351,13 +368,14 @@ public class DetachedEditorWindowController : OverlayViewDelegate
     }
 
     private sealed record HistorySave(BitmapSource Image, CaptureAnnotationData? AnnotationData,
-        Guid UndoState, CaptureEditState EditState, ulong Revision);
+        Guid UndoState, CaptureEditState EditState, EditorView.EditSnapshot EditSnapshot, ulong Revision);
 
     private HistorySave? CaptureHistorySave()
     {
         view.CommitTextFieldIfNeeded();
         if (view.CaptureSelectedRegion() is not { } image) return null;
-        var editState = view.CaptureEditState();
+        var snapshot = view.SnapshotEditState();
+        var editState = view.PersistentEditState(snapshot);
         var annotations = view.Annotations.Where(annotation => annotation.IsMovable).Select(annotation => annotation.Clone()).ToList();
         CaptureAnnotationData? data = null;
         if ((annotations.Count > 0 || editState.HasEditableState) && view.CaptureSelectedRegionRaw() is { } raw)
@@ -366,7 +384,7 @@ public class DetachedEditorWindowController : OverlayViewDelegate
         var revision = contentRevision;
         if (view.EffectsActive) image = ImageEffects.Apply(image, view.EffectsConfig);
         if (view.BeautifyEnabled) image = BeautifyRenderer.Render(image, view.BeautifyConfig);
-        return new HistorySave(image, data, undoState, editState, revision);
+        return new HistorySave(image, data, undoState, editState, snapshot, revision);
     }
 
     private void SaveToHistory(HistorySave save, Action<bool>? completion = null)
@@ -398,14 +416,15 @@ public class DetachedEditorWindowController : OverlayViewDelegate
                 if (projectURL == null)
                 {
                     lastSavedUndoState = save.UndoState;
-                    lastSavedEditState = save.EditState;
+                    lastSavedEditState = save.EditSnapshot;
                 }
                 RefreshDoneButtonVisibility();
                 if (historyEntryID is { } entryID)
                     AppController.Shared.RefreshThumbnail(entryID, save.Image, data);
                 hooks.OnSaved?.Invoke(save.Image, data, historyEntryID);
             }
-            completion?.Invoke(success && save.Revision == contentRevision);
+            completion?.Invoke(success && view.UndoStateIdentity == save.UndoState &&
+                view.SnapshotEditState() == save.EditSnapshot);
         }
     }
 
@@ -448,7 +467,7 @@ public class DetachedEditorWindowController : OverlayViewDelegate
             if (projectURL == null && save.Revision == contentRevision)
             {
                 lastSavedUndoState = save.UndoState;
-                lastSavedEditState = save.EditState;
+                lastSavedEditState = save.EditSnapshot;
             }
             RefreshDoneButtonVisibility();
             hooks.OnSaved?.Invoke(save.Image, save.AnnotationData, null);
@@ -662,10 +681,9 @@ public class DetachedEditorWindowController : OverlayViewDelegate
         {
             if (completed) return;
             completed = true;
-            foreach (var overlay in overlays) overlay.Dismiss();
+            foreach (var overlay in overlays) overlay.TearDown();
             overlays.Clear();
             finished(image);
         }
     }
 }
-

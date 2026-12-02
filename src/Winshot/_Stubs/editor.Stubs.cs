@@ -38,15 +38,28 @@ public class OverlayView : Canvas
     }
 
     public BitmapSource? ScreenshotImage { get; set; }
-    public BitmapSource? CachedCompositedImage => null;
-    public bool IsActivelyDrawing => false;
     public Rect SelectionRect { get; private set; }
     public OverlayViewDelegate? OverlayDelegate { get; set; }
     public Panel? ChromeParentView { get; set; }
     public AnnotationTool CurrentTool { get; set; }
     public Color CurrentColor { get; set; }
     public double CurrentStrokeWidth { get; set; }
+    public ImageEffectPreset EffectsPreset { get; set; }
+    public float EffectsBrightness { get; set; }
+    public float EffectsContrast { get; set; }
+    public float EffectsSaturation { get; set; }
+    public float EffectsSharpness { get; set; }
     public bool BeautifyEnabled { get; set; }
+    public BeautifyMode BeautifyMode { get; set; }
+    public int BeautifyStyleIndex { get; set; }
+    public double BeautifyPadding { get; set; }
+    public double BeautifyCornerRadius { get; set; }
+    public double BeautifyShadowRadius { get; set; }
+    public double BeautifyBackgroundBlur { get; set; }
+    public bool BeautifyBackgroundEnabled { get; set; }
+    public bool SelectionIsWindowSnap { get; set; }
+    public BitmapSource? CustomBeautifyBackground { get; set; }
+    public MeasureCalibration? MeasureCalibration { get; set; }
     public BeautifyConfig BeautifyConfig => new();
     public bool EffectsActive => false;
     public ImageEffectsConfig EffectsConfig => new();
@@ -58,7 +71,7 @@ public class OverlayView : Canvas
     public virtual void ResetZoom() { }
     public void ApplySelection(Rect rect) { SelectionRect = rect; InvalidateVisual(); }
     public void SetAnnotations(List<Annotation> annotations) { }
-    public void ApplyCaptureEditState(CaptureEditState editState) { }
+    public void RefreshEffectsPreview() { }
     public CaptureEditState CaptureEditState() => new();
     public void EnsureCustomBeautifyBackgroundLoaded() { }
     public void CommitTextFieldIfNeeded() { }
@@ -85,9 +98,9 @@ public class OverlayWindowController(CapturedScreen capture)
     public BitmapSource? ScreenshotImage => capture.Image;
     public void ShowOverlay() { }
     public void SetAutoConfirmMode() { }
-    public void Dismiss() { }
+    public void TearDown() { }
     public void ClearSelection() { }
-    public void SetRemoteSelection(Rect rect, Rect? fullRect = null) { }
+    public void SetRemoteSelection(Rect rect, Rect fullRect = default) { }
     public void RefreshSnapMode() { }
 }
 
@@ -102,7 +115,31 @@ public class Annotation
 public sealed record CaptureEditState
 {
     public bool HasEditableState => false;
+    public ImageEffectPreset EffectsPreset => ImageEffectPreset.None;
+    public float EffectsBrightness => 0;
+    public float EffectsContrast => 1;
+    public float EffectsSaturation => 1;
+    public float EffectsSharpness => 0;
+    public bool BeautifyEnabled => false;
+    public BeautifyMode BeautifyMode => BeautifyMode.Window;
+    public int BeautifyStyleIndex => 0;
+    public double BeautifyPadding => 48;
+    public double BeautifyCornerRadius => 10;
+    public double BeautifyShadowRadius => 20;
+    public double BeautifyBackgroundBlur => 0;
+    public bool BeautifyBackgroundEnabled => true;
+    public bool BeautifyIsWindowSnap => false;
+    public BitmapSource? CustomBeautifyBackground => null;
+    public byte[]? CustomBeautifyBackgroundPNG { get; init; }
+    public MeasureCalibration? MeasureCalibration => null;
+    public void NormalizeValues() { }
 }
+
+// STUB(model)
+public sealed class MeasureCalibration;
+
+// STUB(model)
+public enum ImageEffectPreset { None }
 
 // STUB(model)
 public sealed record ImageEffectsConfig;
@@ -112,6 +149,9 @@ public static class ImageEffects
 {
     public static BitmapSource Apply(BitmapSource image, ImageEffectsConfig config) => image;
 }
+
+// STUB(services)
+public enum BeautifyMode { Window }
 
 // STUB(services)
 public sealed class BeautifyConfig;
@@ -152,7 +192,7 @@ public static class FilenameFormatter
 {
     public const string UserDefaultsKey = "filenameTemplate";
     public const string DefaultTemplate = "Screenshot {date} at {time}";
-    public static string Format(string template, DateTime? date = null) => "Screenshot";
+    public static string Format(string template, DateTimeOffset? date = null) => "Screenshot";
     public static string DefaultImageFilename(string? windowTitle = null, int? index = null, string? fileExtension = null) =>
         "Screenshot." + (fileExtension ?? "png");
 }
@@ -167,7 +207,10 @@ public static class TmpScratchDirectory
 public static class MacshotProjectFile
 {
     public const string FileExtension = "winshot";
-    public sealed class Snapshot(BitmapSource rawImage, BitmapSource? flattenedImage, List<Annotation> annotations, CaptureEditState? editState);
+    public sealed class Snapshot
+    {
+        public Snapshot(BitmapSource rawImage, BitmapSource? flattenedImage, IReadOnlyList<Annotation> annotations, CaptureEditState? editState) { }
+    }
     public static MediaExportCoordinator.Job Write(Snapshot snapshot, string url, Action<string?, Exception?>? completion = null) =>
         throw new NotImplementedException();
 }
@@ -182,7 +225,7 @@ public static class ShareService
 public sealed record HistoryEntry(string Id, string FileExtension, DateTimeOffset Timestamp, int PixelWidth, int PixelHeight,
     bool HasAnnotations = false, DateTimeOffset? LastEditedAt = null, BitmapSource? Thumbnail = null, string? Revision = null)
 {
-    public string TimeAgoString => "";
+    public string TimeAgoString => L("just now");
 }
 
 // STUB(services)
@@ -248,4 +291,3 @@ public sealed partial class AppController
     public void RunOCR(BitmapSource image) { }
     public void ConfirmClearHistory() { }
 }
-

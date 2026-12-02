@@ -1,5 +1,6 @@
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Media.Animation;
 
 namespace Winshot;
 
@@ -55,10 +56,13 @@ public sealed class MediaExportProgressController
             job.Cancel();
             e.Handled = true;
         };
-        var screen = ScreenInfo.UnderCursor;
-        var bounds = EditorWindowChrome.Center(new Size(420 * screen.Scale, 130 * screen.Scale),
-            EditorWindowChrome.PixelRect(screen.PixelWorkArea));
-        panel.SetPixelBounds(EditorWindowChrome.PixelFrame(bounds));
+        if (EditorWindowChrome.PreferredScreen() is { } screen)
+        {
+            var bounds = EditorWindowChrome.Center(new Size(420 * screen.Scale, 130 * screen.Scale),
+                EditorWindowChrome.PixelRect(screen.PixelWorkArea));
+            panel.SetPixelBounds(EditorWindowChrome.PixelFrame(bounds));
+        }
+        else panel.WindowStartupLocation = WindowStartupLocation.CenterScreen;
         job.OnChange += Update;
         panel.Show();
         Update();
@@ -100,10 +104,10 @@ public sealed class MediaExportProgressController
         label.Margin = new Thickness(20, 18, 20, 0);
         content.Children.Add(label);
 
-        var progress = new ProgressBar
+        var progress = new ExportProgressBar
         {
             Height = 8, Minimum = 0, Maximum = 1, IsIndeterminate = true, VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(20, 49, 20, 0)
+            Margin = new Thickness(20, 49, 20, 0), Template = ProgressTemplate(dark)
         };
         AutomationProperties.SetName(progress, status);
         content.Children.Add(progress);
@@ -119,6 +123,56 @@ public sealed class MediaExportProgressController
         return (content, label, progress, button);
     }
 
+    private static ControlTemplate ProgressTemplate(bool dark)
+    {
+        var track = new FrameworkElementFactory(typeof(Border), "PART_Track");
+        track.SetValue(Border.BackgroundProperty, (dark ? Colors.White : Colors.Black).WithAlpha(.14).ToBrush());
+        track.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        track.SetValue(UIElement.ClipToBoundsProperty, true);
+        var indicator = new FrameworkElementFactory(typeof(Border), "PART_Indicator");
+        indicator.SetValue(Border.BackgroundProperty, SystemAppearance.AccentColor.ToBrush());
+        indicator.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+        indicator.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
+        track.AppendChild(indicator);
+        return new ControlTemplate(typeof(ProgressBar)) { VisualTree = track };
+    }
+
+    private sealed class ExportProgressBar : ProgressBar
+    {
+        private FrameworkElement? indicator;
+
+        public ExportProgressBar()
+        {
+            Loaded += (_, _) => UpdateAnimation();
+            Unloaded += (_, _) => indicator?.BeginAnimation(OpacityProperty, null);
+        }
+
+        public override void OnApplyTemplate()
+        {
+            base.OnApplyTemplate();
+            indicator = GetTemplateChild("PART_Indicator") as FrameworkElement;
+            UpdateAnimation();
+        }
+
+        protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
+        {
+            base.OnPropertyChanged(e);
+            if (e.Property == IsIndeterminateProperty) UpdateAnimation();
+        }
+
+        private void UpdateAnimation()
+        {
+            if (indicator == null) return;
+            var pulse = IsLoaded && IsIndeterminate
+                ? new DoubleAnimation(.25, 1, TimeSpan.FromSeconds(.65))
+                {
+                    AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever
+                }
+                : null;
+            indicator.BeginAnimation(OpacityProperty, pulse);
+        }
+    }
+
     internal static FrameworkElement RenderView()
     {
         var (view, text, bar, _) = CreateView(L("Saving...") + " 40%", () => { });
@@ -127,4 +181,3 @@ public sealed class MediaExportProgressController
         return view;
     }
 }
-

@@ -9,6 +9,13 @@ namespace Winshot;
 
 internal static class EditorWindowChrome
 {
+    public static ScreenInfo? PreferredScreen(Point? globalPixel = null)
+    {
+        var point = globalPixel ?? ScreenInfo.CursorGlobalPixel;
+        var displays = ScreenInfo.All;
+        return displays.FirstOrDefault(item => item.ContainsGlobalPixel(point)) ?? displays.FirstOrDefault();
+    }
+
     public static Window Panel(FrameworkElement content, bool activate = false, bool exclude = true)
     {
         var window = new Window
@@ -148,10 +155,11 @@ internal static class EditorWindowChrome
 
     public static void QuickLook(BitmapSource image, string? file = null)
     {
-        var screen = ScreenInfo.UnderCursor;
-        Rect area = PixelRect(screen.PixelWorkArea);
+        var screen = PreferredScreen();
+        Rect area = screen == null ? new Rect(0, 0, 1440, 900) : PixelRect(screen.PixelWorkArea);
+        double dpi = screen?.Scale ?? 1;
         var size = BitmapUtil.PointSize(image);
-        var fitted = Fit(new Size(size.Width * screen.Scale, size.Height * screen.Scale),
+        var fitted = Fit(new Size(size.Width * dpi, size.Height * dpi),
             new Rect(0, 0, area.Width * .88, area.Height * .82));
         var picture = new Image { Source = image, Stretch = Stretch.Uniform };
         RenderOptions.SetBitmapScalingMode(picture, BitmapScalingMode.HighQuality);
@@ -172,6 +180,7 @@ internal static class EditorWindowChrome
         window.SetDarkTitleBar(true);
         window.MakeToolWindow();
         window.MakeKeyAndOrderFront();
+        if (file != null && Path.GetExtension(file).Equals(".gif", StringComparison.OrdinalIgnoreCase))
+            EditorPreviewPlayback.Start(window, picture, file);
     }
 }
-

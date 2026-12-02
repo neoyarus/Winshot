@@ -109,4 +109,3 @@ public sealed class EditorDragHandleView : Button
         return new Size(Math.Max(1, Math.Round(imageSize.Width * scale)), Math.Max(1, Math.Round(imageSize.Height * scale)));
     }
 }
-

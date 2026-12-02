@@ -6,10 +6,13 @@ public class EditorView : OverlayView
 {
     internal CenteringClipView? ClipView { get; set; }
     private bool sizeLabelUpdatePending;
+    private BitmapSource? encodedBackground;
+    private byte[]? backgroundPng;
+
+    internal sealed record EditSnapshot(CaptureEditState State, BitmapSource? Background);
     public override bool IsEditorMode => true;
     public override bool IsInsideScrollView => true;
     public override Rect CaptureDrawRect => SelectionRect;
-    public bool DrewFromCompositeCache { get; private set; }
     public override bool ShouldClipSelectionImage() => false;
     public override bool ShouldDrawSelectionBorder() => false;
     public override bool ShouldShowResolutionBox() => false;
@@ -21,6 +24,44 @@ public class EditorView : OverlayView
     {
         Focusable = true;
         RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
+    }
+
+    internal void RestoreEditState(CaptureEditState editState)
+    {
+        var state = editState with { };
+        state.NormalizeValues();
+        EffectsPreset = state.EffectsPreset;
+        EffectsBrightness = state.EffectsBrightness;
+        EffectsContrast = state.EffectsContrast;
+        EffectsSaturation = state.EffectsSaturation;
+        EffectsSharpness = state.EffectsSharpness;
+        BeautifyEnabled = state.BeautifyEnabled;
+        BeautifyMode = state.BeautifyMode;
+        BeautifyStyleIndex = state.BeautifyStyleIndex;
+        BeautifyPadding = state.BeautifyPadding;
+        BeautifyCornerRadius = state.BeautifyCornerRadius;
+        BeautifyShadowRadius = state.BeautifyShadowRadius;
+        BeautifyBackgroundBlur = state.BeautifyBackgroundBlur;
+        BeautifyBackgroundEnabled = state.BeautifyBackgroundEnabled;
+        SelectionIsWindowSnap = state.BeautifyIsWindowSnap;
+        MeasureCalibration = state.MeasureCalibration;
+        CustomBeautifyBackground = encodedBackground = state.CustomBeautifyBackground;
+        backgroundPng = encodedBackground == null ? null : state.CustomBeautifyBackgroundPNG;
+    }
+
+    internal EditSnapshot SnapshotEditState() => new(
+        CaptureEditState() with { CustomBeautifyBackgroundPNG = null },
+        BeautifyStyleIndex == -1 ? CustomBeautifyBackground : null);
+
+    internal CaptureEditState PersistentEditState(EditSnapshot snapshot)
+    {
+        if (snapshot.Background == null) return snapshot.State;
+        if (!ReferenceEquals(snapshot.Background, encodedBackground))
+        {
+            backgroundPng = BitmapUtil.EncodePng(snapshot.Background);
+            encodedBackground = snapshot.Background;
+        }
+        return snapshot.State with { CustomBeautifyBackgroundPNG = backgroundPng };
     }
 
     public override void LayoutEditorDocument(Size imageSize)
@@ -46,14 +87,20 @@ public class EditorView : OverlayView
         base.OnRender(context);
     }
 
+    protected override HitTestResult? HitTestCore(PointHitTestParameters hitTestParameters)
+    {
+        double margin = EditorDocumentMargin;
+        var document = new Rect(-margin, -margin, ActualWidth, ActualHeight);
+        return document.Contains(hitTestParameters.HitPoint)
+            ? new PointHitTestResult(this, hitTestParameters.HitPoint)
+            : null;
+    }
+
     public override void DrawEditorBackground(DrawingContext context)
     {
-        DrewFromCompositeCache = false;
-        if (BeautifyEnabled) return;
-        var image = IsActivelyDrawing ? null : CachedCompositedImage;
-        DrewFromCompositeCache = image != null;
-        image ??= ScreenshotImage;
-        if (image != null && !SelectionRect.IsEmpty) context.DrawImage(image, SelectionRect);
+        // OverlayView retains the committed annotations on a separate drawing layer.
+        if (!BeautifyEnabled && ScreenshotImage is { } image && !SelectionRect.IsEmpty)
+            context.DrawImage(image, SelectionRect);
     }
 
     public override void EditorZoom(double factor, Point cursorInWindow, bool animated = false) =>
@@ -73,4 +120,3 @@ public class EditorView : OverlayView
             Cursor = Cursors.Arrow;
     }
 }
-

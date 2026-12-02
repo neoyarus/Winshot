@@ -7,7 +7,7 @@ internal static class EditorNative
 {
     public static void AddRecentDocument(string path) => SHAddToRecentDocs(3, path);
 
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern void SHAddToRecentDocs(uint flags, string path);
 
     public static void OpenWith(IntPtr owner, string path)
@@ -75,4 +75,3 @@ internal static class EditorNative
         [PreserveSig] int InitializeFromWindow(IntPtr window, IntPtr point, IDataObject data);
     }
 }
-
