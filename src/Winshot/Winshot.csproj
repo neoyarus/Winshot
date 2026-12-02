@@ -14,7 +14,7 @@
     <Product>Winshot</Product>
     <Company>Winshot</Company>
     <Copyright>GPL-3.0. Windows port of macshot by sw33tLie.</Copyright>
-    <Version>1.0.0</Version>
+    <VersionPrefix>1.0.0</VersionPrefix>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Resources\Images\AppIcon.ico</ApplicationIcon>
     <Platforms>x64</Platforms>
@@ -30,6 +30,12 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <!-- Resolve the SDK's Crossgen2 and runtime packs for local Release builds. -->
     <PublishReadyToRun Condition="'$(Configuration)' == 'Release' and '$(PublishReadyToRun)' == '' and '$(_IsPublishing)' != 'true'">true</PublishReadyToRun>
+  </PropertyGroup>
+
+  <!-- Developer-only interactive helpers (the devtest command: input injection, desktop screenshots) are compiled into
+       Debug builds, or Release builds made with WinshotDevTools=true. Shipped installers never contain them. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug' Or '$(WinshotDevTools)' == 'true'">
+    <DefineConstants>$(DefineConstants);DEVTOOLS</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>

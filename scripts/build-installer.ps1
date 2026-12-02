@@ -10,6 +10,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($Version -notmatch '^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z.]+))?$') { throw "Version must look like 1.2.3 or 1.2.3-beta.1" }
+$versionPrefix = $Matches[1]
+$versionSuffix = $Matches[2]
 $root = Split-Path -Parent $PSScriptRoot
 $dotnet = Join-Path $env:USERPROFILE ".dotnet\dotnet.exe"
 if (-not (Test-Path $dotnet)) { $dotnet = "dotnet" }
@@ -41,12 +44,12 @@ if (-not $SkipTests) {
 
 Write-Host "==> Publishing Winshot $Version (self-contained, ReadyToRun)"
 & $dotnet publish (Join-Path $root "src\Winshot\Winshot.csproj") -c Release -r win-x64 --self-contained true `
-    -p:PublishReadyToRun=true -p:Version=$Version -p:InformationalVersion=$Version `
+    -p:PublishReadyToRun=true -p:VersionPrefix=$versionPrefix -p:VersionSuffix=$versionSuffix -p:InformationalVersion=$Version `
     -p:DebugType=none -p:DebugSymbols=false -o $publish --nologo
 if ($LASTEXITCODE -ne 0) { throw "Publish failed" }
 
 Write-Host "==> Building installer"
-& $iscc "/DAppVersion=$Version" "/DPublishDir=$publish" "/DOutputDir=$dist" (Join-Path $root "installer\Winshot.iss")
+& $iscc "/DAppVersion=$Version" "/DNumericVersion=$versionPrefix" "/DPublishDir=$publish" "/DOutputDir=$dist" (Join-Path $root "installer\Winshot.iss")
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
 
 $setup = Join-Path $dist "Winshot-Setup-$Version.exe"

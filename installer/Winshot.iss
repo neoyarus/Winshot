@@ -10,6 +10,10 @@
 #ifndef OutputDir
   #define OutputDir "..\dist"
 #endif
+; Numeric x.y.z for the version resource (AppVersion may carry a -beta.N suffix).
+#ifndef NumericVersion
+  #define NumericVersion "1.0.0"
+#endif
 
 #define AppName "Winshot"
 #define AppExe "Winshot.exe"
@@ -21,6 +25,8 @@ AppId={{9C4B2E71-3F0A-4F6B-8E2D-5A1C7B9D0E42}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
+VersionInfoVersion={#NumericVersion}
+VersionInfoProductVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
@@ -45,7 +51,6 @@ LZMAUseSeparateProcess=yes
 WizardStyle=modern
 CloseApplications=force
 RestartApplications=no
-AppMutex=Local\Winshot.SingleInstance.{{0B5F3C1A-7B0C-4D8E-9F1E-5A4C2D7E9B13}
 ChangesAssociations=yes
 LicenseFile=..\LICENSE
 
@@ -57,6 +62,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\src\Winshot\Resources\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -86,6 +94,8 @@ Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; Va
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; In-app updates run Setup silently with /RELAUNCH=1: start the updated Winshot again afterwards.
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsUpdateRelaunch
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/C taskkill /IM {#AppExe} /F"; Flags: runhidden; RunOnceId: "KillWinshot"
@@ -94,6 +104,35 @@ Filename: "{cmd}"; Parameters: "/C taskkill /IM {#AppExe} /F"; Flags: runhidden;
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+const
+  WinshotMutex = 'Local\Winshot.SingleInstance.{0B5F3C1A-7B0C-4D8E-9F1E-5A4C2D7E9B13}';
+
+function IsUpdateRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
+function InitializeSetup: Boolean;
+var
+  Waited: Integer;
+begin
+  Result := True;
+  { An in-app update starts Setup just before Winshot quits: give it time to drain pending saves and exit. }
+  Waited := 0;
+  while CheckForMutexes(WinshotMutex) and (Waited < 120) do
+  begin
+    Sleep(500);
+    Waited := Waited + 1;
+  end;
+  if CheckForMutexes(WinshotMutex) then
+  begin
+    if WizardSilent then
+      Result := False
+    else
+      Result := MsgBox('Winshot is still running. Quit Winshot from its tray menu, then click OK to continue.', mbInformation, MB_OKCANCEL) = IDOK;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then

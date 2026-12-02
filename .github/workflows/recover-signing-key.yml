@@ -1,0 +1,29 @@
+# Emergency recovery of Winshot's update-signing key from the WINSHOT_UPDATE_SIGNING_KEY secret.
+#
+# Only runs when started by hand, and only on a self-hosted runner you register temporarily with the
+# label "winshot-key-recovery" (e.g. your own server). The key is written to that machine's disk and never
+# appears in logs or artifacts (both are public on a public repository). Never run this on a GitHub-hosted runner.
+# Steps: docs/development/RELEASING.md → "Recovering the signing key".
+name: Recover update signing key
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  recover:
+    if: github.actor == github.repository_owner
+    runs-on: [self-hosted, winshot-key-recovery]
+    steps:
+      - name: Write the signing key to this runner's disk
+        shell: bash
+        env:
+          KEY: ${{ secrets.WINSHOT_UPDATE_SIGNING_KEY }}
+        run: |
+          umask 077
+          out="$HOME/winshot-key-recovery"
+          mkdir -p "$out"
+          printf '%s' "$KEY" > "$out/update-signing-key.pkcs8.b64"
+          echo "Written to $out/update-signing-key.pkcs8.b64 — copy it to the release PC, run"
+          echo "UpdateSigner import-backup <file>, then delete it here and remove this runner."

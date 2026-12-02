@@ -1,9 +1,14 @@
+using System.Diagnostics;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
 
 namespace Winshot;
 
+/// <summary>
+/// Sparkle equivalent: daily check of GitHub Releases, then download → signature check
+/// (<see cref="UpdateVerification"/>) → silent install → relaunch.
+/// </summary>
 public sealed partial class AppController
 {
     private const string AutomaticChecksKey = "SUEnableAutomaticChecks";
@@ -15,17 +20,24 @@ public sealed partial class AppController
         Timeout = TimeSpan.FromSeconds(20),
         DefaultRequestHeaders = { { "User-Agent", "Winshot" }, { "Accept", "application/vnd.github+json" } },
     };
+    private static readonly HttpClient DownloadClient = new() { Timeout = Timeout.InfiniteTimeSpan, DefaultRequestHeaders = { { "User-Agent", "Winshot" } } };
 
     private DispatcherTimer? _updateTimer;
     private bool _checkingForUpdates;
     private bool _showUpdateCheckOutcome;
 
-    private sealed record Release(
+    internal sealed record Release(
         [property: JsonPropertyName("tag_name")] string Tag,
         [property: JsonPropertyName("html_url")] string Url,
         [property: JsonPropertyName("prerelease")] bool Prerelease,
         [property: JsonPropertyName("draft")] bool Draft,
-        [property: JsonPropertyName("published_at")] DateTimeOffset? PublishedAt);
+        [property: JsonPropertyName("published_at")] DateTimeOffset? PublishedAt,
+        [property: JsonPropertyName("assets")] List<ReleaseAsset>? Assets = null);
+
+    internal sealed record ReleaseAsset(
+        [property: JsonPropertyName("name")] string Name,
+        [property: JsonPropertyName("browser_download_url")] string DownloadUrl,
+        [property: JsonPropertyName("size")] long Size);
 
     private void CheckForUpdates() => _ = CheckForUpdatesAsync(interactive: true);
 
@@ -59,16 +71,7 @@ public sealed partial class AppController
             if (_quitRequested || !_showUpdateCheckOutcome && !Defaults.Bool(AutomaticChecksKey, true)) return;
             if (release is not null && CompareReleaseVersions(release.Tag, AppInfo.Version) > 0)
             {
-                var alert = new Alert
-                {
-                    AlertStyle = Alert.Style.Informational,
-                    MessageText = L("A new version of macshot is available!"),
-                    InformativeText = LF("macshot %@ is now available — you have %@. Would you like to download it now?",
-                        release.Tag.TrimStart('v', 'V'), AppInfo.Version),
-                };
-                alert.AddButton(L("Download"));
-                alert.AddButton(L("Later"));
-                if (alert.RunModal() == 0) Shell.Open(release.Url);
+                OfferUpdate(release);
             }
             else if (_showUpdateCheckOutcome)
             {
@@ -92,6 +95,110 @@ public sealed partial class AppController
                 ScheduleUpdateChecks();
             }
         }
+    }
+
+    private void OfferUpdate(Release release)
+    {
+        string version = release.Tag.TrimStart('v', 'V');
+        var (installer, signature) = SignedInstaller(release);
+        bool installable = installer is not null && signature is not null;
+        var alert = new Alert
+        {
+            AlertStyle = Alert.Style.Informational,
+            MessageText = L("A new version of macshot is available!"),
+            InformativeText = installable
+                ? LF("macshot %@ is now available — you have %@. Would you like to install it now?", version, AppInfo.Version)
+                : LF("macshot %@ is now available — you have %@. Would you like to download it now?", version, AppInfo.Version),
+        };
+        alert.AddButton(installable ? L("Install Update") : L("Download"));
+        alert.AddButton(L("Later"));
+        if (alert.RunModal() != 0) return;
+        if (!installable)
+        {
+            Shell.Open(release.Url);
+            return;
+        }
+        DownloadAndInstall(version, installer!, signature!);
+    }
+
+    /// <summary>The release's installer and its detached signature, matched by name (Winshot-Setup-*.exe + .sig).</summary>
+    internal static (ReleaseAsset? Installer, ReleaseAsset? Signature) SignedInstaller(Release release)
+    {
+        var assets = release.Assets ?? [];
+        var installer = assets.FirstOrDefault(a =>
+            a.Name.StartsWith("Winshot-Setup-", StringComparison.OrdinalIgnoreCase) &&
+            a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && IsGitHubDownload(a.DownloadUrl));
+        var signature = installer is null ? null : assets.FirstOrDefault(a =>
+            string.Equals(a.Name, installer.Name + ".sig", StringComparison.OrdinalIgnoreCase) && IsGitHubDownload(a.DownloadUrl));
+        return (installer, signature);
+    }
+
+    private static bool IsGitHubDownload(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.Host == "github.com" &&
+        uri.AbsolutePath.StartsWith("/neoyarus/Winshot/releases/download/", StringComparison.OrdinalIgnoreCase);
+
+    private void DownloadAndInstall(string version, ReleaseAsset installer, ReleaseAsset signature)
+    {
+        var folder = Path.Combine(AppPaths.TempDirectory, "Updates", version);
+        var installerPath = Path.Combine(folder, Path.GetFileName(installer.Name));
+        string? signatureText = null;
+
+        var (outcome, error) = ProgressTaskDialog.Run(L("Downloading update…"), $"{PlatformText.AppName} {version}",
+            async (progress, token) =>
+            {
+                Directory.CreateDirectory(folder);
+                signatureText = await DownloadClient.GetStringAsync(signature.DownloadUrl, token);
+                using var response = await DownloadClient.GetAsync(installer.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, token);
+                response.EnsureSuccessStatusCode();
+                long total = response.Content.Headers.ContentLength ?? installer.Size;
+                await using var source = await response.Content.ReadAsStreamAsync(token);
+                await using (var target = File.Create(installerPath))
+                {
+                    var buffer = new byte[1 << 16];
+                    long done = 0;
+                    int read;
+                    while ((read = await source.ReadAsync(buffer, token)) > 0)
+                    {
+                        await target.WriteAsync(buffer.AsMemory(0, read), token);
+                        done += read;
+                        if (total > 0) progress.Report((double)done / total);
+                    }
+                }
+                token.ThrowIfCancellationRequested();
+            });
+
+        if (outcome != ProgressTaskDialog.Outcome.Completed)
+        {
+            TryDelete(folder);
+            if (outcome == ProgressTaskDialog.Outcome.Failed)
+            {
+                Log.Error("Update download failed", error);
+                Alert.Show(L("Update Error!"), L("An error occurred while downloading the update. Please try again later."));
+            }
+            return;
+        }
+
+        if (signatureText is null || !UpdateVerification.Verify(installerPath, signatureText))
+        {
+            Log.Error($"Update {version} failed signature verification; not installing");
+            TryDelete(folder);
+            Alert.Show(L("Update Error!"), L("The update is improperly signed and could not be validated. Please try again later."),
+                Alert.Style.Critical);
+            return;
+        }
+
+        // The installer waits for this instance to exit, installs silently over the current install and relaunches
+        // Winshot (/RELAUNCH=1, handled in installer/Winshot.iss).
+        RequestQuit(beforeShutdown: () =>
+        {
+            Process.Start(new ProcessStartInfo(installerPath,
+                "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /RELAUNCH=1") { UseShellExecute = false });
+        });
+    }
+
+    private static void TryDelete(string folder)
+    {
+        try { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); } catch { }
     }
 
     private static async Task<Release?> FindReleaseAsync(bool includeBeta)
