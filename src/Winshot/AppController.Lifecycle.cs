@@ -17,6 +17,7 @@ public sealed partial class AppController
     private void OnDidFinishLaunching()
     {
         _launched = true;
+        _trayIcon?.PromoteOnFirstLaunch();
         EffectsMigration.RunIfNeeded();
         MicrophoneDeviceSelection.RepairLegacyPreference();
         ImageSaveService.OnFailure = ShowFailureToast;

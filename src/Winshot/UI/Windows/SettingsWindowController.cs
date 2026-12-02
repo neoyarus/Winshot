@@ -242,8 +242,8 @@ public sealed partial class SettingsWindowController
     private Border BuildFooter()
     {
         var row = new DockPanel { LastChildFill = false, Margin = new Thickness(20, 6, 20, 8) };
-        row.Children.Add(Note($"{L("Made by")} sw33tLie", 11));
-        var link = Text("github.com/sw33tLie/macshot", 11);
+        row.Children.Add(Note(LF("Based on %@", "macshot by sw33tLie"), 11));
+        var link = Text("github.com/neoyarus/Winshot", 11);
         link.Foreground = LinkBrush;
         link.TextDecorations = TextDecorations.Underline;
         var button = Button(link, _ => OpenGitHub(), bordered: false);
@@ -254,7 +254,7 @@ public sealed partial class SettingsWindowController
         return new Border { BorderBrush = Separator, BorderThickness = new Thickness(0, 1, 0, 0), Child = row };
     }
 
-    private static void OpenGitHub() => Shell.Open("https://github.com/sw33tLie/macshot");
+    private static void OpenGitHub() => Shell.Open("https://github.com/neoyarus/Winshot");
 
     private static BitmapSource AppIcon() =>
         new BitmapImage(new Uri("pack://application:,,,/Winshot;component/Resources/Images/AppIcon256.png"));

@@ -1,3 +1,4 @@
+#if DEVTOOLS
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
@@ -326,3 +327,4 @@ public static class DevTests
         SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }
 }
+#endif

@@ -47,10 +47,11 @@ The installer script runs the tests, fetches the background-removal model (`scri
 set `WINSHOT_PYTHON` to a Python with `onnx` + `onnxconverter-common` to store it as FP16), publishes a
 self-contained ReadyToRun build and packages it with Inno Setup 6.
 
-Headless checks: `Winshot.exe --selftest <outDir> [filter]`. Desktop-session dev helpers:
-`scripts/ui.ps1`, `scripts/run-interactive.ps1` (`--devtest`). Porting rules: `PORTING.md`.
+Run headless checks with `Winshot.exe --selftest <outDir> [filter]`. The desktop-session helpers
+`scripts/ui.ps1` and `scripts/run-interactive.ps1` use `--devtest`, which requires
+`-p:WinshotDevTools=true` in Release builds. See the [porting guide](docs/development/PORTING.md).
 
 ## License
 
-GPL-3.0, like macshot (see `LICENSE`). Icons: Phosphor Icons (MIT), see
-`src/Winshot/Resources/Icons/PHOSPHOR-LICENSE.txt`. Background removal model: ISNet (Apache-2.0).
+Winshot is licensed under [GPL-3.0](LICENSE). See the [macshot attribution and modification notice](NOTICE.md)
+and the [third-party notices and licenses](THIRD-PARTY-NOTICES.md).

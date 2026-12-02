@@ -1,4 +1,6 @@
+using Microsoft.Win32;
 using System.Runtime.InteropServices;
+using System.Security;
 
 namespace Winshot;
 
@@ -13,6 +15,7 @@ public sealed class TrayIcon : IDisposable
     private const uint NIF_MESSAGE = 0x1, NIF_ICON = 0x2, NIF_TIP = 0x4, NIF_SHOWTIP = 0x80;
     private const int NOTIFYICON_VERSION_4 = 4;
     private const int NIN_SELECT = 0x400, NIN_KEYSELECT = 0x401, WM_CONTEXTMENU = 0x007B;
+    private const string NotifyIconSettingsPath = @"Control Panel\NotifyIconSettings";
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct NOTIFYICONDATAW
@@ -80,6 +83,57 @@ public sealed class TrayIcon : IDisposable
         _hIcon = HBitmapFactory.CreateIcon(image);
         if (_visible) { if (_added) Modify(NIF_ICON); else Add(); }
         if (old != IntPtr.Zero) Native.DestroyIcon(old);
+    }
+
+    internal void PromoteOnFirstLaunch()
+    {
+        const string promotedKey = "trayIconPromotedOnce";
+        if (Defaults.Bool(promotedKey)) return;
+        Defaults.Set(promotedKey, true);
+        if (!_added || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) ||
+            Environment.ProcessPath is not { } executablePath) return;
+
+        _ = Task.Run(async () =>
+        {
+            // Explorer can create the entry after Shell_NotifyIcon returns.
+            for (int attempt = 0; attempt <= 5; attempt++)
+            {
+                if (attempt > 0) await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                try
+                {
+                    using var settings = Registry.CurrentUser.OpenSubKey(NotifyIconSettingsPath);
+                    if (settings is null || !TryPromoteRegistryEntry(settings, executablePath)) continue;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+                {
+                    return;
+                }
+
+                MainThread.Async(() =>
+                {
+                    if (!_added) return;
+                    Remove();
+                    Add();
+                });
+                return;
+            }
+        });
+    }
+
+    internal static bool TryPromoteRegistryEntry(RegistryKey settings, string executablePath)
+    {
+        foreach (string name in settings.GetSubKeyNames())
+        {
+            using var entry = settings.OpenSubKey(name);
+            if (entry?.GetValue("ExecutablePath") is not string path ||
+                !path.Equals(executablePath, StringComparison.OrdinalIgnoreCase)) continue;
+
+            using var writableEntry = settings.OpenSubKey(name, writable: true);
+            if (writableEntry is null) continue;
+            writableEntry.SetValue("IsPromoted", 1, RegistryValueKind.DWord);
+            return true;
+        }
+        return false;
     }
 
     /// <summary>Pixel size the tray expects for the icon on the primary monitor.</summary>

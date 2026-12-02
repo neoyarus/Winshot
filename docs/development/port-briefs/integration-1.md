@@ -5,7 +5,7 @@ ported macshot in parallel on branches `port/<area>`, each using temporary place
 other areas (`src/Winshot/_Stubs/<area>.Stubs.cs`). Your job is to merge the finished areas into one branch
 that builds and passes all tests, replacing stubs with the real implementations.
 
-Read `PORTING.md` (rules, conventions, ownership) and `docs/port-briefs/common.md` (area ownership map) first.
+Read the [porting guide](../PORTING.md) (rules, conventions, ownership) and [common brief](common.md) (area ownership map) first.
 The Swift reference is at `C:\code\Winshot\reference\macshot\` when you need to check what an API should be.
 Toolchain: `"%USERPROFILE%\.dotnet\dotnet.exe"`.
 
@@ -29,7 +29,7 @@ Toolchain: `"%USERPROFILE%\.dotnet\dotnet.exe"`.
    segments, CursorTelemetry, VideoRenderPlanner, VideoEditorPlayback/Exporter, …) and **studio-ui**
    (VideoEditorWindowController, VideoEditorDocument, …). Consolidate those remaining placeholders into one file,
    `src/Winshot/_Stubs/pending.Stubs.cs`: deduplicate the versions from different stub files into a single
-   declaration per member whose shape follows the Swift API (PORTING.md §2–3), keeping `// STUB(<owner>)` markers.
+   declaration per member whose shape follows the Swift API ([porting guide §2–3](../PORTING.md)), keeping `// STUB(<owner>)` markers.
    Delete every other `_Stubs/*.Stubs.cs` file.
 4. Fix compile errors: **the owning area's real API wins** — adapt callers to it. Only change an owner's code when
    the caller's expectation is clearly the faithful Swift API and the owner deviated, or for a genuine bug; keep
