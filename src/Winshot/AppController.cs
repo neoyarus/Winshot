@@ -54,9 +54,10 @@ public static class CaptureMenuItemIDs
         _ => "scroll",
     };
 
-    public static List<CaptureMenuItemID> OrderedItems()
+    public static List<CaptureMenuItemID> OrderedItems() => ResolveOrder(Defaults.StringArray(UserDefaultsKey) ?? []);
+
+    internal static List<CaptureMenuItemID> ResolveOrder(IEnumerable<string> saved)
     {
-        var saved = Defaults.StringArray(UserDefaultsKey) ?? new List<string>();
         var result = new List<CaptureMenuItemID>();
         foreach (var raw in saved)
         {
@@ -102,7 +103,7 @@ public sealed partial class AppController
         MessageWindow.Shared.SettingsChanged += () => { if (!IsRecordingActive) RefreshStatusBarIcon(); };
         MessageWindow.Shared.DisplaysChanged += ScreenParametersDidChange;
         MessageWindow.Shared.SystemDidWake += SystemDidWake;
-        OnDidFinishLaunching(args);
+        OnDidFinishLaunching();
         if (args.Length > 0) HandleExternalCommand(args);
     }
 
@@ -118,10 +119,9 @@ public sealed partial class AppController
     {
         var real = args.Where(a => !string.IsNullOrWhiteSpace(a) && a != RelaunchHandoff.Argument).ToArray();
         if (real.Length == 0) return;
-        if (real.Length == 1 && real[0] == "--reopen")
+        if (!_readyForOpenRequests)
         {
-            // applicationShouldHandleReopen → open Settings.
-            OpenSettings();
+            _pendingOpenArguments.AddRange(real);
             return;
         }
         HandleOpenArguments(real);
@@ -177,15 +177,21 @@ public sealed partial class AppController
     /// <summary>Shows the tray menu at the icon (macOS shows the status item menu on click).</summary>
     private void ShowStatusBarMenu(Point anchor)
     {
+        if (NativeMenu.IsOpen) return;
         if (IsRecordingActive)
         {
             // Recording mode: clicking the icon stops the recording (menu bar stop button).
             StopRecordingFromStatusItem();
             return;
         }
-        MenuWillOpen();
-        var items = BuildStatusBarMenu();
-        NativeMenu.Show(items, anchor, alignBottom: true);
+        _menuPreviousApp = Native.GetForegroundWindow();
+        try
+        {
+            MenuWillOpen();
+            if (ShowNativeMenu(BuildStatusBarMenu(), anchor) is null && IsExternalWindow(_menuPreviousApp))
+                ForegroundHelper.Activate(_menuPreviousApp);
+        }
+        finally { _menuPreviousApp = IntPtr.Zero; }
     }
 
     private List<NativeMenuItem> BuildStatusBarMenu()
@@ -219,20 +225,30 @@ public sealed partial class AppController
 
         menu.Add(NativeMenuItem.Separator());
 
-        menu.Add(new NativeMenuItem(L("Open Image..."), OpenImageFromMenu, "photo.on.rectangle.angled"));
+        var openImage = new NativeMenuItem(L("Open Image..."), OpenImageFromMenu, "photo.on.rectangle.angled")
+        {
+            IsEnabled = _overlayControllers.Count == 0,
+        };
+        menu.Add(openImage);
         menu.Add(new NativeMenuItem(L("Open Video..."), OpenVideoFromMenu, "film"));
         menu.Add(new NativeMenuItem(L("Show Recordings in Finder"), ShowRecordingsInFinder, "folder"));
-        menu.Add(new NativeMenuItem(L("Open from Clipboard"), OpenImageFromClipboard, "doc.on.clipboard") { Shortcut = MenuShortcut(HotkeySlotName.OpenFromClipboard) });
+        var openClipboard = new NativeMenuItem(L("Open from Clipboard"), OpenImageFromClipboard, "doc.on.clipboard")
+        {
+            Shortcut = MenuShortcut(HotkeySlotName.OpenFromClipboard),
+        };
+        menu.Add(openClipboard);
         menu.Add(new NativeMenuItem(L("Pin from Clipboard"), PinFromClipboard, "pin.fill") { Shortcut = MenuShortcut(HotkeySlotName.PinFromClipboard) });
 
         menu.Add(NativeMenuItem.Separator());
 
-        menu.Add(new NativeMenuItem(L("Settings..."), OpenSettings, "gear"));
+        menu.Add(new NativeMenuItem(L("Settings..."), OpenSettings, "gear") { Shortcut = PlatformText.ShortcutDisplay(ModifierKeys.Control, ",") });
         menu.Add(new NativeMenuItem(L("Check for Updates..."), CheckForUpdates, "arrow.triangle.2.circlepath"));
 
         menu.Add(NativeMenuItem.Separator());
 
-        menu.Add(new NativeMenuItem(L("Quit macshot"), QuitApp));
+        menu.Add(new NativeMenuItem(L("Quit macshot"), QuitApp) { Shortcut = PlatformText.ShortcutDisplay(ModifierKeys.Control, "Q") });
+        ApplyDefaultMenuKeyEquivalent("v", openClipboard, menu);
+        ApplyDefaultMenuKeyEquivalent("o", openImage, menu);
         return menu;
     }
 
@@ -252,11 +268,7 @@ public sealed partial class AppController
 
     private void SetDelaySeconds(int seconds) => Defaults.Set("captureDelaySeconds", seconds);
 
-    private void QuitApp()
-    {
-        if (!ApplicationShouldTerminate()) return;
-        Application.Current.Shutdown();
-    }
+    private void QuitApp() => RequestQuit();
 }
 
 /// <summary>Names of the global hotkey slots (HotkeyManager.HotkeySlot raw values).</summary>

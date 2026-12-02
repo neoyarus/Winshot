@@ -30,21 +30,10 @@ public partial class App : Application
             return;
         }
         _instanceMutex = new Mutex(true, @"Local\Winshot.SingleInstance.{0B5F3C1A-7B0C-4D8E-9F1E-5A4C2D7E9B13}", out bool createdNew);
-        if (!createdNew && RelaunchHandoff.IsRelaunch(args))
+        if (!createdNew && !ClaimOrForward(args))
         {
-            // Restarting: wait for the previous instance to release its hotkeys and tray icon.
-            try { _instanceMutex.WaitOne(TimeSpan.FromSeconds(8)); } catch (AbandonedMutexException) { }
-        }
-        else if (!createdNew)
-        {
-            // Another instance owns the tray icon: hand our arguments over (or ask it to show Settings,
-            // like reopening macshot from Finder) and exit.
-            var payload = args.Length > 0 ? string.Join("\n", args) : "--reopen";
-            if (MessageWindow.SendToRunningInstance(payload))
-            {
-                Shutdown(0);
-                return;
-            }
+            Shutdown();
+            return;
         }
 
         base.OnStartup(e);
@@ -58,16 +47,49 @@ public partial class App : Application
 
         SystemAppearance.EnableDarkNativeMenus();
         var messageWindow = MessageWindow.Create();
-        messageWindow.CopyDataReceived += payload => AppController.Shared.HandleExternalCommand(payload.Split('\n'));
+        messageWindow.CopyDataReceived += payload =>
+        {
+            string[] forwarded;
+            try { forwarded = JsonSerializer.Deserialize<string[]>(payload) ?? []; }
+            catch (JsonException) { forwarded = payload.Split('\n'); }
+            AppController.Shared.HandleExternalCommand(forwarded);
+        };
 
         AppController.Shared.ApplicationDidFinishLaunching(args);
+    }
+
+    private static bool ClaimOrForward(string[] args)
+    {
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
+        var relaunch = RelaunchHandoff.IsRelaunch(args);
+        var payload = JsonSerializer.Serialize(args.Length > 0
+            ? args.Select(AppController.PrepareForwardedArgument).ToArray()
+            : ["--reopen"]);
+        do
+        {
+            try
+            {
+                if (_instanceMutex!.WaitOne(TimeSpan.FromMilliseconds(50))) return true;
+            }
+            catch (AbandonedMutexException) { return true; }
+            if (!relaunch && MessageWindow.SendToRunningInstance(payload)) return false;
+        }
+        while (deadline.Elapsed < TimeSpan.FromSeconds(8));
+        return false;
+    }
+
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        base.OnSessionEnding(e);
+        if (!e.Cancel) e.Cancel = !AppController.Shared.ApplicationShouldTerminate();
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
         try { AppController.Shared.ApplicationWillTerminate(); } catch (Exception ex) { Log.Error("Terminate failed", ex); }
         Defaults.Flush();
-        try { _instanceMutex?.ReleaseMutex(); } catch { }
+        try { _instanceMutex?.ReleaseMutex(); } catch (ApplicationException) { }
+        _instanceMutex?.Dispose();
         base.OnExit(e);
     }
 }
@@ -81,11 +103,9 @@ public static class RelaunchHandoff
     /// <summary>Starts a fresh instance, then quits this one (AppDelegate.relaunchApp).</summary>
     public static void RelaunchApp()
     {
-        try
+        AppController.Shared.RequestQuit(() =>
         {
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(AppPaths.ExecutablePath, Argument) { UseShellExecute = false });
-            Application.Current.Shutdown();
-        }
-        catch (Exception ex) { Log.Error("Relaunch failed", ex); }
+        });
     }
 }
