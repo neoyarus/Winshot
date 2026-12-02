@@ -1,0 +1,24 @@
+# Area: services — encoding, saving, clipboard, history, projects, beautify, portability
+
+Branch: `port/services`. Stubs file: `src/Winshot/_Stubs/services.Stubs.cs`.
+
+## Swift sources → C# targets (paths relative to `reference/macshot/macshot/`)
+`Services/` → `src/Winshot/Services/`: ImageEncoder, ImageSaveService (SaveActionPreference / QuickCaptureMode already exist in `Services/SaveDirectoryAccess.cs` — reuse, don't redefine), FilenameFormatter, FilenameSanitizer, ScreenshotHistory, HistoryStorage, HistoryImageSnapshot, HistoryFileCleanup, ClipboardHTML, ClipboardPinService, ClipboardTextPinRenderer, CaptureSound, MacshotProjectFile, AtomicMediaSave, SettingsPortability, MediaExportCoordinator, TmpScratchDirectory, LaunchCleanup, DeferredRestoration, ApplicationTerminationCoordinator, BeautifyRenderer, ScreenFallback, BuildVariant. New: `ShareService` (Windows Share UI).
+Tests → `tests/Winshot.Tests/Services/`: port `FilenameFormatterTests`, `ImageEncoderTests`, `ScreenshotHistoryTests`, `HistoryTransactionTests`, clipboard parts of `UploadAndClipboardTests`, SettingsPortability tests, project-file tests, and any other macshotTests covering your files (read `macshotTests/` and pick everything relevant).
+
+## Decisions already made
+- **ImageEncoder**: PNG (WIC/`PngBitmapEncoder`), JPEG (quality), WebP (SkiaSharp is already referenced: `SKImage.Encode(SKEncodedImageFormat.Webp, quality)`), HEIC and AVIF via the WIC HEIF/AVIF encoders when the codec extensions are installed (detect at runtime; if unavailable, fall back to PNG for that save and surface the failure the way macshot reports an encoding failure — no new UI). `downscaleRetina` (1× export), optional sRGB profile embedding, quality slider semantics, resolution scaling.
+- **Clipboard** (macshot rule "screenshot clipboard is image data only"): put `PNG` (registered format "PNG") + `CF_DIBV5` (with alpha) on the clipboard, plus the configured format first when `clipboardIncludesImageFormat` is on; never a file path for screenshots. Use `System.Windows.Clipboard` / `DataObject` on the UI thread with retry on `COMException` (clipboard busy). Copy-path and HTML rules ported as-is.
+- **ImageSaveService**: same save-to-folder / ask-where-to-save behaviour (`SaveFileDialog` with the same default name and format), `{subfolders}` from filename templates (`FilenameFormatter.formatRelativePath`), copy path after save, failure reporting hook (`onFailure`), Recordings vs screenshots folders.
+- **ScreenshotHistory / HistoryStorage**: same on-disk layout and transaction rules (see reference CLAUDE.md + `docs/history-recovery.md`) under `AppPaths.HistoryDirectory`; JSON instead of plist where macshot used plists; lenient decoding; bounded queue; quit drain hook for `ApplicationTerminationCoordinator`.
+- **MacshotProjectFile**: editable project file with extension `.winshot` (same logical fields as `MacshotProjectArchive`: raw PNG + point size, annotations JSON, edit state JSON, flattened PNG). Container = ZIP (`System.IO.Compression`) with those entries; atomic write; lenient read off the UI thread.
+- **CaptureSound**: macOS plays the system "Grab" shutter. Ship a short neutral shutter sound you synthesize procedurally into a WAV at first use (no copyrighted Apple audio) and play it asynchronously; respect the same settings (`playCopySound`, etc.).
+- **BeautifyRenderer**: all 30 gradient styles including the 7 mesh gradients (approximate mesh gradients with a bilinear/bicubic color-grid interpolation rendered to a bitmap, matching macshot's control points), window frame with traffic lights, padding/corner radius/shadow, background toggle, modes. Pure rendering to `BitmapSource` (DrawingVisual/RenderTargetBitmap or pixel code) at full output resolution; also expose the gradient catalog (names/stops/preview) for the toolbar area's GradientPickerView.
+- **SettingsPortability**: export/import `Defaults` (minus secrets, save folder, history) to a JSON file with the same filter rules; "Reveal Settings File in Finder" → `Shell.RevealInExplorer(Defaults.FilePath)`.
+- **ShareService**: `Share(BitmapSource image | string filePath, IntPtr ownerHwnd)` via `IDataTransferManagerInterop.ShowShareUIForWindow` + `DataTransferManager.DataRequested` (storage item for a temp PNG). This backs macshot's Share button.
+- **LaunchCleanup / TmpScratchDirectory**: use `AppPaths.TempDirectory` and `AppPaths.DataDirectory`; keep the same sweeping rules.
+- Keep everything off the UI thread that macshot keeps off the main thread.
+
+## Deliverable checks
+- Build 0 errors; ported tests pass.
+- `[SelfTestCheck("services.beautify")]` renders every beautify gradient/mode around a sample image to PNGs; `[SelfTestCheck("services.encode")]` round-trips each format that is available on this machine and reports which codecs exist.
