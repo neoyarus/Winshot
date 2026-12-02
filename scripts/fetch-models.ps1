@@ -20,8 +20,9 @@ try {
         $source = $download
     }
 
-    $python = Get-Command python -ErrorAction SilentlyContinue
-    if ($python -and $python.Source -notlike '*\Microsoft\WindowsApps\*') {
+    # WINSHOT_PYTHON may point at an interpreter (e.g. a venv) that has onnx + onnxconverter-common.
+    $python = if ($env:WINSHOT_PYTHON) { Get-Command $env:WINSHOT_PYTHON -ErrorAction SilentlyContinue } else { Get-Command python -ErrorAction SilentlyContinue }
+    if ($python -and ($env:WINSHOT_PYTHON -or $python.Source -notlike '*\Microsoft\WindowsApps\*')) {
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         & $python.Source -c 'import onnx, onnxconverter_common' 2>$null
