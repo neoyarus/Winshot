@@ -20,6 +20,12 @@ public static class DevTests
             case "hotkeys":
                 RunHotkeys(outDir, report);
                 break;
+            case "capture":
+                RunCapture(outDir, report);
+                break;
+            case "menu":
+                RunMenu(outDir, report);
+                break;
             default:
                 report.Add("unknown test");
                 Finish(outDir, report);
@@ -72,6 +78,67 @@ public static class DevTests
                     MainThread.AsyncAfter(0.5, () => Finish(outDir, report));
                 });
             });
+        });
+    }
+
+    private static void RunCapture(string outDir, List<string> report)
+    {
+        foreach (var s in ScreenInfo.All) report.Add($"screen {s}");
+        var times = new List<double>();
+        for (int i = 0; i < 6; i++)
+        {
+            var sw = Stopwatch.StartNew();
+            var shots = ScreenGrabber.CaptureAllScreens(false);
+            sw.Stop();
+            times.Add(sw.Elapsed.TotalMilliseconds);
+            if (i == 0)
+                for (int k = 0; k < shots.Count; k++)
+                    report.Add($"  shot {k}: {shots[k].Image.PixelWidth}x{shots[k].Image.PixelHeight} dpi {shots[k].Image.DpiX:0}");
+        }
+        report.Add($"capture all screens ms: {string.Join(", ", times.Select(t => t.ToString("0.0")))} (first includes warm-up)");
+        var under = Stopwatch.StartNew();
+        var one = ScreenGrabber.CaptureScreen(ScreenInfo.UnderCursor, false);
+        report.Add($"capture screen under cursor: {under.Elapsed.TotalMilliseconds:0.0} ms");
+        if (one != null) SelfTest.SavePng(one.Image, Path.Combine(outDir, "capture.png"));
+        Finish(outDir, report);
+    }
+
+    private static void RunMenu(string outDir, List<string> report)
+    {
+        var screen = ScreenInfo.Primary;
+        var anchor = new Point(screen.PixelBounds.X + screen.PixelBounds.Width * 0.55, screen.PixelBounds.Y + screen.PixelBounds.Height * 0.25);
+        var items = new List<NativeMenuItem>
+        {
+            new(L("Capture Area"), null, "crop") { Shortcut = "Ctrl+Shift+X" },
+            new(L("Capture Screen"), null, "desktopcomputer") { Shortcut = "Ctrl+Shift+F" },
+            new(L("Capture OCR & QR"), null, "text.viewfinder") { Shortcut = "Ctrl+Shift+T" },
+            new(L("Quick Capture"), null, "square.and.arrow.down") { Shortcut = "Win+Shift+S" },
+            new(L("Capture Last Area"), null, "arrow.counterclockwise.circle"),
+            new(L("Scroll Capture"), null, "scroll"),
+            new(L("Capture Delay"), null, "timer") { Submenu = [new(L("None")) { IsChecked = true }, new(LF("%d seconds", 3))] },
+            NativeMenuItem.Separator(),
+            new(L("Record Area"), null, "record.circle") { Shortcut = "Ctrl+Shift+R" },
+            new($"{L("Record")} {L("GIF")}", null, "photo.stack"),
+            new(L("Record Screen"), null, "menubar.dock.rectangle"),
+            NativeMenuItem.Separator(),
+            new(L("Recent Captures"), null, "clock.arrow.circlepath") { Submenu = [new(L("No recent captures")) { IsEnabled = false }] },
+            new(L("Show History Panel"), null, "square.grid.2x2") { Shortcut = "Ctrl+Shift+H" },
+            NativeMenuItem.Separator(),
+            new(L("Settings..."), null, "gear"),
+            new(L("Quit macshot")),
+        };
+        MainThread.AsyncAfter(0.8, () =>
+        {
+            var shot = ScreenGrabber.CaptureGlobalPixels(new Int32Rect((int)anchor.X - 40, (int)anchor.Y - 40, (int)(700 * screen.Scale / 1.5), (int)(900 * screen.Scale / 1.5)), screen.Scale);
+            if (shot != null) SelfTest.SavePng(shot, Path.Combine(outDir, "tray-menu.png"));
+            report.Add($"dark mode: {SystemAppearance.IsDarkMode}; scale {screen.Scale}");
+            NativeMenu.Cancel();
+        });
+        MainThread.AsyncAfter(0.1, () =>
+        {
+            var chosen = NativeMenu.Show(items, anchor);
+            report.Add($"menu closed, chosen: {chosen?.Title ?? "(none)"}");
+            Finish(outDir, report);
         });
     }
 

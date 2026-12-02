@@ -62,8 +62,8 @@ public partial class App : Application
         AppDomain.CurrentDomain.UnhandledException += (_, ex) => Log.Error("Unhandled exception", ex.ExceptionObject as Exception);
         TaskScheduler.UnobservedTaskException += (_, ex) => { Log.Error("Unobserved task exception", ex.Exception); ex.SetObserved(); };
 
-        SystemAppearance.EnableDarkNativeMenus();
         var messageWindow = MessageWindow.Create();
+        SystemAppearance.AllowDarkMenus(messageWindow.Handle);
         messageWindow.CopyDataReceived += payload => AppController.Shared.HandleExternalCommand(payload.Split('\n'));
 
         AppController.Shared.ApplicationDidFinishLaunching(args);
