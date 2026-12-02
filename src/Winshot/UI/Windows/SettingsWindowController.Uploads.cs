@@ -98,10 +98,10 @@ public sealed partial class SettingsWindowController
         Update();
         Put(stack, Row(L("Account:"), account), 6);
         Put(stack, Indented(signIn), 10);
-        // The uploader keeps the original default folder name for existing Drive accounts.
-        Put(stack, Row(L("Folder:"), UploadField("gdriveFolderName", "macshot")), 4);
+        Put(stack, Row(L("Folder:"), UploadField("gdriveFolderName", GoogleDriveUploader.DefaultFolderName)), 4);
         var folderNote = L("Files are uploaded to this folder in your Google Drive. Leave empty to use \"macshot\". macshot can only use folders it created itself, so a folder you made in Drive with the same name won't be reused. A new one is created instead. Everything stays private and nothing is shared publicly.");
-        Put(stack, Indented(Note(folderNote.Replace($"\"{PlatformText.AppName}\"", "\"macshot\"", StringComparison.Ordinal))), 16);
+        // Every translation quotes the folder name as "macshot"; only that quoted name is lowercase.
+        Put(stack, Indented(Note(folderNote.Replace($"\"{PlatformText.AppName}\"", $"\"{GoogleDriveUploader.DefaultFolderName}\"", StringComparison.Ordinal))), 16);
     }
 
     private void AddS3Settings(Panel stack)

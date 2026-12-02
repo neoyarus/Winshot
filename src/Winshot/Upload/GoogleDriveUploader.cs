@@ -56,7 +56,9 @@ public sealed class GoogleDriveUploader
 
     public bool IsSignedIn { get { lock (_gate) return LoadTokens().RefreshToken is { Length: > 0 }; } }
     public string? UserEmail => Defaults.String(UserEmailKey);
-    private string FolderName => Defaults.String("gdriveFolderName")?.Trim() is { Length: > 0 } name ? name : "macshot";
+    /// <summary>Lowercase like macshot's default folder ("macshot").</summary>
+    internal static string DefaultFolderName { get; } = PlatformText.AppName.ToLowerInvariant();
+    private string FolderName => Defaults.String("gdriveFolderName")?.Trim() is { Length: > 0 } name ? name : DefaultFolderName;
 
     public async void SignIn(Window? window, Action<bool> completion)
     {
