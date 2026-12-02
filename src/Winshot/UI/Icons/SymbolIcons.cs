@@ -327,21 +327,21 @@ public static class SymbolIcons
 
     private static Geometry BuildStatusBarIcon()
     {
-        var vb = AppGlyphs.StatusBarIconViewBox.Split(',').Select(double.Parse).ToArray();
-        Geometry? combined = null;
-        foreach (var part in AppGlyphs.StatusBarIcon.Split('|'))
+        // Round-capped strokes in a 24-unit box → filled outline geometry in the 0…256 symbol box.
+        var group = new GeometryGroup { FillRule = FillRule.Nonzero };
+        foreach (var (data, width) in AppGlyphs.TrayStrokes)
         {
-            var g = System.Windows.Media.Geometry.Parse(part);
-            combined = combined == null ? g : System.Windows.Media.Geometry.Combine(combined, g, GeometryCombineMode.Union, null);
+            var stroke = System.Windows.Media.Geometry.Parse(data);
+            var pen = new Pen(Brushes.Black, width)
+            {
+                StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round,
+            };
+            group.Children.Add(stroke.GetWidenedPathGeometry(pen, 0.01, ToleranceType.Absolute));
         }
-        var path = combined!.GetFlattenedPathGeometry(0.05, ToleranceType.Absolute);
-        double s = 256.0 / Math.Max(vb[2], vb[3]);
-        var t = new TransformGroup();
-        t.Children.Add(new TranslateTransform(-vb[0], -vb[1]));
-        t.Children.Add(new ScaleTransform(s, s));
-        var result = path.Clone();
-        result.Transform = t;
-        var flat = PathGeometry.CreateFromGeometry(result);
+        double s = 256.0 / AppGlyphs.TrayViewBox;
+        group.Transform = new ScaleTransform(s, s);
+        var flat = PathGeometry.CreateFromGeometry(group);
+        flat.FillRule = FillRule.Nonzero;
         flat.Freeze();
         return flat;
     }
