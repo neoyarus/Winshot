@@ -93,7 +93,9 @@ public sealed class Alert
     // MARK: - Interop
 
     private const int TDF_ALLOW_DIALOG_CANCELLATION = 0x0008, TDF_POSITION_RELATIVE_TO_WINDOW = 0x1000, TDF_SIZE_TO_CONTENT = 0x01000000;
-    private static readonly IntPtr TD_WARNING_ICON = new(-1), TD_ERROR_ICON = new(-2), TD_INFORMATION_ICON = new(-3);
+    // MAKEINTRESOURCEW(-1/-2/-3) truncates the id to a WORD: 0xFFFF, not a sign-extended -1. comctl32 reads a
+    // value above 0xFFFF as a string pointer, so new IntPtr(-1) crashed every alert (TaskDialog with an icon).
+    internal static readonly IntPtr TD_WARNING_ICON = new(0xFFFF), TD_ERROR_ICON = new(0xFFFE), TD_INFORMATION_ICON = new(0xFFFD);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 1)]
     private struct TASKDIALOG_BUTTON { public int nButtonID; public IntPtr pszButtonText; }

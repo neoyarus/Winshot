@@ -187,14 +187,18 @@ public sealed partial class AppController
             return;
         }
 
-        // The installer waits for this instance to exit, installs silently over the current install and relaunches
-        // Winshot (/RELAUNCH=1, handled in installer/Winshot.iss).
+        // The installer waits for this instance to exit, installs over the current install showing only its progress
+        // window (Sparkle's "Installing update…"), logs to Logs\update-install.log, and relaunches Winshot
+        // (/RELAUNCH=1, handled in installer/Winshot.iss).
         RequestQuit(beforeShutdown: () =>
         {
-            Process.Start(new ProcessStartInfo(installerPath,
-                "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /RELAUNCH=1") { UseShellExecute = false });
+            Process.Start(new ProcessStartInfo(installerPath, InstallerArguments(Path.Combine(AppPaths.LogsDirectory, "update-install.log")))
+                { UseShellExecute = false });
         });
     }
+
+    internal static string InstallerArguments(string logPath) =>
+        $"/SILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /RELAUNCH=1 \"/LOG={logPath}\"";
 
     private static void TryDelete(string folder)
     {

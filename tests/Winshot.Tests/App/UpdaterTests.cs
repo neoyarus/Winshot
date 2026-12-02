@@ -86,4 +86,26 @@ public class UpdaterTests
     [InlineData("v1.1.0-beta.10", "1.1.0-beta.9", 1)]
     public void ReleaseVersionsCompareLikeSemver(string release, string installed, int expected) =>
         Assert.Equal(expected, Math.Sign(AppController.CompareReleaseVersions(release, installed)));
+
+    [Fact]
+    public void UpdateInstallerShowsProgressLogsAndRelaunches()
+    {
+        string arguments = AppController.InstallerArguments(@"C:\Users\Ярослав Test\AppData\Local\Winshot\Logs\update-install.log");
+        Assert.Contains("/SILENT ", arguments);
+        Assert.DoesNotContain("/VERYSILENT", arguments);
+        Assert.Contains("/SUPPRESSMSGBOXES", arguments);
+        Assert.Contains("/CURRENTUSER", arguments);
+        Assert.Contains("/RELAUNCH=1", arguments);
+        Assert.EndsWith("\"/LOG=C:\\Users\\Ярослав Test\\AppData\\Local\\Winshot\\Logs\\update-install.log\"", arguments);
+    }
+
+    // TD_*_ICON are MAKEINTRESOURCEW(-1/-2/-3): WORD-sized ids. Sign-extended values were read as string
+    // pointers by comctl32 and crashed every alert, including the update offer.
+    [Fact]
+    public void AlertIconsAreIntegerResourceIds()
+    {
+        Assert.Equal(0xFFFF, Alert.TD_WARNING_ICON.ToInt64());
+        Assert.Equal(0xFFFE, Alert.TD_ERROR_ICON.ToInt64());
+        Assert.Equal(0xFFFD, Alert.TD_INFORMATION_ICON.ToInt64());
+    }
 }

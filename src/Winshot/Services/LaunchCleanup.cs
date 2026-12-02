@@ -70,6 +70,9 @@ public static class LaunchCleanup
         new Cleaner("ScratchDirectoryCleaner", () =>
             DirectorySweeper.Sweep(TmpScratchDirectory.Url, ScratchAge, _ => true) +
             DirectorySweeper.SweepDirectories(TmpScratchDirectory.Url, ScratchAge)),
+        // Installers from finished updates (the relaunched app no longer needs them).
+        new Cleaner("UpdateDownloadCleaner", () =>
+            DirectorySweeper.SweepDirectories(Path.Combine(AppPaths.TempDirectory, "Updates"), TimeSpan.FromMinutes(10))),
         new Cleaner("LegacyClipboardBackingDirectoryCleaner", SweepLegacyBackingDirectory),
         new Cleaner("LegacyClipboardTmpDirectoryCleaner", () =>
             DirectorySweeper.Sweep(Path.Combine(AppPaths.TempDirectory, "winshot-clipboard"), Day, _ => true))
