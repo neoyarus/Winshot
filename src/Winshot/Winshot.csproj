@@ -48,6 +48,7 @@
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <!-- WebP encoding (Swift-WebP equivalent). -->
     <PackageReference Include="SkiaSharp" Version="3.119.1" />
+    <PackageReference Include="AngleSharp" Version="1.7.3" />
   </ItemGroup>
 
 </Project>
