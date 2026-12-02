@@ -242,7 +242,11 @@ public sealed partial class SettingsWindowController
     private Border BuildFooter()
     {
         var row = new DockPanel { LastChildFill = false, Margin = new Thickness(20, 6, 20, 8) };
-        row.Children.Add(Note(LF("Based on %@", "macshot by sw33tLie"), 11));
+        var credit = Note(LF("Based on %@", "macshot by sw33tLie"), 11);
+        credit.Cursor = Cursors.Hand;
+        credit.ToolTip = "https://github.com/sw33tLie/macshot";
+        credit.MouseLeftButtonUp += (_, _) => Shell.Open("https://github.com/sw33tLie/macshot");
+        row.Children.Add(credit);
         var link = Text("github.com/neoyarus/Winshot", 11);
         link.Foreground = LinkBrush;
         link.TextDecorations = TextDecorations.Underline;
