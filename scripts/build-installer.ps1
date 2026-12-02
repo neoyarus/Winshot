@@ -1,0 +1,53 @@
+<#
+.SYNOPSIS
+  Builds a self-contained Release of Winshot and packages it with Inno Setup.
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 1.0.0
+#>
+param(
+    [string]$Version = "1.0.0",
+    [switch]$SkipTests
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$dotnet = Join-Path $env:USERPROFILE ".dotnet\dotnet.exe"
+if (-not (Test-Path $dotnet)) { $dotnet = "dotnet" }
+
+$iscc = @(
+    (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+    "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found. Install it with: winget install JRSoftware.InnoSetup --scope user" }
+
+$dist = Join-Path $root "dist"
+$publish = Join-Path $dist "publish"
+if (Test-Path $publish) { Remove-Item -Recurse -Force $publish }
+New-Item -ItemType Directory -Force $dist | Out-Null
+
+# Optional model download (background removal). The feature degrades gracefully without it.
+$fetch = Join-Path $PSScriptRoot "fetch-models.ps1"
+if (Test-Path $fetch) {
+    Write-Host "==> Fetching models"
+    & $fetch
+}
+
+if (-not $SkipTests) {
+    Write-Host "==> Running tests"
+    & $dotnet test (Join-Path $root "tests\Winshot.Tests\Winshot.Tests.csproj") -c Release --nologo
+    if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
+}
+
+Write-Host "==> Publishing Winshot $Version (self-contained, ReadyToRun)"
+& $dotnet publish (Join-Path $root "src\Winshot\Winshot.csproj") -c Release -r win-x64 --self-contained true `
+    -p:PublishReadyToRun=true -p:Version=$Version -p:InformationalVersion=$Version `
+    -p:DebugType=none -p:DebugSymbols=false -o $publish --nologo
+if ($LASTEXITCODE -ne 0) { throw "Publish failed" }
+
+Write-Host "==> Building installer"
+& $iscc "/DAppVersion=$Version" "/DPublishDir=$publish" "/DOutputDir=$dist" (Join-Path $root "installer\Winshot.iss")
+if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+
+$setup = Join-Path $dist "Winshot-Setup-$Version.exe"
+Write-Host "==> Done: $setup ($([math]::Round((Get-Item $setup).Length / 1MB, 1)) MB)"
