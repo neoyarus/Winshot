@@ -1,4 +1,4 @@
-﻿using Vector3 = System.Numerics.Vector3;
+using Vector3 = System.Numerics.Vector3;
 
 namespace Winshot;
 
@@ -301,4 +301,3 @@ public partial class Annotation
         return brush;
     }
 }
-

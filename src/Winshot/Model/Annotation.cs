@@ -1,4 +1,4 @@
-﻿namespace Winshot;
+namespace Winshot;
 
 public partial class Annotation(AnnotationTool tool, Point startPoint, Point endPoint, Color color, double strokeWidth)
 {
@@ -330,4 +330,3 @@ public partial class Annotation(AnnotationTool tool, Point startPoint, Point end
         }
     }
 }
-

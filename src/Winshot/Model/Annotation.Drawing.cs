@@ -395,4 +395,3 @@ public partial class Annotation
                 new CombinedGeometry(GeometryCombineMode.Exclude, new RectangleGeometry(bounds), holes));
     }
 }
-

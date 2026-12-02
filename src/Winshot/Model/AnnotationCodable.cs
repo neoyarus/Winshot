@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json.Serialization;
 
 namespace Winshot;
@@ -306,4 +306,3 @@ public static class AnnotationSerializer
         return requireAll || result.Count > 0 ? result : null;
     }
 }
-
