@@ -333,8 +333,14 @@ public sealed partial class AppController
         int savedFps = Defaults.Integer(VideoExportSettings.GifFPSKey);
         int fps = savedFps is >= 5 and <= 30 ? savedFps : 15;
         var job = MediaExportCoordinator.Shared.Start(name, L("Exporting..."),
-            (cancellation, progress) => ExportRecordingGif(source, destination, fps,
-                1 / Math.Max(1, backingScale), cancellation, progress),
+            (cancellation, progress) => Task.Run(async () =>
+            {
+                cancellation.Check();
+                using var save = new AtomicMediaSave(destination);
+                await RecordingGIFConverter.Convert(source, save.StagingURL, fps,
+                    1 / Math.Max(1, backingScale), cancellation, progress);
+                save.Commit(beforePublish: cancellation.BeginPublication);
+            }),
             error =>
             {
                 if (error is OperationCanceledException) return;
@@ -346,29 +352,6 @@ public sealed partial class AppController
                 }
             });
         MediaExportProgressController.Show(job);
-    }
-
-    private static async Task ExportRecordingGif(string source, string destination, int fps, double scale,
-        MediaExportCancellation cancellation, Action<double> progress)
-    {
-        using var stopExport = new CancellationTokenSource();
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
-        timer.Tick += (_, _) =>
-        {
-            if (cancellation.IsCancelled) stopExport.Cancel();
-        };
-        timer.Start();
-        try
-        {
-            await Task.Run(async () =>
-            {
-                cancellation.Check();
-                using var save = new AtomicMediaSave(destination);
-                await RecordingGIFConverter.Convert(source, save.StagingURL, fps, scale, stopExport.Token, progress);
-                save.Commit(beforePublish: cancellation.BeginPublication);
-            });
-        }
-        finally { timer.Stop(); }
     }
 
     private void SaveFinishedRecording(string source, RecordingOutput output, bool reveal)
