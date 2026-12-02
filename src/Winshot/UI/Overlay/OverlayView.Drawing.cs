@@ -18,8 +18,8 @@ public partial class OverlayView
 
         public DrawingLayers()
         {
-            IsHitTestVisible = false;
             layers = new VisualCollection(this) { Screenshot, Mask, ZoomedScreenshot, Beautify, Chrome, Committed, Live, Status };
+            IsHitTestVisible = false;
         }
 
         protected override int VisualChildrenCount => layers.Count;
@@ -39,6 +39,7 @@ public partial class OverlayView
     private static readonly Brush ErrorBrush = ColorExtensions.RGBA(.8, .2, .2, .9).ToBrush();
     private Brush accentBrush = ToolbarLayout.AccentColor.ToBrush();
     private Pen accentPen = MakePen(ToolbarLayout.AccentColor, 2);
+    private Pen annotationAccentPen = MakePen(ToolbarLayout.AccentColor, 1.5);
     private Color helperPrimaryColor;
     private Brush helperPillBrush = Brushes.Transparent;
     private FormattedText? selectingHint;
@@ -60,6 +61,8 @@ public partial class OverlayView
         base.OnRender(drawingContext);
         if (IsEditorMode)
             DrawEditorBackground(drawingContext);
+        DrawCommittedAnnotations();
+        DrawLive();
     }
 
     private void DrawAllLayers()
@@ -78,7 +81,7 @@ public partial class OverlayView
     {
         using var dc = visuals.Screenshot.RenderOpen();
         if (!IsScrollCapturing && !UsesExternalScreenshotPreview && HasArea(CaptureDrawRect)
-            && (CachedEffectsScreenshot ?? ScreenshotImage) is { } bitmap)
+            && (IsEditorMode ? CachedEffectsScreenshot : ScreenshotImage) is { } bitmap)
             dc.DrawImage(bitmap, CaptureDrawRect);
     }
 
@@ -128,7 +131,8 @@ public partial class OverlayView
         if (visibleRemote)
             DrawSelectionOutline(dc, RemoteSelectionRect, handles: true);
         if (visibleSelection && ShouldDrawSelectionBorder())
-            DrawSelectionOutline(dc, SelectionRect, handles: State == SelectionState.Selected);
+            DrawSelectionOutline(dc, SelectionRect, handles: State == SelectionState.Selected,
+                border: cachedBeautifyPreview == null && CachedEffectsScreenshot == null);
 
         if (State == SelectionState.Idle && HoveredSnapRect is { } hover && HasArea(hover) && !visibleRemote)
         {
@@ -143,9 +147,10 @@ public partial class OverlayView
         DrawInstructions(dc);
     }
 
-    private void DrawSelectionOutline(DrawingContext dc, Rect rect, bool handles)
+    private void DrawSelectionOutline(DrawingContext dc, Rect rect, bool handles, bool border = true)
     {
-        dc.DrawRectangle(null, accentPen, rect);
+        if (border)
+            dc.DrawRectangle(null, accentPen, rect);
         if (!handles)
             return;
         foreach (var handle in Handles)
@@ -156,6 +161,7 @@ public partial class OverlayView
     {
         accentBrush = ToolbarLayout.AccentColor.ToBrush();
         accentPen = MakePen(ToolbarLayout.AccentColor, 2);
+        annotationAccentPen = MakePen(ToolbarLayout.AccentColor, 1.5);
         helperPrimaryColor = ToolbarLayout.UsesLightPalette ? ToolbarLayout.IconColor : Colors.White;
         helperPillBrush = (ToolbarLayout.UsesLightPalette
             ? ToolbarLayout.BgColor.WithAlpha(.92) : Colors.Black.WithAlpha(.65)).ToBrush();
@@ -291,6 +297,13 @@ public partial class OverlayView
         dc.Pop();
         dc.Pop();
 
+        if (CurrentTool == AnnotationTool.ColorSampler && cursorCanvasPoint is { } samplerPoint
+            && !StartsInSelectionMoveMode && State == SelectionState.Selected)
+        {
+            dc.PushTransform(canvasTransform);
+            DrawColorSampler(dc, samplerPoint);
+            dc.Pop();
+        }
         if (IsEditorMode || State == SelectionState.Selected)
             DrawAnnotationControls(dc);
         if (HasArea(lassoRect))

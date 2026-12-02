@@ -95,6 +95,8 @@ public partial class OverlayView : Canvas, TextEditingCanvas
             ScheduleBoundarySnapIndexBuild();
             if (UsesExternalScreenshotPreview)
                 ExternalScreenshotPreviewUpdater?.Invoke(value);
+            if (IsEditorMode)
+                InvalidateVisual();
             DrawBackground();
             DrawZoomedBackground();
             DrawChrome();
@@ -120,15 +122,16 @@ public partial class OverlayView : Canvas, TextEditingCanvas
         Children.Add(chrome);
         EnableZoomLabel();
         InitializeToolbar();
+        displayedUndoState = UndoStateIdentity;
         Loaded += (_, _) => AttachChrome();
         Unloaded += (_, _) => DetachChrome();
     }
 
     protected override Size ArrangeOverride(Size arrangeSize)
     {
-        visuals.Width = arrangeSize.Width;
-        visuals.Height = arrangeSize.Height;
-        return base.ArrangeOverride(arrangeSize);
+        var arranged = base.ArrangeOverride(arrangeSize);
+        visuals.Arrange(new Rect(arrangeSize));
+        return arranged;
     }
 
     protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
@@ -168,6 +171,7 @@ public partial class OverlayView : Canvas, TextEditingCanvas
         intelligenceGeneration++;
         effectsGeneration++;
         StopMicLevelMonitor();
+        beautifyToolbarTimer?.Stop();
         StopScrollCaptureMode();
         ResetSnapTargets();
         ClearSelection();

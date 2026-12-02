@@ -13,6 +13,7 @@ public partial class OverlayView
     private bool rightDown;
     private bool hoverFromMouse;
     private bool pendingDoubleClickCopy;
+    private int? doubleClickUndoBaseline;
     private bool keyboardMove;
     private Key keyboardMoveKey;
     private long lastMouseUpAt;
@@ -96,7 +97,7 @@ public partial class OverlayView
             var handle = HitTestHandle(point, RemoteSelectionRect);
             if (handle != ResizeHandle.None)
                 BeginResize(handle, point, remote: true);
-            else
+            else if (!HasSelectionArea(RemoteSelectionRect))
             {
                 QuerySnapTarget(point);
                 BeginSelection(point);
@@ -104,13 +105,24 @@ public partial class OverlayView
         }
         else if (State == SelectionState.Selected)
         {
-            if (e.ClickCount == 2 && !IsEditorMode && !IsRecording && PointIsInSelection(point)
-                && Defaults.Bool("doubleClickToCopy", true) && HitTestAnnotation(ViewToCanvas(point))?.Tool != AnnotationTool.Text)
+            bool inside = PointIsInSelection(point);
+            bool doubleClickEnabled = !IsEditorMode && !IsRecording && Defaults.Bool("doubleClickToCopy", true);
+            if (e.ClickCount >= 2 && doubleClickEnabled
+                && HitTestAnnotation(ViewToCanvas(point))?.Tool != AnnotationTool.Text)
             {
-                pendingDoubleClickCopy = true;
+                if (inside)
+                    pendingDoubleClickCopy = true;
+                else
+                {
+                    doubleClickUndoBaseline = null;
+                    leftDown = false;
+                    ReleaseMouseCapture();
+                    OverlayDelegate?.OverlayViewDidConfirm();
+                }
             }
             else
             {
+                doubleClickUndoBaseline = e.ClickCount == 1 && inside && doubleClickEnabled ? UndoStack.Count : null;
                 SelectedMouseDown(point, e.ClickCount);
             }
         }
@@ -127,7 +139,7 @@ public partial class OverlayView
             BeginResize(handle, point);
             return;
         }
-        if (PointIsInSelection(point))
+        if (PointIsInSelection(point) || CurrentTool == AnnotationTool.ColorSampler && !StartsInSelectionMoveMode && !IsRecording)
         {
             if (Keyboard.IsKeyDown(Key.Space) && EffectiveZoom > 1)
                 BeginPan(point);
@@ -142,13 +154,10 @@ public partial class OverlayView
                     ScheduleAnnotationLongPress(canvasPoint);
             }
         }
-        else if (IsEditorMode && PointHitsAnnotationInteraction(ViewToCanvas(point)))
+        else if (CurrentTool != AnnotationTool.Crop && !modifiers.HasFlag(ModifierKeys.Alt)
+            && !StartsInSelectionMoveMode && PointHitsAnnotationInteraction(ViewToCanvas(point)))
         {
             StartAnnotation(AdjustPointForEditor(ViewToCanvas(point)), modifiers, clicks);
-        }
-        else if (ShouldAllowNewSelection())
-        {
-            BeginSelection(point);
         }
     }
 
@@ -202,6 +211,7 @@ public partial class OverlayView
         if (pendingDoubleClickCopy && (pointer - mouseDownPoint).Length > 3)
         {
             pendingDoubleClickCopy = false;
+            doubleClickUndoBaseline = UndoStack.Count;
             SelectedMouseDown(mouseDownPoint, 1);
         }
         if (panStart is { } start)
@@ -277,15 +287,21 @@ public partial class OverlayView
         if (pendingDoubleClickCopy)
         {
             pendingDoubleClickCopy = false;
-            if (ActiveAnnotation != null)
-                ActiveAnnotation = null;
+            ActiveAnnotation = null;
+            int baseline = doubleClickUndoBaseline ?? UndoStack.Count;
+            doubleClickUndoBaseline = null;
+            while (UndoStack.Count > baseline)
+                Undo();
+            InvalidateAnnotationCaches();
             OverlayDelegate?.OverlayViewDidConfirm();
         }
         else if (resizeHandle != ResizeHandle.None)
         {
             if (resizingRemote)
-                OverlayDelegate?.OverlayViewRemoteSelectionDidFinish(
-                    ResizeRect(selectionBeforeDrag, resizeHandle, HandlePoint(resizeHandle, selectionBeforeDrag) + (point - selectionStart)));
+            {
+                ResizeSelection(point, Keyboard.Modifiers);
+                OverlayDelegate?.OverlayViewRemoteSelectionDidFinish(RemoteSelectionFullRect);
+            }
             resizeHandle = ResizeHandle.None;
             resizingRemote = false;
             boundarySnapGuideX = boundarySnapGuideY = null;
@@ -421,7 +437,8 @@ public partial class OverlayView
             return;
         }
 
-        if (State != SelectionState.Selected || !PointIsInSelection(point) && !HitAnnotationControls(point, begin: false))
+        if (State != SelectionState.Selected
+            || !PointIsInSelection(point) && CurrentTool != AnnotationTool.ColorSampler && !HitAnnotationControls(point, begin: false))
         {
             Cursor = IsEditorMode ? Cursors.Arrow : Cursors.Cross;
             return;
@@ -476,6 +493,7 @@ public partial class OverlayView
         annotationLongPress?.Stop();
         leftDown = rightDown = keyboardMove = isToolbarMoveDragActive = pendingDoubleClickCopy = false;
         lastMouseUpAt = 0;
+        doubleClickUndoBaseline = null;
         manipulationSnapshots = null;
         pendingDeselect = hoveredAnnotation = null;
         lassoStart = selectionDragCropStart = null;

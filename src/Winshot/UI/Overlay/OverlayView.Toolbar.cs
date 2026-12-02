@@ -1,6 +1,7 @@
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
+using System.Diagnostics;
 
 namespace Winshot;
 
@@ -8,16 +9,12 @@ public partial class OverlayView
 {
     public const string HideBottomToolbarKey = "hideBottomToolbar";
     private readonly Canvas chrome = new() { ClipToBounds = false };
-    private readonly ToolbarStripView bottomStrip = new(Orientation.Horizontal);
-    private readonly ToolbarStripView rightStrip = new(Orientation.Vertical);
+    private readonly ToolbarStripView bottomStrip = new(ToolbarStripView.Orientation.Horizontal);
+    private readonly ToolbarStripView rightStrip = new(ToolbarStripView.Orientation.Vertical);
     private readonly ToolOptionsRowView toolOptionsRow = new();
     private readonly ResolutionBoxView resolutionBox = new();
     private readonly OverlayPresetButton presetButton = new();
-    private readonly ProgressBar recognitionSpinner = new()
-    {
-        Width = 20, Height = 20, IsIndeterminate = true, Visibility = Visibility.Collapsed,
-        IsHitTestVisible = false
-    };
+    private readonly OverlayRecognitionSpinner recognitionSpinner = new();
     private bool showToolbars;
     private bool isRecording;
     private bool isRecognizingText;
@@ -25,6 +22,11 @@ public partial class OverlayView
     private Rect optionsRowRect;
     private Rect resolutionBoxRect;
     private FrameworkElement? lastToolbarAnchor;
+    private DispatcherTimer? beautifyToolbarTimer;
+    private long beautifyToolbarStarted;
+    private double beautifyToolbarFrom;
+    private double beautifyToolbarTo;
+    private double beautifyToolbarProgress = 1;
     public List<ToolbarButton> BottomButtons { get; set; } = [];
     public List<ToolbarButton> RightButtons { get; set; } = [];
     public Rect BottomBarRect { get; set; }
@@ -57,13 +59,26 @@ public partial class OverlayView
             DrawChrome();
             DrawBeautifyPreview();
             if (!value)
+            {
+                StopMicLevelMonitor();
                 DismissWebcamPreview();
+            }
         }
     }
 
     public bool TranslateEnabled { get; set; }
     public bool IsTranslating { get => isTranslating; set { isTranslating = value; DrawStatus(); } }
-    public bool IsRecognizingText { get => isRecognizingText; set { isRecognizingText = value; DrawStatus(); } }
+    public bool IsRecognizingText
+    {
+        get => isRecognizingText;
+        set
+        {
+            isRecognizingText = value;
+            if (value)
+                ShowToolbars = false;
+            DrawStatus();
+        }
+    }
 
     private void InitializeToolbar()
     {
@@ -171,7 +186,7 @@ public partial class OverlayView
             if (SelectedAnnotation is { } annotation && !ShowBeautifyInOptionsRow)
             {
                 if (!ReferenceEquals(toolOptionsRow.EditingAnnotation, annotation))
-                    toolOptionsRow.RebuildForAnnotation(annotation);
+                    toolOptionsRow.Rebuild(annotation);
             }
             else
             {
@@ -214,15 +229,21 @@ public partial class OverlayView
             return;
         var bottomSize = bottom ? MeasureElement(bottomStrip) : default;
         var rightSize = right ? MeasureElement(rightStrip) : default;
+        if (options)
+            toolOptionsRow.Width = double.NaN;
         var optionSize = options ? MeasureElement(toolOptionsRow) : default;
 
         var anchor = SelectionRect;
-        if (BeautifyEnabled && !IsRecording && HasArea(anchor))
+        double beautifyProgress = beautifyToolbarTimer?.IsEnabled == true ? beautifyToolbarProgress : BeautifyEnabled ? 1 : 0;
+        if (beautifyProgress > 0 && !IsRecording && HasArea(anchor))
         {
-            double pad = Math.Clamp(BeautifyPadding, 0, 1024);
+            double pad = Math.Clamp(BeautifyPadding, 0, 1024) * beautifyProgress;
             anchor.Inflate(pad, pad);
             if (BeautifyMode == BeautifyMode.Window && !SelectionIsWindowSnap)
-                anchor = new Rect(anchor.X, anchor.Y - 28, anchor.Width, anchor.Height + 28);
+            {
+                double title = 28 * beautifyProgress;
+                anchor = new Rect(anchor.X, anchor.Y - title, anchor.Width, anchor.Height + title);
+            }
         }
 
         if (IsEditorMode)
@@ -280,6 +301,25 @@ public partial class OverlayView
         UpdateWebcamSetupPreview();
     }
 
+    private void AnimateBeautifyToolbar(bool previous, bool enabled)
+    {
+        beautifyToolbarFrom = beautifyToolbarTimer?.IsEnabled == true ? beautifyToolbarProgress : previous ? 1 : 0;
+        beautifyToolbarTo = enabled ? 1 : 0;
+        beautifyToolbarProgress = beautifyToolbarFrom;
+        beautifyToolbarStarted = Stopwatch.GetTimestamp();
+        beautifyToolbarTimer ??= new DispatcherTimer(TimeSpan.FromSeconds(1d / 60), DispatcherPriority.Render,
+            (_, _) =>
+            {
+                double t = Math.Min(1, Stopwatch.GetElapsedTime(beautifyToolbarStarted).TotalSeconds / .2);
+                double eased = 1 - (1 - t) * (1 - t);
+                beautifyToolbarProgress = beautifyToolbarFrom + (beautifyToolbarTo - beautifyToolbarFrom) * eased;
+                RepositionToolbars();
+                if (t >= 1)
+                    beautifyToolbarTimer?.Stop();
+            }, Dispatcher);
+        beautifyToolbarTimer.Start();
+    }
+
     private static double ClampInside(double position, double size, double limit) => Math.Max(4, Math.Min(position, limit - size - 4));
     private static Size MeasureElement(FrameworkElement element)
     {
@@ -325,8 +365,11 @@ public partial class OverlayView
         Place(resolutionBox, resolutionBoxRect);
     }
 
-    public bool IsPointOnChrome(Point point) => BottomBarRect.Contains(point) || RightBarRect.Contains(point)
-        || optionsRowRect.Contains(point) || resolutionBoxRect.Contains(point);
+    public bool IsPointOnChrome(Point point)
+    {
+        return Contains(BottomBarRect) || Contains(RightBarRect) || Contains(optionsRowRect) || Contains(resolutionBoxRect);
+        bool Contains(Rect rect) => HasArea(rect) && rect.Contains(point);
+    }
 
     private FrameworkElement? AnchorFor(ToolbarButtonAction action) =>
         bottomStrip.ButtonViews.Concat(rightStrip.ButtonViews).FirstOrDefault(button => button.Action == action) ?? lastToolbarAnchor;
@@ -470,6 +513,40 @@ public partial class OverlayView
             var rect = new Rect(RenderSize);
             context.DrawRoundedRectangle((IsMouseOver ? ToolbarLayout.AccentColor : ToolbarLayout.BgColor).ToBrush(), null, rect, 6, 6);
             SymbolIcons.Draw(context, "aspectratio", new Rect(9, 6, 16, 16), ToolbarLayout.IconColor.ToBrush());
+        }
+    }
+
+    private sealed class OverlayRecognitionSpinner : FrameworkElement
+    {
+        private readonly RotateTransform rotation = new(0, 10, 10);
+        private static readonly Pen[] Segments = Enumerable.Range(0, 12)
+            .Select(index => MakePen(Colors.White.WithAlpha(.15 + .85 * index / 11), 1.6)).ToArray();
+
+        public OverlayRecognitionSpinner()
+        {
+            Width = Height = 20;
+            Visibility = Visibility.Collapsed;
+            IsHitTestVisible = false;
+            RenderTransform = rotation;
+            IsVisibleChanged += (_, _) =>
+            {
+                var animation = IsVisible ? new System.Windows.Media.Animation.DoubleAnimation(0, 360, TimeSpan.FromSeconds(.8))
+                {
+                    RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever
+                } : null;
+                rotation.BeginAnimation(RotateTransform.AngleProperty, animation);
+            };
+        }
+
+        protected override void OnRender(DrawingContext context)
+        {
+            for (int i = 0; i < Segments.Length; i++)
+            {
+                double angle = i * Math.Tau / Segments.Length;
+                var unit = new Vector(Math.Cos(angle), Math.Sin(angle));
+                var center = new Point(10, 10);
+                context.DrawLine(Segments[i], center + unit * 5, center + unit * 9);
+            }
         }
     }
 }

@@ -64,6 +64,7 @@ public sealed class OverlayWindowController : OverlayViewDelegate
     private bool finishingCapture;
     private long lastShareDismiss;
     private IReadOnlyList<WindowInfo>? windowSnapshot;
+    private Rect dismissedSelection;
 
     public OverlayWindowControllerDelegate? OverlayDelegate
     {
@@ -79,7 +80,7 @@ public sealed class OverlayWindowController : OverlayViewDelegate
     public string? CapturedAppName { get; set; }
     public Action<string>? TimingMark { get => OverlayView.TimingMark; set => OverlayView.TimingMark = value; }
     public BitmapSource? ScreenshotImage => OverlayView.ScreenshotImage;
-    public Rect SelectionRect => OverlayView.SelectionRect;
+    public Rect SelectionRect => screenshotInstalled ? OverlayView.SelectionRect : dismissedSelection;
     public Rect RemoteSelectionRect => OverlayView.RemoteSelectionRect;
     public bool HasSelection => OverlayView.State != OverlayView.SelectionState.Idle;
     public int? SessionRecordingFPS => OverlayView.SessionRecordingFPS;
@@ -161,6 +162,7 @@ public sealed class OverlayWindowController : OverlayViewDelegate
             image = image.CloneCurrentValue();
             image.Freeze();
         }
+        dismissedSelection = default;
         OverlayView.CaptureSourceImage = image;
         OverlayView.ScreenshotImage = image;
         OverlayView.EnsureCustomBeautifyBackgroundLoaded();
@@ -217,14 +219,15 @@ public sealed class OverlayWindowController : OverlayViewDelegate
     public void EnterRecordingMode()
     {
         OverlayView.IsRecording = true;
+        OverlayView.StartMicLevelMonitor();
         OverlayView.UpdateWebcamSetupPreview();
     }
     public void AutoStartRecording() => OverlayViewDidRequestStartRecording(SelectionRect);
 
-    public void SetRemoteSelection(Rect rect, Rect fullRect = default)
+    public void SetRemoteSelection(Rect rect, Rect? fullRect = null)
     {
         OverlayView.RemoteSelectionRect = rect.IsEmpty ? default : rect;
-        OverlayView.RemoteSelectionFullRect = !fullRect.IsEmpty && fullRect.Width >= 1 ? fullRect : rect;
+        OverlayView.RemoteSelectionFullRect = fullRect is { IsEmpty: false, Width: >= 1 } complete ? complete : rect;
         if (!rect.IsEmpty && rect.Width >= 1 && rect.Height >= 1)
         {
             OverlayView.HoveredSnapRect = null;
@@ -233,7 +236,8 @@ public sealed class OverlayWindowController : OverlayViewDelegate
         OverlayView.RefreshSelectionChrome();
     }
 
-    public void SetScrollCaptureState(bool isActive, int stripCount = 0, Size pixelSize = default, int maxHeight = 0)
+    public void SetScrollCaptureState(bool isActive, int stripCount = 0, Size pixelSize = default,
+        bool autoScrolling = false, int maxHeight = 30000)
     {
         if (isActive)
         {
@@ -241,7 +245,7 @@ public sealed class OverlayWindowController : OverlayViewDelegate
             OverlayWindow.Hide();
             OverlayView.ScrollCaptureMaxHeight = maxHeight;
             OverlayView.StartScrollCaptureMode();
-            UpdateScrollCaptureProgress(stripCount, pixelSize, maxHeight, false);
+            UpdateScrollCaptureProgress(stripCount, pixelSize, maxHeight, autoScrolling);
         }
         else
         {
@@ -259,11 +263,16 @@ public sealed class OverlayWindowController : OverlayViewDelegate
         OverlayView.UpdateScrollCaptureHUD();
     }
 
+    public void UpdateScrollCaptureProgress(int stripCount, Size pixelSize, bool autoScrolling) =>
+        UpdateScrollCaptureProgress(stripCount, pixelSize, OverlayView.ScrollCaptureMaxHeight, autoScrolling);
+
     public void Dismiss()
     {
         if (tornDown)
             return;
         sessionGeneration++;
+        if (screenshotInstalled)
+            dismissedSelection = OverlayView.SelectionRect;
         screenshotInstalled = false;
         finishingCapture = false;
         OverlayWindow.SetClickThrough(true);
@@ -294,7 +303,12 @@ public sealed class OverlayWindowController : OverlayViewDelegate
             ? null : CapturedAppName;
     }
 
-    public BitmapSource? CaptureRegion() => OverlayDelegate?.OverlayCrossScreenImage(this) ?? OverlayView.CaptureSelectedRegion();
+    public BitmapSource? CaptureRegion()
+    {
+        var stitched = OverlayDelegate?.OverlayCrossScreenRawImage(this);
+        return stitched != null ? OverlayView.CompositeSnappedWindow(stitched)
+            : OverlayDelegate?.OverlayCrossScreenImage(this) ?? OverlayView.CaptureSelectedRegion();
+    }
 
     public CaptureAnnotationData? CurrentAnnotationDataForHistory()
     {
@@ -303,7 +317,8 @@ public sealed class OverlayWindowController : OverlayViewDelegate
         if (selected.Count == 0 && !editState.HasEditableState)
             return null;
         var raw = (editState.BeautifyIsWindowSnap ? OverlayView.SnappedWindowImage : null)
-            ?? OverlayDelegate?.OverlayCrossScreenRawImage(this) ?? OverlayView.CaptureSelectedRegionRaw();
+            ?? OverlayDelegate?.OverlayCrossScreenRawImage(this) ?? OverlayDelegate?.OverlayCrossScreenImage(this)
+            ?? OverlayView.CaptureSelectedRegionRaw();
         if (raw == null)
             return null;
         return new CaptureAnnotationData(raw, ShiftAnnotations(selected, OverlayView.PixelSnappedSelectionRect), editState.HasEditableState ? editState : null);
@@ -330,13 +345,14 @@ public sealed class OverlayWindowController : OverlayViewDelegate
         var global = Screen.LocalToGlobalPixel(rect);
         Defaults.Set("lastSelectionRect", new[] { global.X, global.Y, global.Width, global.Height });
         var frame = Screen.PixelBounds;
-        Defaults.Set("lastSelectionScreenFrame", new int[] { frame.X, frame.Y, frame.Width, frame.Height });
+        Defaults.Set("lastSelectionScreenFrame", new[] { frame.X, frame.Y, frame.Width, frame.Height });
     }
 
     public void OverlayViewDidBeginSelection() => OverlayDelegate?.OverlayDidBeginSelection(this);
     public void OverlayViewDidFinishSelection(Rect rect) => OverlayViewSelectionDidChange(rect);
     public void OverlayViewSelectionDidChange(Rect rect) =>
-        OverlayDelegate?.OverlayDidChangeSelection(this, rect.IsEmpty ? default : Screen.LocalToGlobalPixel(rect));
+        OverlayDelegate?.OverlayDidChangeSelection(this, rect.IsEmpty || rect.Width == 0 || rect.Height == 0
+            ? Rect.Empty : Screen.LocalToGlobalPixel(rect));
     public void OverlayViewDidChangeSnapMode() => OverlayDelegate?.OverlayDidChangeSnapMode(this);
     public void OverlayViewDidRequestRestoreLastSelection() => OverlayDelegate?.OverlayDidRequestRestoreLastSelection(this);
     public void OverlayViewRemoteSelectionDidChange(Rect rect) => OverlayDelegate?.OverlayDidRemoteResizeSelection(this, Screen.LocalToGlobalPixel(rect));
@@ -348,9 +364,9 @@ public sealed class OverlayWindowController : OverlayViewDelegate
         OverlayDelegate?.OverlayDidCancel(this);
     }
 
-    private enum OutputAction { Copy, QuickSave, FileSave, SaveAs, Pin, Upload, Share, RemoveBackground }
+    private enum OutputAction { Copy, ConfirmOnly, QuickSave, FileSave, SaveAs, Pin, Upload, Share, RemoveBackground }
 
-    public void OverlayViewDidConfirm() => _ = OutputAsync(OutputAction.Copy);
+    public void OverlayViewDidConfirm() => _ = OutputAsync(OverlayView.IsAutoConfirmingSelection ? OutputAction.ConfirmOnly : OutputAction.Copy);
     public void OverlayViewDidRequestQuickSave() => _ = OutputAsync(OutputAction.QuickSave);
     public void OverlayViewDidRequestSave()
     {
@@ -406,7 +422,7 @@ public sealed class OverlayWindowController : OverlayViewDelegate
                     if (useBeautify)
                         edited = BeautifyRenderer.Render(edited, beautify);
                     if (action == OutputAction.RemoveBackground)
-                        edited = await BackgroundRemover.RemoveBackground(edited);
+                        edited = await BackgroundRemover.RemoveBackgroundAsync(edited);
                     return edited;
                 });
             }
@@ -421,28 +437,25 @@ public sealed class OverlayWindowController : OverlayViewDelegate
 
             if (action == OutputAction.SaveAs)
             {
-                ImageSaveService.ShowSavePanel(image, windowTitle: windowTitle, appName: appName, sheetWindow: OverlayWindow, completion: success =>
+                var saved = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                ImageSaveService.ShowSavePanel(image, windowTitle: windowTitle, appName: appName,
+                    sheetWindow: OverlayWindow, completion: success => saved.TrySetResult(success));
+                bool success = await saved.Task;
+                if (generation == sessionGeneration)
                 {
-                    if (generation != sessionGeneration)
-                        return;
                     if (success)
                         FinishOutput(null, null);
                     else
                         MakeKey();
-                });
+                }
                 return;
             }
             if (action == OutputAction.Share)
             {
-                OverlayWindow.Topmost = false;
-                bool shared = await ShareService.ShowShareUI(OverlayWindow, image,
-                    FilenameFormatter.DefaultImageFilename(windowTitle));
+                await ShareService.Share(image, WindowNumber);
                 if (generation != sessionGeneration)
                     return;
-                OverlayWindow.Topmost = true;
                 lastShareDismiss = Stopwatch.GetTimestamp();
-                if (shared)
-                    FinishOutput(image, data);
                 return;
             }
 
@@ -468,7 +481,8 @@ public sealed class OverlayWindowController : OverlayViewDelegate
             bool quickOutput = action is OutputAction.QuickSave or OutputAction.RemoveBackground;
             if (action == OutputAction.Copy || quickOutput && mode is QuickCaptureMode.CopyImage or QuickCaptureMode.SaveAndCopyImage)
                 ImageEncoder.CopyToClipboard(image);
-            FinishOutput(image, action == OutputAction.RemoveBackground ? null : data, playSound: action != OutputAction.FileSave);
+            FinishOutput(image, action == OutputAction.RemoveBackground ? null : data,
+                playSound: action is not (OutputAction.FileSave or OutputAction.ConfirmOnly));
             if (action == OutputAction.FileSave || quickOutput && mode is QuickCaptureMode.SaveToFile or QuickCaptureMode.SaveAndCopyImage or QuickCaptureMode.SaveAndCopyPath)
             {
                 ImageSaveService.SaveToConfiguredFolder(image, windowTitle: windowTitle, appName: appName,
@@ -541,7 +555,8 @@ public sealed class OverlayWindowController : OverlayViewDelegate
         if (!view.ShouldAllowDetach())
             return;
         view.CommitTextFieldIfNeeded();
-        var image = OverlayDelegate?.OverlayCrossScreenRawImage(this) ?? view.CaptureSelectedRegionRaw();
+        var image = OverlayDelegate?.OverlayCrossScreenRawImage(this) ?? OverlayDelegate?.OverlayCrossScreenImage(this)
+            ?? view.CaptureSelectedRegionRaw();
         if (image == null)
             return;
         var state = view.SnapshotEditorState();

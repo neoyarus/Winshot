@@ -47,7 +47,11 @@ public abstract class OverlayStubToolHandler : AnnotationToolHandler
 }
 
 public sealed class PencilToolHandler : OverlayStubToolHandler { public override AnnotationTool Tool => AnnotationTool.Pencil; } // STUB(model)
-public sealed class MarkerToolHandler : OverlayStubToolHandler { public override AnnotationTool Tool => AnnotationTool.Marker; } // STUB(model)
+public sealed class MarkerToolHandler : OverlayStubToolHandler
+{
+    public override AnnotationTool Tool => AnnotationTool.Marker;
+    public double? TextLineHeight(Point point, AnnotationCanvas canvas) => null;
+} // STUB(model)
 public sealed class LineToolHandler : OverlayStubToolHandler { public override AnnotationTool Tool => AnnotationTool.Line; } // STUB(model)
 public sealed class ArrowToolHandler : OverlayStubToolHandler { public override AnnotationTool Tool => AnnotationTool.Arrow; } // STUB(model)
 public sealed class RectangleToolHandler : OverlayStubToolHandler { public override AnnotationTool Tool => AnnotationTool.Rectangle; } // STUB(model)
@@ -100,6 +104,7 @@ public class Annotation(AnnotationTool tool, Point startPoint, Point endPoint, C
     public bool IsCaptureStamp { get; set; }
     public BitmapSource? BakedBlurNSImage { get; set; }
     public Rect? LoupeSourceRect { get; set; }
+    public Rect LoupeLensSquareRect => BoundingRect;
     public bool LoupeOutlineEnabled { get; set; }
     public double LoupeMagnification { get; set; }
 
@@ -145,7 +150,8 @@ public sealed class TextEditingController
     public bool BgEnabled { get; set; }
     public bool OutlineEnabled { get; set; }
     public bool GlyphStrokeEnabled { get; set; }
-    public void Show(Panel parent, Point canvasPoint, Color color, string? existingText, Rect existingFrame, TextEditingCanvas canvas) { }
+    public void Show(Canvas parent, Point canvasPoint, Color color, string? existingText, Rect existingFrame, TextEditingCanvas canvas) { }
+    public void Edit(Canvas parent, Annotation annotation, TextEditingCanvas canvas) { }
     public void RestoreState(Annotation annotation) { }
     public void ApplyColorToLiveText(Color color) { }
     public void Commit(TextEditingCanvas canvas) { }
@@ -216,6 +222,8 @@ public sealed class CaptureEditState
     public byte[]? CustomBeautifyBackgroundPNG { get; init; }
     public MeasureCalibration? MeasureCalibration { get; init; }
     public bool HasEditableState => MeasureCalibration != null || BeautifyEnabled;
+    public ImageEffectsConfig EffectsConfig => new();
+    public BeautifyConfig BeautifyConfig() => new();
 }
 
 // STUB(toolbar)
@@ -226,12 +234,13 @@ public class ToolbarButtonView : FrameworkElement
 }
 
 // STUB(toolbar)
-public class ToolbarStripView(Orientation orientation) : FrameworkElement
+public class ToolbarStripView(ToolbarStripView.Orientation orientation) : FrameworkElement
 {
+    public enum Orientation { Horizontal, Vertical }
     public List<ToolbarButtonView> ButtonViews { get; } = [];
     public bool PassesThrough { get; set; }
     public Action<ToolbarButtonAction>? OnClick { get; set; }
-    public Action<ToolbarButtonAction, FrameworkElement>? OnRightClick { get; set; }
+    public Action<ToolbarButtonAction, ToolbarButtonView>? OnRightClick { get; set; }
     public void SetButtons(List<ToolbarButton> buttons)
     {
         ButtonViews.Clear();
@@ -250,7 +259,7 @@ public class ToolOptionsRowView : FrameworkElement
     public Annotation? EditingAnnotation => null;
     public double ContentWidth => 0;
     public void Rebuild(AnnotationTool tool) { }
-    public void RebuildForAnnotation(Annotation annotation) { }
+    public void Rebuild(Annotation annotation) { }
     public void ClearEditingAnnotation() { }
     public void UpdateBeautifySwatch(int styleIndex) { }
     public void UpdateSwatchColors() { }
@@ -272,11 +281,12 @@ public class ResolutionBoxView : FrameworkElement
 // STUB(toolbar)
 public static class PopoverHelper
 {
+    public enum Edge { Bottom }
     public static bool IsVisible => false;
     public static void Dismiss() { }
     public static bool ToggleClosedIfOpen() => false;
-    public static void Show(FrameworkElement content, Size size, Rect rect, FrameworkElement view, PlacementMode preferredEdge) { }
-    public static void ShowAtPoint(FrameworkElement content, Size size, Point point, FrameworkElement parentView, PlacementMode preferredEdge) { }
+    public static void Show(FrameworkElement content, Size size, Rect rect, FrameworkElement view, Edge preferredEdge) { }
+    public static void ShowAtPoint(FrameworkElement content, Size size, Point point, FrameworkElement parentView, Edge preferredEdge) { }
 }
 
 // STUB(toolbar)
@@ -286,7 +296,7 @@ public static class ForeignTextEditing { public static bool IsActive(Window? out
 public class ColorPickerView : FrameworkElement
 {
     public Size PreferredSize => new(250, 240);
-    public List<Color> CustomColors { get; set; } = [];
+    public IReadOnlyList<Color> CustomColors { get; set; } = [];
     public int SelectedColorSlot { get; set; }
     public Action<Color>? OnColorChanged { get; set; }
     public Action<double>? OnOpacityChanged { get; set; }
@@ -299,15 +309,16 @@ public class ColorPickerView : FrameworkElement
 // STUB(toolbar)
 public class ListPickerView : FrameworkElement
 {
-    public sealed record Item(string Key, string Label, bool IsSelected);
+    public sealed record Item(string Key, string Title, bool IsSelected);
     public Size PreferredSize => new(180, 160);
     public Action<string>? OnSelect { get; set; }
-    public void SetItems(List<Item> items) { }
+    public IReadOnlyList<Item> Items { get; set; } = [];
 }
 
 // STUB(toolbar)
-public class GradientPickerView(int selectedIndex) : FrameworkElement
+public class GradientPickerView : FrameworkElement
 {
+    public GradientPickerView(int selectedIndex) { }
     public Size PreferredSize => new(240, 220);
     public Action<int>? OnSelect { get; set; }
     public Action? OnCustomImage { get; set; }
@@ -321,15 +332,17 @@ public class EmojiPickerView : FrameworkElement
 }
 
 // STUB(toolbar)
-public class EffectsPickerView(ImageEffectsConfig config) : FrameworkElement
+public class EffectsPickerView : FrameworkElement
 {
+    public EffectsPickerView(ImageEffectsConfig config) { }
     public Size PreferredSize => new(240, 280);
     public Action<ImageEffectsConfig>? OnConfigChanged { get; set; }
 }
 
 // STUB(toolbar)
-public class MeasureScalePopoverView(double? referencePoints, double pixelsPerPoint, MeasureCalibration? current) : FrameworkElement
+public class MeasureScalePopoverView : FrameworkElement
 {
+    public MeasureScalePopoverView(double? referencePoints, double pixelsPerPoint, MeasureCalibration? current) { }
     public Size PreferredSize => new(260, 200);
     public Action<MeasureCalibration>? OnApply { get; set; }
     public Action? OnRemove { get; set; }
@@ -351,8 +364,8 @@ public static class ResolutionPresetCatalog
 public class ResolutionPresetsView : FrameworkElement
 {
     public sealed record Row(string Title, bool IsSelected, Action Action);
-    public List<Row> RatioRows { get; set; } = [];
-    public List<Row> ResolutionRows { get; set; } = [];
+    public IReadOnlyList<Row> RatioRows { get; set; } = [];
+    public IReadOnlyList<Row> ResolutionRows { get; set; } = [];
     public bool KeepRatioOn { get; set; }
     public bool ShowsKeepRatioToggle { get; set; }
     public bool ShowsUnitSelector { get; set; }
@@ -368,13 +381,14 @@ public class ResolutionPresetsView : FrameworkElement
 // STUB(settings)
 public static class ToolShortcutManager
 {
-    public enum Action
-    {
-        Select, Pencil, Arrow, Line, Rectangle, Ellipse, Marker, Text, Number, Censor, Highlight, ColorSampler,
-        Stamp, Measure, Loupe, MoveSelection, AdjustSelection, OpenInEditor, Pin, Upload, Copy, Save, OCR,
-        ScrollCapture, Beautify, InvertColors, RemoveBackground, Translate
-    }
-    public static Action? ActionFor(KeyEventArgs e) => null;
+    public static ToolbarButtonAction? LookupAction(string character) => null;
+}
+public static class KeyboardShortcutMatcher
+{
+    public static Key EventKey(KeyEventArgs e) => e.Key;
+    public static ModifierKeys Modifiers(KeyEventArgs e) => e.KeyboardDevice.Modifiers;
+    public static IReadOnlyList<string> ToolCharacters(KeyEventArgs e) => [];
+    public static string? SemanticCharacter(KeyEventArgs e) => null;
 }
 public static class EditorCommandShortcutManager
 {
@@ -424,7 +438,7 @@ public sealed class CaptureSound
 }
 public static class ShareService
 {
-    public static Task<bool> ShowShareUI(Window owner, BitmapSource image, string filename) => Task.FromResult(false);
+    public static Task Share(BitmapSource image, IntPtr ownerHwnd) => Task.CompletedTask;
 }
 
 // STUB(editor)
@@ -443,39 +457,54 @@ public static class VisionOCR
 }
 public static class BackgroundRemover
 {
-    public static Task<BitmapSource?> RemoveBackground(BitmapSource image) => Task.FromResult<BitmapSource?>(null);
+    public static Task<BitmapSource?> RemoveBackgroundAsync(BitmapSource image) => Task.FromResult<BitmapSource?>(null);
 }
 public static class TranslationService
 {
-    public static string TargetLanguage => "en";
+    public static string TargetLanguage { get => "en"; set { } }
     public static IReadOnlyList<(string Code, string Name)> AvailableLanguages => [];
 }
-public static class TranslationOverlay
+public static class TranslateOverlay
 {
     public static void Translate(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect, string targetLang,
-        Action<string> onError, Action<List<Annotation>> completion) => completion([]);
+        Action<string> onError, Action<IReadOnlyList<Annotation>> completion) => completion([]);
 }
 public static class AutoRedactor
 {
-    public static IReadOnlyList<(string Key, string Label)> RedactTypes => [];
+    public static IReadOnlyList<(string Key, string Label)> RedactTypeNames => [];
     public static void RedactPII(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect, AnnotationTool redactTool,
-        Color color, BitmapSource? sourceImage, Rect sourceImageBounds, Action<List<Annotation>> completion) => completion([]);
+        Color color, BitmapSource? sourceImage, Rect sourceImageBounds, Action<IReadOnlyList<Annotation>> completion) => completion([]);
     public static void RedactAllText(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect, AnnotationTool redactTool,
-        Color color, BitmapSource? sourceImage, Rect sourceImageBounds, Action<List<Annotation>> completion) => completion([]);
+        Color color, BitmapSource? sourceImage, Rect sourceImageBounds, Action<IReadOnlyList<Annotation>> completion) => completion([]);
     public static void RedactFaces(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect, AnnotationTool redactTool,
-        Color color, BitmapSource? sourceImage, Rect sourceImageBounds, Action<List<Annotation>> completion) => completion([]);
+        Color color, BitmapSource? sourceImage, Rect sourceImageBounds, Action<IReadOnlyList<Annotation>> completion) => completion([]);
     public static void RedactPeople(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect, AnnotationTool redactTool,
-        Color color, BitmapSource? sourceImage, Rect sourceImageBounds, Action<List<Annotation>> completion) => completion([]);
+        Color color, BitmapSource? sourceImage, Rect sourceImageBounds, Action<IReadOnlyList<Annotation>> completion) => completion([]);
 }
 
 // STUB(recording)
-public class WebcamOverlay(ScreenInfo screen) : Window
+public class WebcamOverlay : Window
 {
-    public static IReadOnlyList<(string LocalizedName, string UniqueID)> AvailableCameras => [];
+    public WebcamOverlay(ScreenInfo screen) { }
+    public static Task<IReadOnlyList<Windows.Devices.Enumeration.DeviceInformation>> AvailableCameras() =>
+        Task.FromResult<IReadOnlyList<Windows.Devices.Enumeration.DeviceInformation>>([]);
+    public Action<Exception>? OnPreviewFailure { get; set; }
     public void StartPreview(string? deviceUID) { }
     public void StopPreview() { }
     public void SetDraggable(bool draggable) { }
-    public void PlaceInsideSelection(Rect globalPixelRect, ScreenInfo screen) { }
+    public void Configure(WebcamPosition position, double size, WebcamShape shape, Rect recordingRect, Point? freeCenter = null) { }
+}
+public enum WebcamPosition { BottomRight, BottomLeft, TopRight, TopLeft }
+public enum WebcamShape { Circle, RoundedRect }
+public static class WebcamSizeExtensions
+{
+    public const double MinPoints = 80, MaxPoints = 480;
+    public static double SavedPoints => 120;
+    public static void Save(double points) { }
+}
+public static class WebcamPlacement
+{
+    public static Point? SavedFreeCenter => null;
 }
 
 // STUB(scroll)
@@ -483,6 +512,7 @@ public class ScrollCaptureHUDPanel : Window
 {
     public ScrollCaptureHUDView HudView { get; } = new();
     public void Position(Rect selectionRect, Window overlayWindow) { }
+    public void Position(Rect captureRect, ScreenInfo screen) { }
 }
 public class ScrollCaptureHUDView : FrameworkElement
 {

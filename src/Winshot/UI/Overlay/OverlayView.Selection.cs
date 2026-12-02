@@ -11,6 +11,7 @@ public partial class OverlayView
     public bool AutoQuickSaveMode { get; set; }
     public bool AutoScrollCaptureMode { get; set; }
     public bool AutoConfirmMode { get; set; }
+    public bool IsAutoConfirmingSelection { get; private set; }
     public double? LockedAspect { get; set; }
     public bool KeepRatioForNextCaptures
     {
@@ -29,6 +30,8 @@ public partial class OverlayView
     private Point lastSelectionPointer;
     private bool isAnchoredSelecting;
     private bool spaceRepositioning;
+    private Rect spaceResizeRect;
+    private Point spaceResizeAnchor;
     private Rect selectionBeforeDrag;
     private ResizeHandle resizeHandle;
     private bool resizingRemote;
@@ -100,10 +103,12 @@ public partial class OverlayView
     {
         double dx = end.X - start.X, dy = end.Y - start.Y;
         double width = Math.Max(1, Math.Abs(dx)), height = Math.Max(1, Math.Abs(dy));
-        if (aspect is > 0)
+        if (aspect is > 0 && double.IsFinite(aspect.Value))
         {
-            width = Math.Max(1, Math.Min(Math.Abs(dx), height * aspect.Value));
-            height = Math.Max(1, width / aspect.Value);
+            if (Math.Abs(dx) / height > aspect.Value)
+                width = Math.Max(1, Math.Abs(dy) * aspect.Value);
+            else
+                height = Math.Max(1, Math.Abs(dx) / aspect.Value);
         }
         else if (square)
         {
@@ -199,7 +204,15 @@ public partial class OverlayView
         if (AutoConfirmMode)
         {
             AutoConfirmMode = false;
-            OverlayDelegate?.OverlayViewDidConfirm();
+            IsAutoConfirmingSelection = true;
+            try
+            {
+                OverlayDelegate?.OverlayViewDidConfirm();
+            }
+            finally
+            {
+                IsAutoConfirmingSelection = false;
+            }
         }
     }
 
@@ -328,10 +341,10 @@ public partial class OverlayView
 
     private void ResizeSelection(Point point, ModifierKeys modifiers)
     {
-        if (resizeHandle == ResizeHandle.Move)
+        if (resizeHandle == ResizeHandle.Move || spaceRepositioning && !resizingRemote)
         {
-            var moved = selectionBeforeDrag;
-            moved.Offset(point - selectionStart);
+            var moved = spaceRepositioning ? spaceResizeRect : selectionBeforeDrag;
+            moved.Offset(point - (spaceRepositioning ? spaceResizeAnchor : selectionStart));
             ChangeSelection(BoundarySnappedMovedRect(moved, modifiers));
             return;
         }
@@ -351,7 +364,12 @@ public partial class OverlayView
 
         var rect = ResizeRect(selectionBeforeDrag, resizeHandle, target, aspect, 10);
         if (resizingRemote)
+        {
+            RemoteSelectionFullRect = rect;
+            RemoteSelectionRect = Rect.Intersect(rect, Bounds);
+            DrawChrome();
             OverlayDelegate?.OverlayViewRemoteSelectionDidChange(rect);
+        }
         else
             ChangeSelection(rect);
     }
@@ -381,6 +399,9 @@ public partial class OverlayView
                 width = Math.Max(minimumSize, height) * ratio;
             else
                 height = Math.Max(minimumSize, width) / ratio;
+            double constraint = Math.Max(1, Math.Max(minimumSize / width, minimumSize / height));
+            width *= constraint;
+            height *= constraint;
 
             if (IsLeft(handle))
                 left = right - width;

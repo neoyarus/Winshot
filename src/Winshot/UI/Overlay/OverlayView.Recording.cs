@@ -62,7 +62,9 @@ public partial class OverlayView
         if (panel == null)
             return;
         panel.HudView.Update(ScrollCaptureStripCount, ScrollCapturePixelSize, CaptureRenderScale, ScrollCaptureMaxHeight, ScrollCaptureAutoScrolling);
-        if (Window.GetWindow(this) is { } window)
+        if (CaptureScreen is { } screen)
+            panel.Position(screen.LocalToGlobalPixel(SelectionRect), screen);
+        else if (Window.GetWindow(this) is { IsVisible: true } window)
             panel.Position(SelectionRect, window);
     }
 
@@ -189,7 +191,7 @@ public partial class OverlayView
         UpdateWebcamSetupPreview();
     }
 
-    private void ShowWebcamDeviceMenu(FrameworkElement anchor)
+    private async void ShowWebcamDeviceMenu(FrameworkElement anchor)
     {
         bool enabled = Defaults.Bool("recordWebcam");
         var selected = Defaults.String("selectedCameraDeviceUID");
@@ -203,19 +205,28 @@ public partial class OverlayView
             }) { IsChecked = !enabled },
             NativeMenuItem.Separator()
         };
-        foreach (var camera in WebcamOverlay.AvailableCameras)
+        try
         {
-            items.Add(new NativeMenuItem(camera.LocalizedName, () =>
+            var cameras = await WebcamOverlay.AvailableCameras();
+            foreach (var camera in cameras)
             {
-                Defaults.Set("selectedCameraDeviceUID", camera.UniqueID);
-                Defaults.Set("recordWebcam", true);
-                DismissWebcamPreview();
-                UpdateWebcamSetupPreview();
-                RebuildToolbarLayout();
-            }) { IsChecked = enabled && selected == camera.UniqueID });
-            selected ??= camera.UniqueID;
+                selected ??= camera.Id;
+                items.Add(new NativeMenuItem(camera.Name, () =>
+                {
+                    Defaults.Set("selectedCameraDeviceUID", camera.Id);
+                    Defaults.Set("recordWebcam", true);
+                    DismissWebcamPreview();
+                    UpdateWebcamSetupPreview();
+                    RebuildToolbarLayout();
+                }) { IsChecked = enabled && selected == camera.Id });
+            }
         }
-        ShowNativeMenu(anchor, items);
+        catch (Exception ex)
+        {
+            Log.Warn($"Camera enumeration failed: {ex.Message}");
+        }
+        if (IsRecording && IsVisible)
+            ShowNativeMenu(anchor, items);
     }
 
     public void UpdateWebcamSetupPreview()
@@ -231,13 +242,27 @@ public partial class OverlayView
             if (webcamSetupPreview == null)
             {
                 var preview = new WebcamOverlay(screen);
+                preview.OnPreviewFailure = ex =>
+                {
+                    if (!ReferenceEquals(preview, webcamSetupPreview))
+                        return;
+                    DismissWebcamPreview();
+                    Log.Warn($"Webcam preview unavailable: {ex.Message}");
+                };
                 preview.StartPreview(Defaults.String("selectedCameraDeviceUID"));
                 preview.SetDraggable(true);
                 webcamSetupPreview = preview;
                 preview.Show();
                 preview.ExcludeFromCapture();
             }
-            webcamSetupPreview.PlaceInsideSelection(screen.LocalToGlobalPixel(SelectionRect), screen);
+            var position = Defaults.String("webcamPosition") switch
+            {
+                "bottomLeft" => WebcamPosition.BottomLeft, "topLeft" => WebcamPosition.TopLeft,
+                "topRight" => WebcamPosition.TopRight, _ => WebcamPosition.BottomRight
+            };
+            var shape = Defaults.String("webcamShape") == "roundedRect" ? WebcamShape.RoundedRect : WebcamShape.Circle;
+            webcamSetupPreview.Configure(position, WebcamSizeExtensions.SavedPoints, shape, screen.LocalToGlobalPixel(SelectionRect),
+                WebcamPlacement.SavedFreeCenter);
         }
         catch (Exception ex)
         {
@@ -293,16 +318,19 @@ public partial class OverlayView
                 Defaults.Set("webcamPosition", positions[i]);
                 UpdateWebcamSetupPreview();
             }));
-            var size = new Slider { Minimum = 60, Maximum = 300, Value = Defaults.Double("webcamSize", 160) };
+            var size = new Slider
+            {
+                Minimum = WebcamSizeExtensions.MinPoints, Maximum = WebcamSizeExtensions.MaxPoints, Value = WebcamSizeExtensions.SavedPoints
+            };
             size.ValueChanged += (_, e) =>
             {
-                Defaults.Set("webcamSize", e.NewValue);
+                WebcamSizeExtensions.Save(e.NewValue);
                 UpdateWebcamSetupPreview();
             };
             AddRow(L("Cam size:"), size);
-            AddRow(L("Cam shape:"), Picker(["●", "▢"], Defaults.String("webcamShape") == "square" ? 1 : 0, i =>
+            AddRow(L("Cam shape:"), Picker(["●", "▢"], Defaults.String("webcamShape") == "roundedRect" ? 1 : 0, i =>
             {
-                Defaults.Set("webcamShape", i == 0 ? "circle" : "square");
+                Defaults.Set("webcamShape", i == 0 ? "circle" : "roundedRect");
                 UpdateWebcamSetupPreview();
             }));
         }

@@ -163,6 +163,7 @@ public partial class OverlayView
         BeautifyBackgroundBlur = Defaults.Double("beautifyBgBlur");
         BeautifyBackgroundEnabled = Defaults.Bool("beautifyBackgroundEnabled", true);
         CustomBeautifyBackground = null;
+        customBeautifyBackgroundPng = null;
         EffectsPreset = ReadEnum("effectsPreset", ImageEffectPreset.None);
         EffectsBrightness = (float)Defaults.Double("effectsBrightness");
         EffectsContrast = (float)Defaults.Double("effectsContrast", 1);
@@ -267,7 +268,7 @@ public partial class OverlayView
 
     public void RefreshToolOptionsAfterMeasureScaleChange() => RebuildToolbarLayout();
 
-    public void BeginMeasureScale(FrameworkElement? anchorView) => ShowMeasureScalePopover(SelectedMeasureAnnotation, anchorView);
+    public void BeginMeasureScale(FrameworkElement? anchorView = null) => ShowMeasureScalePopover(SelectedMeasureAnnotation, anchorView);
 
     public void StartDrawingMeasureReference()
     {

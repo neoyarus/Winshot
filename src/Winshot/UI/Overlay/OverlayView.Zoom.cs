@@ -71,7 +71,8 @@ public partial class OverlayView
     private void DrawZoomedBackground()
     {
         using var dc = visuals.ZoomedScreenshot.RenderOpen();
-        if (EffectiveZoom == 1 && canvasTransform.Matrix.IsIdentity || IsScrollCapturing || !HasArea(CaptureDrawRect)
+        if (EffectiveZoom == 1 && canvasTransform.Matrix.IsIdentity && CachedEffectsScreenshot == null
+            || IsScrollCapturing || !HasArea(CaptureDrawRect)
             || (CachedEffectsScreenshot ?? ScreenshotImage) is not { } image)
             return;
 

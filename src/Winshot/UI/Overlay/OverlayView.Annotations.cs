@@ -15,6 +15,7 @@ public partial class OverlayView : AnnotationCanvas
     private int waypointIndex = -1;
     private bool rotatingAnnotation;
     private bool movingLoupeSource;
+    private bool resizingLoupeSource;
     private bool didMoveAnnotation;
     private Point? lassoStart;
     private Rect lassoRect;
@@ -29,9 +30,18 @@ public partial class OverlayView : AnnotationCanvas
     private bool selectingText;
     private readonly ColorWheelRenderer colorWheel = new();
     private static readonly Pen AnnotationControlPen = MakePen(Colors.White.WithAlpha(.4), 1);
-    private static readonly Brush DeleteBrush = MacColors.SystemRed.ToBrush();
-    private static readonly Brush MarkerPreviewBrush = Colors.White.WithAlpha(.45).ToBrush();
-    private static readonly Pen PreviewOutline = MakePen(Colors.Black.WithAlpha(.45), 1);
+    private static readonly Brush ControlButtonBrush = ColorExtensions.White(.12, .94).ToBrush();
+    private static readonly Pen DeleteBorder = MakePen(ColorExtensions.RGBA(.9, .3, .3, .9), 1.5);
+    private static readonly Brush DeleteIconBrush = ColorExtensions.RGBA(1, .4, .4, 1).ToBrush();
+    private static readonly Pen BatchDeleteBorder = MakePen(Colors.White.WithAlpha(.08), .5);
+    private FormattedText? batchDeleteLabel;
+    private int batchDeleteCount;
+    private static readonly Pen PencilPreviewBorder = MakePen(Colors.White.WithAlpha(.6), 1);
+    private static readonly Pen PencilPreviewInset = MakePen(Colors.Black.WithAlpha(.3), .5);
+    private Brush pencilPreviewBrush = Brushes.Transparent;
+    private Brush markerPreviewBrush = Brushes.Transparent;
+    private Pen markerPreviewBorder = WhitePen;
+    private (Color Color, double Opacity, bool Smart) cursorPreviewStyle;
 
     private Dictionary<AnnotationTool, AnnotationToolHandler>? toolHandlers;
     private Dictionary<AnnotationTool, AnnotationToolHandler> ToolHandlers => toolHandlers ??=
@@ -57,7 +67,7 @@ public partial class OverlayView : AnnotationCanvas
         selectedAnnotations.AddRange(list);
         if (SelectedAnnotation is { } item)
         {
-            toolOptionsRow.RebuildForAnnotation(item);
+            toolOptionsRow.Rebuild(item);
             if (item.Tool == AnnotationTool.Text)
                 TextEditor.RestoreState(item);
         }
@@ -199,10 +209,12 @@ public partial class OverlayView : AnnotationCanvas
             return;
         didMoveAnnotation = true;
         if (SelectedAnnotation is { } selected && (waypointIndex >= 0 || annotationHandle != ResizeHandle.None
-            || rotatingAnnotation || movingLoupeSource))
+            || rotatingAnnotation || movingLoupeSource || waypointIndex == -2))
         {
             var before = snapshots[0].Snapshot;
             selected.CopyProperties(before);
+            selected.SourceImage = CaptureSourceImage ?? ScreenshotImage;
+            selected.SourceImageBounds = CaptureDrawRect;
             if (rotatingAnnotation)
             {
                 Point center = Center(before.BoundingRect);
@@ -215,9 +227,24 @@ public partial class OverlayView : AnnotationCanvas
             }
             else if (movingLoupeSource && before.LoupeSourceRect is { } source)
             {
-                source.Offset(delta);
+                if (resizingLoupeSource)
+                {
+                    var distance = (point - Center(source)).Length;
+                    selected.LoupeMagnification = Math.Clamp(before.LoupeLensSquareRect.Width / Math.Max(2, distance * 2), 1.1, 6);
+                    selected.SyncLoupeSourceToMagnification();
+                    source = selected.LoupeSourceRect ?? source;
+                    source.Offset(Center(before.LoupeSourceRect.Value) - Center(source));
+                }
+                else
+                {
+                    source.Offset(delta);
+                }
                 selected.LoupeSourceRect = source;
                 selected.BakeLoupe();
+            }
+            else if (waypointIndex == -2)
+            {
+                selected.ControlPoint = point;
             }
             else if (waypointIndex >= 0)
             {
@@ -234,6 +261,8 @@ public partial class OverlayView : AnnotationCanvas
             else
             {
                 var original = before.BoundingRect;
+                if (before.SupportsRotation && before.Rotation != 0)
+                    delta = Rotate(delta, -before.Rotation);
                 var target = HandlePoint(annotationHandle, original) + delta;
                 var resize = ResizeRect(original, annotationHandle, target,
                     modifiers.HasFlag(ModifierKeys.Shift) ? original.Width / Math.Max(1, original.Height) : null, 1);
@@ -291,7 +320,7 @@ public partial class OverlayView : AnnotationCanvas
     {
         var snapshots = manipulationSnapshots;
         manipulationSnapshots = null;
-        rotatingAnnotation = movingLoupeSource = false;
+        rotatingAnnotation = movingLoupeSource = resizingLoupeSource = false;
         waypointIndex = -1;
         annotationHandle = ResizeHandle.None;
         SnapGuideX = SnapGuideY = null;
@@ -337,46 +366,124 @@ public partial class OverlayView : AnnotationCanvas
 
         foreach (var annotation in selectedAnnotations)
         {
-            var box = ToViewRect(annotation.BoundingRect);
-            if (!box.IsEmpty)
-                dc.DrawRectangle(null, AnnotationControlPen, box);
+            var box = AnnotationControlBox(annotation);
+            if (!box.IsEmpty && !HasWaypoints(annotation))
+            {
+                dc.PushTransform(new RotateTransform(annotation.Rotation * 180 / Math.PI, Center(box).X, Center(box).Y));
+                dc.DrawRectangle(null, annotationAccentPen, box);
+                dc.Pop();
+            }
         }
 
         if (SelectedAnnotation is { } item)
         {
-            var box = ToViewRect(item.BoundingRect);
+            var box = AnnotationControlBox(item);
             if (HasWaypoints(item))
             {
-                foreach (var waypoint in item.Waypoints)
-                    DrawControlHandle(dc, CanvasToView(waypoint));
+                var waypoints = item.Waypoints;
+                for (int i = 0; i < waypoints.Count; i++)
+                {
+                    if (item.Tool != AnnotationTool.Number || i != 0)
+                        DrawControlHandle(dc, CanvasToView(WaypointPosition(item, i)), i == 0 || i == waypoints.Count - 1 ? 5 : 4,
+                            fill: accentBrush, border: WhitePen);
+                }
+                if (item.Tool is AnnotationTool.Line or AnnotationTool.Arrow && waypoints.Count == 2)
+                    DrawControlHandle(dc, CanvasToView(BendPoint(item)), 4, fill: accentBrush, border: WhitePen);
             }
             else if (HasArea(box))
             {
-                foreach (var handle in Handles)
-                    DrawControlHandle(dc, HandlePoint(handle, box));
+                if (item.Tool is not (AnnotationTool.Pencil or AnnotationTool.Marker))
+                {
+                    foreach (var handle in Handles)
+                        DrawControlHandle(dc, RotatedHandle(item, HandlePoint(handle, box), box), 4, Brushes.White, annotationAccentPen);
+                }
 
                 if (item.SupportsRotation)
                 {
-                    var top = HandlePoint(ResizeHandle.Top, box);
-                    var knob = top - new Vector(0, 22);
-                    dc.DrawLine(WhitePen, top, knob);
-                    DrawControlHandle(dc, knob);
+                    var top = RotatedHandle(item, HandlePoint(ResizeHandle.Top, box), box);
+                    var knob = RotationKnob(item, box);
+                    dc.DrawLine(AnnotationControlPen, top, knob);
+                    DrawControlButton(dc, knob, "arrow.triangle.2.circlepath", Brushes.White, annotationAccentPen);
                 }
             }
 
             if (item.Tool == AnnotationTool.Loupe && item.LoupeSourceRect is { } source)
-                dc.DrawRectangle(null, WhitePen, ToViewRect(source));
+            {
+                var src = ToViewRect(source);
+                dc.DrawEllipse(null, WhitePen, Center(src), src.Width / 2, src.Height / 2);
+                DrawControlHandle(dc, LoupeSourceHandle(item, src), 6, Brushes.White, annotationAccentPen);
+            }
+            if (item.Tool == AnnotationTool.Text && TextEditButton(item) is { } editPoint)
+                DrawControlButton(dc, editPoint, "pencil", Brushes.White, annotationAccentPen);
         }
 
         if (AnnotationDeleteRect() is { } delete)
         {
-            dc.DrawEllipse(DeleteBrush, WhitePen, Center(delete), delete.Width / 2, delete.Height / 2);
-            delete.Inflate(-6, -6);
-            SymbolIcons.Draw(dc, "xmark", delete, Brushes.White);
+            if (selectedAnnotations.Count > 1)
+            {
+                dc.DrawRoundedRectangle(ControlButtonBrush, BatchDeleteBorder, delete, 14, 14);
+                SymbolIcons.Draw(dc, "trash", new Rect(delete.Left + 12, delete.Top + 7.5, 13, 13), DeleteIconBrush);
+                if (batchDeleteLabel != null)
+                    dc.DrawText(batchDeleteLabel, new Point(delete.Left + 30, Center(delete).Y - batchDeleteLabel.Height / 2));
+            }
+            else
+            {
+                DrawControlButton(dc, Center(delete), "xmark", DeleteIconBrush, DeleteBorder);
+            }
         }
     }
 
-    private void DrawControlHandle(DrawingContext dc, Point center) => dc.DrawEllipse(accentBrush, WhitePen, center, 5, 5);
+    private static void DrawControlHandle(DrawingContext dc, Point center, double radius, Brush fill, Pen border) =>
+        dc.DrawEllipse(fill, border, center, radius - .5, radius - .5);
+
+    private static void DrawControlButton(DrawingContext dc, Point center, string symbol, Brush icon, Pen border)
+    {
+        dc.DrawEllipse(ControlButtonBrush, border, center, 10.25, 10.25);
+        SymbolIcons.Draw(dc, symbol, new Rect(center.X - 4.5, center.Y - 4.5, 9, 9), icon);
+    }
+
+    private Rect AnnotationControlBox(Annotation item)
+    {
+        var box = ToViewRect(item.BoundingRect);
+        if (!box.IsEmpty)
+            box.Inflate(4, 4);
+        return box;
+    }
+
+    private static Point RotatedHandle(Annotation item, Point point, Rect box) =>
+        item.SupportsRotation && item.Rotation != 0 ? Center(box) + Rotate(point - Center(box), item.Rotation) : point;
+
+    private static Point RotationKnob(Annotation item, Rect box) =>
+        RotatedHandle(item, HandlePoint(ResizeHandle.Top, box) - new Vector(0, 20), box);
+
+    private static Vector Rotate(Vector vector, double radians) =>
+        new(vector.X * Math.Cos(radians) - vector.Y * Math.Sin(radians),
+            vector.X * Math.Sin(radians) + vector.Y * Math.Cos(radians));
+
+    private static Point BendPoint(Annotation item) => item.ControlPoint ?? item.StartPoint + (item.EndPoint - item.StartPoint) / 2;
+
+    private static Point WaypointPosition(Annotation item, int i)
+    {
+        if (item.Tool == AnnotationTool.Number && i == 1 && (item.EndPoint - item.StartPoint).Length <= 4)
+            return item.StartPoint + new Vector(1, 1) / Math.Sqrt(2) * (16 + item.StrokeWidth * 3);
+        return item.Waypoints[i];
+    }
+
+    private Point LoupeSourceHandle(Annotation item, Rect source)
+    {
+        var center = Center(source);
+        var direction = Center(ToViewRect(item.LoupeLensSquareRect)) - center;
+        if (direction.LengthSquared < 1e-6)
+            direction = new Vector(1, 0);
+        direction.Normalize();
+        return center + direction * Math.Min(source.Width, source.Height) / 2;
+    }
+
+    private Point? TextEditButton(Annotation item)
+    {
+        var box = AnnotationControlBox(item);
+        return box.IsEmpty ? null : new Point(box.Right + 17, box.Top + 37);
+    }
 
     private Rect? AnnotationDeleteRect()
     {
@@ -384,8 +491,19 @@ public partial class OverlayView : AnnotationCanvas
             return null;
         Rect union = Rect.Empty;
         foreach (var annotation in selectedAnnotations)
-            union.Union(ToViewRect(annotation.BoundingRect));
-        return union.IsEmpty ? null : new Rect(union.Right + 6, union.Top, 22, 22);
+            union.Union(AnnotationControlBox(annotation));
+        if (union.IsEmpty)
+            return null;
+        if (selectedAnnotations.Count == 1)
+            return new Rect(union.Right + 6, union.Top, 22, 22);
+        if (batchDeleteCount != selectedAnnotations.Count || batchDeleteLabel == null)
+        {
+            batchDeleteCount = selectedAnnotations.Count;
+            batchDeleteLabel = UIFonts.Text($"{L("Delete")} {batchDeleteCount}", 13, Colors.White, 500,
+                pixelsPerDip: VisualTreeHelper.GetDpi(this).PixelsPerDip);
+        }
+        double width = 42 + batchDeleteLabel.Width;
+        return new Rect(Center(union).X - width / 2, union.Bottom + 8, width, 28);
     }
 
     private bool HitAnnotationControls(Point viewPoint, bool begin)
@@ -399,26 +517,48 @@ public partial class OverlayView : AnnotationCanvas
         if (SelectedAnnotation is not { } annotation)
             return false;
         Point canvasPoint = ViewToCanvas(viewPoint);
-        var box = ToViewRect(annotation.BoundingRect);
-        if (annotation.Tool == AnnotationTool.Loupe && annotation.LoupeSourceRect is { } source && source.Contains(canvasPoint))
+        var box = AnnotationControlBox(annotation);
+        if (annotation.Tool == AnnotationTool.Text && TextEditButton(annotation) is { } edit
+            && (edit - viewPoint).LengthSquared <= 121)
         {
             if (begin)
-            {
-                movingLoupeSource = true;
-                BeginAnnotationManipulation(canvasPoint);
-            }
+                EditTextAnnotation(annotation);
             return true;
+        }
+        if (annotation.Tool == AnnotationTool.Loupe && annotation.LoupeSourceRect is { } source)
+        {
+            bool resize = (LoupeSourceHandle(annotation, ToViewRect(source)) - viewPoint).LengthSquared <= 64;
+            if (resize || source.Contains(canvasPoint))
+            {
+                if (begin)
+                {
+                    movingLoupeSource = true;
+                    resizingLoupeSource = resize;
+                    BeginAnnotationManipulation(canvasPoint);
+                }
+                return true;
+            }
         }
         if (HasWaypoints(annotation))
         {
             var points = annotation.Waypoints;
             for (int i = 0; i < points.Count; i++)
             {
-                if ((CanvasToView(points[i]) - viewPoint).LengthSquared > 49)
+                if ((CanvasToView(WaypointPosition(annotation, i)) - viewPoint).LengthSquared > 49)
                     continue;
                 if (begin)
                 {
                     waypointIndex = i;
+                    BeginAnnotationManipulation(canvasPoint);
+                }
+                return true;
+            }
+            if (annotation.Tool is AnnotationTool.Line or AnnotationTool.Arrow && points.Count == 2
+                && (CanvasToView(BendPoint(annotation)) - viewPoint).LengthSquared <= 36)
+            {
+                if (begin)
+                {
+                    waypointIndex = -2;
                     BeginAnnotationManipulation(canvasPoint);
                 }
                 return true;
@@ -428,8 +568,18 @@ public partial class OverlayView : AnnotationCanvas
 
         if (!HasArea(box))
             return false;
-        var handle = HitTestHandle(viewPoint, box);
-        bool rotate = annotation.SupportsRotation && (HandlePoint(ResizeHandle.Top, box) - new Vector(0, 22) - viewPoint).LengthSquared <= 49;
+        var handle = ResizeHandle.None;
+        if (annotation.Tool is not (AnnotationTool.Pencil or AnnotationTool.Marker))
+        {
+            foreach (var side in Handles)
+            {
+                if ((RotatedHandle(annotation, HandlePoint(side, box), box) - viewPoint).LengthSquared > 36)
+                    continue;
+                handle = side;
+                break;
+            }
+        }
+        bool rotate = annotation.SupportsRotation && (RotationKnob(annotation, box) - viewPoint).LengthSquared <= 121;
         if (!rotate && handle == ResizeHandle.None)
             return false;
         if (begin)
@@ -620,18 +770,17 @@ public partial class OverlayView : AnnotationCanvas
         }
     }
 
-    private void ShowTextField(Point point, string? text = null, Rect existingFrame = default)
+    private void ShowTextField(Point point, Rect existingFrame = default)
     {
-        TextEditor.Show(this, point, CurrentColor, text, existingFrame, this);
+        TextEditor.Show(this, point, CurrentColor, null, existingFrame, this);
         RebuildToolbarLayout();
     }
 
     private void EditTextAnnotation(Annotation annotation)
     {
         CommitTextFieldIfNeeded();
-        TextEditor.RestoreState(annotation);
-        TextEditor.EditingAnnotation = annotation;
-        ShowTextField(annotation.StartPoint, annotation.Text, annotation.TextDrawRect);
+        TextEditor.Edit(this, annotation, this);
+        RebuildToolbarLayout();
     }
 
     public void CommitTextFieldIfNeeded()
@@ -657,8 +806,29 @@ public partial class OverlayView : AnnotationCanvas
 
         switch (CurrentTool)
         {
+            case AnnotationTool.Pencil:
+                UpdateCursorPreviewStyle();
+                double pencilRadius = Math.Max(CurrentStrokeWidth / 2, 2);
+                dc.DrawEllipse(pencilPreviewBrush, null, point, pencilRadius, pencilRadius);
+                dc.DrawEllipse(null, PencilPreviewBorder, point, pencilRadius + .5, pencilRadius + .5);
+                dc.DrawEllipse(null, PencilPreviewInset, point, pencilRadius - .5, pencilRadius - .5);
+                break;
             case AnnotationTool.Marker:
-                dc.DrawEllipse(MarkerPreviewBrush, PreviewOutline, point, Math.Max(1, CurrentMarkerSize / 2), Math.Max(1, CurrentMarkerSize / 2));
+                UpdateCursorPreviewStyle();
+                double height = Math.Max(1, CurrentMarkerSize * 6);
+                if (SmartMarkerEnabled)
+                {
+                    if (ToolHandlers.GetValueOrDefault(AnnotationTool.Marker) is MarkerToolHandler marker
+                        && marker.TextLineHeight(point, this) is { } detected)
+                        height = detected;
+                    double width = Math.Min(height * .55, 14);
+                    dc.DrawRoundedRectangle(markerPreviewBrush, markerPreviewBorder,
+                        new Rect(point.X - width / 2, point.Y - height / 2, width, height), width / 2, width / 2);
+                }
+                else
+                {
+                    dc.DrawEllipse(markerPreviewBrush, markerPreviewBorder, point, height / 2, height / 2);
+                }
                 break;
             case AnnotationTool.Stamp when CurrentStampImage is { } stamp:
                 dc.PushOpacity(.5);
@@ -668,13 +838,21 @@ public partial class OverlayView : AnnotationCanvas
             case AnnotationTool.Loupe:
                 loupePreview?.Draw(dc);
                 break;
-            case AnnotationTool.ColorSampler:
-                DrawColorSampler(dc, point);
-                break;
         }
 
         if (selectionDragCropStart != null && HasArea(cropPreviewRect))
             dc.DrawRectangle(null, WhitePen, ToCanvasRect(cropPreviewRect));
+    }
+
+    private void UpdateCursorPreviewStyle()
+    {
+        var style = (CurrentColor, CurrentColorOpacity, SmartMarkerEnabled);
+        if (cursorPreviewStyle == style)
+            return;
+        cursorPreviewStyle = style;
+        pencilPreviewBrush = OpacityAppliedColor(AnnotationTool.Pencil).ToBrush();
+        markerPreviewBrush = CurrentColor.WithAlpha(SmartMarkerEnabled ? .45 : .35).ToBrush();
+        markerPreviewBorder = MakePen(CurrentColor.WithAlpha(SmartMarkerEnabled ? .8 : .7), 1);
     }
 
     private void UpdateToolPreview(Point viewPoint)
@@ -743,9 +921,9 @@ public partial class OverlayView : AnnotationCanvas
         const int cell = 8;
         const int size = (2 * radius + 1) * cell;
         var start = point + new Vector(18, 18);
-        if (start.X + size > SelectionRect.Right)
+        if (start.X + size > CaptureDrawRect.Right)
             start.X = point.X - size - 18;
-        if (start.Y + size + 24 > SelectionRect.Bottom)
+        if (start.Y + size + 24 > CaptureDrawRect.Bottom)
             start.Y = point.Y - size - 36;
         var frame = new Rect(start.X, start.Y, size, size + 20);
         dc.DrawRoundedRectangle(helperPillBrush, WhitePen, frame, 4, 4);

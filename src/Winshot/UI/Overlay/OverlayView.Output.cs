@@ -2,11 +2,24 @@ namespace Winshot;
 
 public partial class OverlayView
 {
-    public BitmapSource? CachedCompositedImage { get; set; }
+    private BitmapSource? cachedCompositedImage;
+    public BitmapSource? CachedCompositedImage
+    {
+        get => cachedCompositedImage;
+        set
+        {
+            if (ReferenceEquals(cachedCompositedImage, value))
+                return;
+            cachedCompositedImage = value;
+            if (IsEditorMode)
+                InvalidateVisual();
+        }
+    }
     public BitmapSource? CachedEffectsScreenshot { get; set; }
     public BitmapSource? AnnotationLayerCache { get; private set; }
     private BitmapSource? cachedBeautifyPreview;
     private Rect cachedBeautifySelection;
+    private Size cachedBeautifyInputSize;
     private BeautifyConfig? cachedBeautifyConfig;
     private bool beautifyRenderPending;
     private int beautifyGeneration;
@@ -75,9 +88,9 @@ public partial class OverlayView
     public BitmapSource? CaptureSelectedRegion() => RenderCapture(PixelSnappedSelectionRect, includeAnnotations: true);
     public BitmapSource? CaptureSelectedRegionRaw() => RenderCapture(PixelSnappedSelectionRect, includeAnnotations: false);
 
-    private BitmapSource? RenderCapture(Rect region, bool includeAnnotations)
+    private BitmapSource? RenderCapture(Rect region, bool includeAnnotations, BitmapSource? source = null)
     {
-        if (!HasArea(region) || !HasArea(CaptureDrawRect) || (CaptureSourceImage ?? ScreenshotImage) is not { } screenshot)
+        if (!HasArea(region) || !HasArea(CaptureDrawRect) || (source ?? CaptureSourceImage ?? ScreenshotImage) is not { } screenshot)
             return null;
 
         var drawRect = CaptureDrawRect;
@@ -134,9 +147,40 @@ public partial class OverlayView
         BeautifyBackgroundEnabled = BeautifyBackgroundEnabled,
         BeautifyBackgroundBlur = BeautifyBackgroundBlur,
         BeautifyIsWindowSnap = SelectionIsWindowSnap,
-        CustomBeautifyBackgroundPNG = BeautifyStyleIndex == -1 ? Defaults.Data("beautifyCustomBgImageData") : null,
+        CustomBeautifyBackgroundPNG = BeautifyStyleIndex == -1 ? customBeautifyBackgroundPng : null,
         MeasureCalibration = MeasureCalibration
     };
+
+    public void ApplyCaptureEditState(CaptureEditState state)
+    {
+        var effects = state.EffectsConfig;
+        EffectsPreset = effects.Preset;
+        EffectsBrightness = effects.Brightness;
+        EffectsContrast = effects.Contrast;
+        EffectsSaturation = effects.Saturation;
+        EffectsSharpness = effects.Sharpness;
+        var beautify = state.BeautifyConfig();
+        BeautifyEnabled = state.BeautifyEnabled;
+        BeautifyMode = beautify.Mode;
+        BeautifyStyleIndex = beautify.StyleIndex;
+        BeautifyPadding = beautify.Padding;
+        BeautifyCornerRadius = beautify.CornerRadius;
+        BeautifyShadowRadius = beautify.ShadowRadius;
+        BeautifyBackgroundEnabled = beautify.BackgroundEnabled;
+        BeautifyBackgroundBlur = beautify.BackgroundBlur;
+        SelectionIsWindowSnap = beautify.IsWindowSnap;
+        CustomBeautifyBackground = beautify.CustomBackgroundImage;
+        customBeautifyBackgroundPng = state.CustomBeautifyBackgroundPNG;
+        MeasureCalibration = state.MeasureCalibration;
+        foreach (var annotation in Annotations)
+        {
+            if (annotation.Tool == AnnotationTool.Measure)
+                annotation.MeasureCalibration = MeasureCalibration;
+        }
+        InvalidateBeautifyPreview();
+        RefreshEffectsPreview();
+        RefreshAnnotations(rebuildToolbar: true);
+    }
 
     public BitmapSource CompositeSnappedWindow(BitmapSource image)
     {
@@ -155,8 +199,8 @@ public partial class OverlayView
 
     public BitmapSource? ProcessedSelectedRegion()
     {
-        var image = BeautifyEnabled && SelectionIsWindowSnap && Annotations.Count == 0
-            ? SnappedWindowImage ?? CaptureSelectedRegion() : CaptureSelectedRegion();
+        var image = BeautifyEnabled && SelectionIsWindowSnap && SnappedWindowImage is { } snapped
+            ? CompositeSnappedWindow(snapped) : CaptureSelectedRegion();
         if (image == null)
             return null;
         image = EffectsProcessedScreenshot(image);
@@ -172,7 +216,7 @@ public partial class OverlayView
         var config = BeautifyConfig;
         if (cachedBeautifyPreview != null && cachedBeautifySelection == SelectionRect && Equals(cachedBeautifyConfig, config))
         {
-            var content = BeautifyRenderer.ContentRect(BitmapUtil.PointSize(CaptureSelectedRegionRaw() ?? cachedBeautifyPreview), config);
+            var content = BeautifyRenderer.ContentRect(cachedBeautifyInputSize, config);
             var size = BitmapUtil.PointSize(cachedBeautifyPreview);
             dc.DrawImage(cachedBeautifyPreview, new Rect(new Point(SelectionRect.X - content.X, SelectionRect.Y - content.Y), size));
         }
@@ -190,27 +234,40 @@ public partial class OverlayView
             return;
         var rect = SelectionRect;
         var config = BeautifyConfig;
-        var image = SelectionIsWindowSnap ? SnappedWindowImage ?? CaptureSelectedRegionRaw() : CaptureSelectedRegionRaw();
+        var image = SelectionIsWindowSnap ? SnappedWindowImage ?? CapturePreviewRegion() : CapturePreviewRegion();
         if (image == null)
             return;
         int generation = ++beautifyGeneration;
+        beautifyRenderPending = true;
         try
         {
-            var result = await Task.Run(() => BeautifyRenderer.Render(image, config));
+            var result = await Task.Run(() => BeautifyRenderer.Render(image, config with { }));
             if (generation != beautifyGeneration || rect != SelectionRect)
                 return;
             cachedBeautifyPreview = result;
             cachedBeautifySelection = rect;
+            cachedBeautifyInputSize = BitmapUtil.PointSize(image);
             cachedBeautifyConfig = config;
-            DrawBeautifyPreview();
         }
         catch (Exception ex)
         {
             Log.Warn($"Beautify preview unavailable: {ex.Message}");
         }
+        finally
+        {
+            beautifyRenderPending = false;
+            if (cachedBeautifyPreview != null || generation != beautifyGeneration || rect != SelectionRect)
+            {
+                DrawBeautifyPreview();
+                DrawChrome();
+            }
+        }
     }
 
-    private void InvalidateBeautifyPreview()
+    private BitmapSource? CapturePreviewRegion() => RenderCapture(PixelSnappedSelectionRect, includeAnnotations: false,
+        source: CachedEffectsScreenshot);
+
+    public void InvalidateBeautifyPreview()
     {
         beautifyGeneration++;
         cachedBeautifyPreview = null;

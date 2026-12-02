@@ -22,12 +22,20 @@ public partial class OverlayView
         if (e.Handled || ReferenceEquals(e.OriginalSource, zoomField) || ForeignTextEditing.IsActive(Window.GetWindow(this)))
             return;
 
-        var key = e.Key == Key.System ? e.SystemKey : e.Key;
-        var modifiers = Keyboard.Modifiers;
+        var key = KeyboardShortcutMatcher.EventKey(e);
+        var modifiers = KeyboardShortcutMatcher.Modifiers(e);
         var command = EditorCommandShortcutManager.ActionFor(e);
         if (TextEditor.IsEditing)
         {
-            if (key == Key.Escape)
+            if (TextEditView is TextBoxBase textBox && command != null)
+            {
+                if (command == EditorCommandShortcutManager.Action.Undo)
+                    textBox.Undo();
+                else
+                    textBox.Redo();
+                e.Handled = true;
+            }
+            else if (key == Key.Escape)
             {
                 CancelTextEditing();
                 Focus();
@@ -42,7 +50,7 @@ public partial class OverlayView
             return;
         }
 
-        if (State == SelectionState.Selected && !IsRecognizingText && !IsScrollCapturing && !IsRecording)
+        if (State == SelectionState.Selected && !IsRecognizingText && !IsScrollCapturing)
         {
             if (command == EditorCommandShortcutManager.Action.Undo)
             {
@@ -56,24 +64,29 @@ public partial class OverlayView
                 e.Handled = true;
                 return;
             }
-            var action = ToolShortcutManager.ActionFor(e);
-            if (action is { } configured && !e.IsRepeat && key != Key.Space)
+            if (!e.IsRepeat && key != Key.Space && (modifiers & ~ModifierKeys.Shift) == 0)
             {
-                if (configured == ToolShortcutManager.Action.MoveSelection && StartKeyboardMoveSelection())
+                var action = KeyboardShortcutMatcher.ToolCharacters(e).Select(ToolShortcutManager.LookupAction)
+                    .FirstOrDefault(action => action != null);
+                if (action == ToolbarButtonAction.MoveSelection && StartKeyboardMoveSelection())
                 {
                     keyboardMoveKey = key;
                     e.Handled = true;
                     return;
                 }
-                if (ToolbarAction(configured) is { } toolbar && (toolbar != ToolbarButtonAction.Detach || ShouldAllowDetach()))
+                if (!IsRecording && action != null && (action != ToolbarButtonAction.Detach || ShouldAllowDetach()))
                 {
-                    HandleToolbarAction(toolbar);
+                    HandleToolbarAction(action);
                     e.Handled = true;
                     return;
                 }
             }
         }
 
+        var semantic = KeyboardShortcutMatcher.SemanticCharacter(e);
+        if (semantic is { Length: 1 } && semantic[0] is >= 'a' and <= 'z'
+            && (modifiers.HasFlag(ModifierKeys.Control) || State == SelectionState.Idle))
+            key = Key.A + (semantic[0] - 'a');
         e.Handled = HandleKeyDown(key, modifiers, e.IsRepeat);
         if (keyboardMove && e.Handled)
             keyboardMoveKey = key;
@@ -138,10 +151,12 @@ public partial class OverlayView
 
         if (key == Key.Space && modifiers == ModifierKeys.None)
         {
-            if (!repeat && (State == SelectionState.Selecting || ActiveAnnotation != null))
+            if (!repeat && (State == SelectionState.Selecting || ActiveAnnotation != null || resizeHandle != ResizeHandle.None && !keyboardMove))
             {
                 spaceRepositioning = true;
                 lastSelectionPointer = ActiveAnnotation == null ? pointer : ViewToCanvas(pointer);
+                spaceResizeRect = SelectionRect;
+                spaceResizeAnchor = pointer;
             }
             else if (!repeat && CanStartKeyboardMoveSelection())
             {
@@ -234,7 +249,7 @@ public partial class OverlayView
     protected override void OnPreviewKeyUp(KeyEventArgs e)
     {
         base.OnPreviewKeyUp(e);
-        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var key = KeyboardShortcutMatcher.EventKey(e);
         if (keyboardMove && key == keyboardMoveKey)
         {
             EndKeyboardMoveSelection();
@@ -243,6 +258,8 @@ public partial class OverlayView
         else if (key == Key.Space && spaceRepositioning)
         {
             spaceRepositioning = false;
+            if (resizeHandle != ResizeHandle.None && !resizingRemote)
+                BeginResize(resizeHandle, pointer);
             boundarySnapGuideX = boundarySnapGuideY = null;
             DrawLive();
             e.Handled = true;
@@ -256,35 +273,4 @@ public partial class OverlayView
         }
     }
 
-    private static ToolbarButtonAction? ToolbarAction(ToolShortcutManager.Action action) => action switch
-    {
-        ToolShortcutManager.Action.Select => new ToolbarButtonAction.Tool(AnnotationTool.Select),
-        ToolShortcutManager.Action.Pencil => new ToolbarButtonAction.Tool(AnnotationTool.Pencil),
-        ToolShortcutManager.Action.Arrow => new ToolbarButtonAction.Tool(AnnotationTool.Arrow),
-        ToolShortcutManager.Action.Line => new ToolbarButtonAction.Tool(AnnotationTool.Line),
-        ToolShortcutManager.Action.Rectangle => new ToolbarButtonAction.Tool(AnnotationTool.Rectangle),
-        ToolShortcutManager.Action.Ellipse => new ToolbarButtonAction.Tool(AnnotationTool.Ellipse),
-        ToolShortcutManager.Action.Marker => new ToolbarButtonAction.Tool(AnnotationTool.Marker),
-        ToolShortcutManager.Action.Text => new ToolbarButtonAction.Tool(AnnotationTool.Text),
-        ToolShortcutManager.Action.Number => new ToolbarButtonAction.Tool(AnnotationTool.Number),
-        ToolShortcutManager.Action.Censor => new ToolbarButtonAction.Tool(AnnotationTool.Pixelate),
-        ToolShortcutManager.Action.Highlight => new ToolbarButtonAction.Tool(AnnotationTool.Highlight),
-        ToolShortcutManager.Action.ColorSampler => new ToolbarButtonAction.Tool(AnnotationTool.ColorSampler),
-        ToolShortcutManager.Action.Stamp => new ToolbarButtonAction.Tool(AnnotationTool.Stamp),
-        ToolShortcutManager.Action.Measure => new ToolbarButtonAction.Tool(AnnotationTool.Measure),
-        ToolShortcutManager.Action.Loupe => ToolbarButtonAction.Loupe,
-        ToolShortcutManager.Action.AdjustSelection => ToolbarButtonAction.AdjustSelection,
-        ToolShortcutManager.Action.OpenInEditor => ToolbarButtonAction.Detach,
-        ToolShortcutManager.Action.Pin => ToolbarButtonAction.Pin,
-        ToolShortcutManager.Action.Upload => ToolbarButtonAction.Upload,
-        ToolShortcutManager.Action.Copy => ToolbarButtonAction.Copy,
-        ToolShortcutManager.Action.Save => ToolbarButtonAction.Save,
-        ToolShortcutManager.Action.OCR => ToolbarButtonAction.Ocr,
-        ToolShortcutManager.Action.ScrollCapture => ToolbarButtonAction.ScrollCapture,
-        ToolShortcutManager.Action.Beautify => ToolbarButtonAction.Beautify,
-        ToolShortcutManager.Action.InvertColors => ToolbarButtonAction.InvertColors,
-        ToolShortcutManager.Action.RemoveBackground => ToolbarButtonAction.RemoveBackground,
-        ToolShortcutManager.Action.Translate => ToolbarButtonAction.Translate,
-        _ => null
-    };
 }

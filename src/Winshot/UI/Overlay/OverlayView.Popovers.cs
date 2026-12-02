@@ -10,8 +10,9 @@ public partial class OverlayView
 
     private int intelligenceGeneration;
     private int effectsGeneration;
-    private List<Color> customColors = Defaults.StringArray("customColors")?
-        .Select(ColorExtensions.FromHex).ToList() ?? [];
+    private byte[]? customBeautifyBackgroundPng;
+    private IReadOnlyList<Color> customColors = Defaults.StringArray("customColors")?
+        .Select(value => ColorExtensions.TryParseHex(value, out var color) ? color : Colors.Transparent).ToList() ?? [];
     private int selectedColorSlot = -1;
 
     private static void ClosePopovers() => PopoverHelper.Dismiss();
@@ -20,11 +21,11 @@ public partial class OverlayView
     {
         if (anchor is { IsVisible: true } && PresentationSource.FromVisual(anchor) != null)
         {
-            PopoverHelper.Show(content, size, new Rect(anchor.RenderSize), anchor, PlacementMode.Bottom);
+            PopoverHelper.Show(content, size, new Rect(anchor.RenderSize), anchor, PopoverHelper.Edge.Bottom);
             return;
         }
         if (PresentationSource.FromVisual(this) != null)
-            PopoverHelper.ShowAtPoint(content, size, Center(HasArea(rect) ? rect : Bounds), this, PlacementMode.Bottom);
+            PopoverHelper.ShowAtPoint(content, size, Center(HasArea(rect) ? rect : Bounds), this, PopoverHelper.Edge.Bottom);
     }
 
     public void ShowColorPickerPopover(ColorPickerTarget target, FrameworkElement? anchorView = null, Rect anchorRect = default)
@@ -137,28 +138,35 @@ public partial class OverlayView
     {
         if (PopoverHelper.ToggleClosedIfOpen())
             return;
-        var picker = new ListPickerView();
-        picker.SetItems(AutoRedactor.RedactTypes.Select(type => new ListPickerView.Item(type.Key,
-            L(type.Label), Defaults.Bool(type.Key, true))).ToList());
+        var types = AutoRedactor.RedactTypeNames;
+        var enabled = new HashSet<string>(Defaults.StringArray("enabledRedactTypes") ?? types.Select(type => type.Key).ToList());
+        var picker = new ListPickerView { Items = Rows() };
         picker.OnSelect = key =>
         {
-            Defaults.Set(key, !Defaults.Bool(key, true));
-            picker.SetItems(AutoRedactor.RedactTypes.Select(type => new ListPickerView.Item(type.Key,
-                L(type.Label), Defaults.Bool(type.Key, true))).ToList());
+            if (!enabled.Add(key))
+                enabled.Remove(key);
+            Defaults.Set("enabledRedactTypes", enabled);
+            picker.Items = Rows();
         };
         ShowPopover(picker, picker.PreferredSize, anchorView, anchorRect);
+
+        List<ListPickerView.Item> Rows() => types.Select(type =>
+            new ListPickerView.Item(type.Key, L(type.Label), enabled.Contains(type.Key))).ToList();
     }
 
     public void ShowTranslatePopover(Rect anchorRect, FrameworkElement? anchorView = null)
     {
         if (PopoverHelper.ToggleClosedIfOpen())
             return;
-        var picker = new ListPickerView();
-        picker.SetItems(TranslationService.AvailableLanguages.Select(item => new ListPickerView.Item(
-            item.Code, L(item.Name), item.Code == TranslationService.TargetLanguage)).ToList());
+        var languages = TranslationService.AvailableLanguages;
+        var picker = new ListPickerView
+        {
+            Items = languages.Select(item => new ListPickerView.Item(
+                item.Code, L(item.Name), item.Code == TranslationService.TargetLanguage)).ToList()
+        };
         picker.OnSelect = lang =>
         {
-            Defaults.Set("translateTargetLang", lang);
+            TranslationService.TargetLanguage = lang;
             PopoverHelper.Dismiss();
             if (TranslateEnabled)
                 _ = PerformTranslate(lang);
@@ -195,6 +203,7 @@ public partial class OverlayView
             var image = await Task.Run(() => BitmapUtil.Load(dialog.FileName));
             var data = await Task.Run(() => BitmapUtil.EncodePng(image));
             CustomBeautifyBackground = image;
+            customBeautifyBackgroundPng = data;
             Defaults.Set("beautifyCustomBgImageData", data);
             UpdateBeautifySwatch(-1);
             SetBeautifyEnabled(true);
@@ -216,7 +225,11 @@ public partial class OverlayView
     {
         if (Defaults.Data("beautifyCustomBgImageData") is not { } bytes)
             return;
-        try { CustomBeautifyBackground = BitmapUtil.LoadFromBytes(bytes); }
+        try
+        {
+            CustomBeautifyBackground = BitmapUtil.LoadFromBytes(bytes);
+            customBeautifyBackgroundPng = bytes;
+        }
         catch (Exception ex) { Log.Warn(ex.Message); }
     }
 
@@ -224,6 +237,8 @@ public partial class OverlayView
 
     public void SetBeautifyEnabled(bool enabled)
     {
+        if (BeautifyEnabled != enabled && ShowToolbars)
+            AnimateBeautifyToolbar(BeautifyEnabled, enabled);
         BeautifyEnabled = enabled;
         Defaults.Set("beautifyEnabled", enabled);
         EnsureCustomBeautifyBackgroundLoaded();
@@ -293,6 +308,7 @@ public partial class OverlayView
             CachedEffectsScreenshot = null;
             DrawBackground();
             DrawZoomedBackground();
+            DrawChrome();
             return;
         }
 
@@ -305,6 +321,7 @@ public partial class OverlayView
             CachedEffectsScreenshot = rendered;
             DrawBackground();
             DrawZoomedBackground();
+            DrawChrome();
             InvalidateBeautifyPreview();
         }
         catch (Exception ex)
@@ -346,10 +363,11 @@ public partial class OverlayView
             OnAutoAdjust = () => { PopoverHelper.Dismiss(); AutoAdjustSelection(); }
         };
 
+        var ratios = new List<ResolutionPresetsView.Row>();
         foreach (var preset in ResolutionPresetCatalog.Ratios)
         {
             var ratio = preset.AspectValue;
-            picker.RatioRows.Add(new ResolutionPresetsView.Row(preset.Label,
+            ratios.Add(new ResolutionPresetsView.Row(preset.Label,
                 (preSelection ? PreSelectionRatio : LockedAspect) == ratio, () =>
                 {
                     if (preSelection)
@@ -367,13 +385,14 @@ public partial class OverlayView
                     PopoverHelper.Dismiss();
                 }));
         }
+        var resolutions = new List<ResolutionPresetsView.Row>();
         foreach (var preset in ResolutionPresetCatalog.Resolutions.OfType<ResolutionPreset.Resolution>())
         {
             bool selected = preSelection
                 ? PreSelectionKind == 3 && Defaults.Integer("preSelectionResolutionPresetWidth") == preset.W
                     && Defaults.Integer("preSelectionResolutionPresetHeight") == preset.H
                 : SelectionPixelSize == (preset.W, preset.H);
-            picker.ResolutionRows.Add(new ResolutionPresetsView.Row(preset.Label, selected, () =>
+            resolutions.Add(new ResolutionPresetsView.Row(preset.Label, selected, () =>
             {
                 if (preSelection)
                 {
@@ -390,6 +409,8 @@ public partial class OverlayView
                 PopoverHelper.Dismiss();
             }));
         }
+        picker.RatioRows = ratios;
+        picker.ResolutionRows = resolutions;
         picker.Build();
         ShowPopover(picker, picker.PreferredSize, anchor, SelectionRect);
     }
@@ -400,7 +421,7 @@ public partial class OverlayView
     public void PerformRedactPeople() => PerformRedaction(AutoRedactor.RedactPeople);
 
     private delegate void Redaction(BitmapSource screenshot, Rect selection, Rect drawRect, AnnotationTool tool,
-        Color color, BitmapSource? source, Rect sourceBounds, Action<List<Annotation>> completion);
+        Color color, BitmapSource? source, Rect sourceBounds, Action<IReadOnlyList<Annotation>> completion);
 
     private void PerformRedaction(Redaction redact)
     {
@@ -438,7 +459,7 @@ public partial class OverlayView
         {
             try
             {
-                TranslationOverlay.Translate(image, selection, drawRect, targetLang,
+                TranslateOverlay.Translate(image, selection, drawRect, targetLang,
                     message => Dispatcher.InvokeAsync(() =>
                     {
                         if (generation != intelligenceGeneration)
@@ -460,7 +481,7 @@ public partial class OverlayView
         });
     }
 
-    private void CommitIntelligenceBatch(int generation, List<Annotation> items, bool translation)
+    private void CommitIntelligenceBatch(int generation, IReadOnlyList<Annotation> items, bool translation)
     {
         if (generation != intelligenceGeneration)
             return;
