@@ -39,6 +39,10 @@
     <EmbeddedResource Include="Resources\Icons\phosphor.json.gz" LogicalName="Icons.phosphor.json.gz" />
     <Resource Include="Resources\Images\*.png" />
     <Resource Include="Resources\Images\*.ico" />
+    <None Update="Resources\Models\*.onnx" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- The native ZXing.dll and managed zxing.dll collide on Windows. -->
+    <None Include="$(PkgZXingCpp)\runtimes\win-x64\native\ZXing.dll" Condition="'$(PkgZXingCpp)' != ''"
+          Link="Winshot.ZXing.Native.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
@@ -48,10 +52,14 @@
     <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
     <!-- WASAPI loopback (system audio) + microphone capture. -->
     <PackageReference Include="NAudio.Wasapi" Version="3.3.0" />
+    <PackageReference Include="System.Speech" Version="10.0.0" />
     <!-- QR / barcode decoding (Vision barcode equivalent). -->
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
+    <PackageReference Include="ZXingCpp" Version="0.5.4" GeneratePathProperty="true" ExcludeAssets="native" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.23.2" />
     <!-- WebP encoding (Swift-WebP equivalent). -->
     <PackageReference Include="SkiaSharp" Version="3.119.1" />
+    <PackageReference Include="AngleSharp" Version="1.7.3" />
   </ItemGroup>
 
 </Project>
