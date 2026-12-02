@@ -5,7 +5,7 @@ public static class AnnotationRenderChecks
     [SelfTestCheck("model.render")]
     public static string Render(string outDir)
     {
-        const int width = 940, height = 660;
+        const int width = 940, height = 680;
         var canvas = new Rect(0, 0, width, height);
         var source = BitmapUtil.Render(canvas.Size, 1, dc =>
         {
@@ -84,7 +84,7 @@ public static class AnnotationRenderChecks
             oval.Rotation = fill == RectFillStyle.StrokeAndFill ? .31 : 0;
             annotations.Add(oval);
         }
-        annotations.Add(Make(AnnotationTool.FilledRectangle, 803, 286, 883, 330, Colors.Black));
+        annotations.Add(Make(AnnotationTool.FilledRectangle, 824, 593, 903, 637, Colors.Black));
 
         var text = Make(AnnotationTool.Text, 48, 282, 267, 331, Colors.White);
         text.TextDrawRect = text.BoundingRect;
