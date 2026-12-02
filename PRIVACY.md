@@ -1,0 +1,65 @@
+# Winshot Privacy Policy
+
+Last updated December 2, 2026.
+
+## Local processing and storage
+
+Winshot is a free, open-source screenshot and screen recording tool for Windows.
+Winshot processes OCR, QR codes, background removal, and speech captions on your device.
+It sends no telemetry, analytics, or crash reports to the Winshot authors.
+
+Screenshots and recordings are saved to your chosen locations. Winshot stores settings
+in `%APPDATA%\Winshot` and local history, projects, and logs in `%LOCALAPPDATA%\Winshot`.
+You can control or disable capture history in Settings.
+
+## When Winshot uses the network
+
+### Updates
+
+Winshot checks the GitHub Releases API once a day while it is running if
+**Check for updates automatically** is enabled. You can also check manually.
+The check requests release metadata from `api.github.com/repos/neoyarus/Winshot/releases`
+or its `/latest` endpoint. When you choose to download an update, the release
+download comes from GitHub.
+
+### Translation
+
+When you request a translation, Winshot sends the text to translate and the
+target language to Google Translate. OCR itself runs locally.
+
+### Uploads
+
+Winshot sends captures to a provider only when you request an upload.
+
+- **imgbb** receives the image you choose to upload and the configured API key.
+  [imgbb privacy policy](https://imgbb.com/privacy)
+- **S3-compatible storage** receives the file, object name, and signed request
+  at the endpoint you configure.
+- **Google Drive** receives the file and filename you choose to upload.
+
+### Google Drive
+
+Winshot connects directly to Google when you sign in, retrieve the account
+email, refresh an access token as needed, or upload a file. Sign-in takes place
+on Google's website using OAuth 2.0. Winshot uses these permissions.
+
+- `drive.file` gives Winshot access to the files and folders it creates in your
+  Google Drive so it can organize and upload the captures you choose.
+- `userinfo.email`, requested as `email`, lets Winshot show which account is
+  signed in.
+
+Winshot stores tokens locally, encrypted with Windows Data Protection API
+(DPAPI) for your Windows user account. Google Drive files, account data, and
+credentials go directly between your device and Google. They are never sent
+to the Winshot authors or to any other service.
+
+Signing out in Winshot deletes the locally stored credentials. You can also
+revoke Winshot's access from your [Google Account permissions](https://myaccount.google.com/permissions).
+
+Winshot's use and transfer to any other app of information received from Google APIs will adhere to the Google API Services User Data Policy, including the Limited Use requirements.
+[Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy)
+
+## Source and contact
+
+You can inspect how Winshot processes data in the [Winshot source code](https://github.com/neoyarus/Winshot).
+For questions about this policy, open a [GitHub issue](https://github.com/neoyarus/Winshot/issues).

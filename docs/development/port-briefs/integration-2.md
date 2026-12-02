@@ -1,6 +1,6 @@
 # Integration round 2 — overlay, recording, studio-ui
 
-Same role and rules as `docs/port-briefs/integration-1.md` (read it, plus `PORTING.md`). Round 1 produced branch
+Same role and rules as the [first integration brief](integration-1.md) (read it, plus the [porting guide](../PORTING.md)). Round 1 produced branch
 `integration` (commit `fc61a5c`): foundation + scroll + model + services + toolbar + intelligence + editor +
 settings + app, with remaining placeholders consolidated in `src/Winshot/_Stubs/pending.Stubs.cs`.
 

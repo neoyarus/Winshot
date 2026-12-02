@@ -3,7 +3,7 @@ You are porting one area of **macshot** (macOS screenshot/recording app, Swift +
 ## Setup
 - You are in a git worktree of `C:\code\Winshot` (main branch, foundation commit). First run `git switch -c port/{AREA}` and commit there often (`git add -A && git commit -m ...`). Do not push.
 - Reference Swift source (read-only, OUTSIDE your worktree): `C:\code\Winshot\reference\macshot\` — app code in `macshot\`, unit tests in `macshotTests\`, architecture notes in `CLAUDE.md`, screenshots in `assets\` and `website\assets\`.
-- **Read `PORTING.md` in your worktree root completely before writing code, and follow it.** It defines naming, type mapping, coordinate conversion (AppKit y-up → WPF y-down), foundation APIs you must reuse, persistence rules, and the decided Windows API for each macOS API. Also read the parts of the reference `CLAUDE.md` relevant to your files.
+- **Read the [porting guide](../PORTING.md) completely before writing code, and follow it.** It defines naming, type mapping, coordinate conversion (AppKit y-up → WPF y-down), foundation APIs you must reuse, persistence rules, and the decided Windows API for each macOS API. Also read the parts of the reference `CLAUDE.md` relevant to your files.
 - Toolchain: `"%USERPROFILE%\.dotnet\dotnet.exe"` (SDK 10, not on PATH). Build: `dotnet build Winshot.sln -c Debug`. Tests: `dotnet test tests/Winshot.Tests/Winshot.Tests.csproj`. Your final commit must build with **0 errors** and tests must pass.
 - Your shell may be a non-interactive Windows session without a real desktop, so verify visuals by rendering offscreen to PNG (`[SelfTestCheck]` methods, `Winshot.exe --selftest <dir> <filter>`) and compare against macshot screenshots/code.
 
@@ -13,7 +13,7 @@ You are porting one area of **macshot** (macOS screenshot/recording app, Swift +
 - Only change text when the OS difference makes it unavoidable; always use `L("exact macshot English key")` / `LF(...)` — `PlatformText` already adapts macshot/Finder/⌘/menu-bar wording centrally.
 - Match macshot's functionality and speed: port every feature, option, setting, edge case and behaviour in your files. No TODO stubs in your owned files for anything achievable on Windows. If something is truly impossible on Windows, omit it without adding UI and list it in your report.
 
-## Area ownership map (who owns which Swift types — stub anything you need from another area per PORTING.md §9 in `src/Winshot/_Stubs/{AREA}.Stubs.cs`)
+## Area ownership map (who owns which Swift types — stub anything you need from another area per [porting guide §9](../PORTING.md#9-working-in-parallel-area-agents) in `src/Winshot/_Stubs/{AREA}.Stubs.cs`)
 - **model**: Annotation (+ all its members), AnnotationCodable/CodableAnnotation/AnnotationSerializer, CaptureEditState, LenientDecoding, MeasureCalibration, SavedCaptureValidation, AnnotationCanvas / TextEditingCanvas / AnnotationToolHandler protocols, every *ToolHandler, TextEditingController, OutlineTextRenderer, EmojiCatalog/StampEmojis, ScopedUndoTextView, ImageEffects, EffectsMigration, BoundarySnapIndex, PresetColorPalette, ColorWheelRenderer.
 - **overlay**: OverlayView (+Popovers, +WindowSnapping extensions), OverlayViewDelegate, UndoEntry, OverlayEditorState, OverlayWindowController, OverlayWindowControllerDelegate, CaptureAnnotationData, OverlayWindow.
 - **toolbar**: ToolbarButtonView, ToolbarStripView, ToolOptionsRowView, PopoverHelper, ColorPickerView, ListPickerView, EmojiPickerView, GradientPickerView, FontPickerView, MeasureScalePopoverView, EffectsPickerView, ResolutionPresetsView, ForeignTextEditing, ResolutionBoxView, ResolutionPresets.
@@ -26,7 +26,7 @@ You are porting one area of **macshot** (macOS screenshot/recording app, Swift +
 - **scroll**: ScrollCaptureController, ScrollFrameMatcher, ScrollStitcher, ScrollFrameAnalyzer, ScrollCaptureHUDView, ScrollCapturePreviewPanel.
 - **settings**: SettingsWindowController (all panes), HotkeyManager, KeyboardShortcutMatcher, ToolShortcutManager, EditorCommandShortcutManager.
 - **app**: AppDelegate → AppController (partials), ScreenCaptureManager, updater, URL scheme / file-open handling.
-- **foundation** (already in repo, do not edit; listed in PORTING.md §5): Defaults, Localization/L/LF, PlatformText, AppNotifications, MainThread, Log, AppPaths, Shell, AtomicFile, JsonOptions, ScreenInfo, ScreenGrabber, WindowList, WindowExtensions, NativeMenu, TrayIcon, MessageWindow, GlobalHotkeys, SymbolIcons, UIFonts, BitmapUtil, Alert, ColorExtensions/MacColors, GeometryExtensions, ToolbarDefinitions.cs, AnnotationEnums.cs, SaveDirectoryAccess.cs, SelfTest.
+- **foundation** (already in repo, do not edit; listed in the [porting guide §5](../PORTING.md#5-foundation-api-already-in-the-repo--use-dont-re-implement)): Defaults, Localization/L/LF, PlatformText, AppNotifications, MainThread, Log, AppPaths, Shell, AtomicFile, JsonOptions, ScreenInfo, ScreenGrabber, WindowList, WindowExtensions, NativeMenu, TrayIcon, MessageWindow, GlobalHotkeys, SymbolIcons, UIFonts, BitmapUtil, Alert, ColorExtensions/MacColors, GeometryExtensions, ToolbarDefinitions.cs, AnnotationEnums.cs, SaveDirectoryAccess.cs, SelfTest.
 
 ## Your area
-Your area name replaces `{AREA}` everywhere above. Your detailed assignment is in `docs/port-briefs/<area>.md` — read it now.
+Your area name replaces `{AREA}` everywhere above. Your detailed assignment is in `docs/development/port-briefs/<area>.md` — read it now.

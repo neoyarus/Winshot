@@ -1,6 +1,8 @@
 <#
 .SYNOPSIS
   Dev helper: drives the Winshot UI on the user's desktop session from a non-interactive shell.
+.DESCRIPTION
+  Release builds need -p:WinshotDevTools=true to support the --devtest actions.
 .EXAMPLE
   scripts\ui.ps1 launch                 # start Winshot (Release build) resident in the desktop session
   scripts\ui.ps1 url winshot://capture  # send a command to the running instance
