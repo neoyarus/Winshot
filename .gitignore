@@ -7,4 +7,5 @@ artifacts/
 *.suo
 /reference/
 /scripts/.cache/
+/src/Winshot/Resources/Models/
 TestResults/
