@@ -29,7 +29,10 @@ public static class GlobalHotkeys
         int id = ++_nextId;
         if (!Native.RegisterHotKey(MessageWindow.Shared.Handle, id, (uint)(modifiers | Modifiers.NoRepeat), virtualKey))
         {
-            Log.Warn($"RegisterHotKey failed for vk=0x{virtualKey:X2} mods={modifiers}");
+            int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            // 1409 = ERROR_HOTKEY_ALREADY_REGISTERED (another app owns the chord);
+            // 1459 = ERROR_REQUIRES_INTERACTIVE_WINDOW_STATION (no desktop session, e.g. a service shell).
+            Log.Warn($"RegisterHotKey failed for vk=0x{virtualKey:X2} mods={modifiers} (Win32 error {err}{(err == 1409 ? ": already registered by another app" : "")})");
             return 0;
         }
         Callbacks[id] = callback;
