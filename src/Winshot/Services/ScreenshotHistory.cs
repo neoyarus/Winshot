@@ -25,7 +25,8 @@ public sealed class ScreenshotHistory
     private static readonly Lazy<ScreenshotHistory> SharedInstance = new(() => new ScreenshotHistory());
     public const string DidChange = "macshot.screenshotHistoryDidChange";
     public static bool OrderByLastEdit => Defaults.Bool("historyOrderByLastEdit", true);
-    public int MaxEntries => Defaults.Bool("historyUnlimited") ? int.MaxValue : Math.Max(0, Defaults.Integer("historySize", 10));
+    public int MaxEntries => Defaults.Bool("historyUnlimited") ? int.MaxValue :
+        Defaults.Json("historySize") is JsonValue setting && setting.TryGetValue<int>(out int size) ? Math.Max(0, size) : 10;
     private readonly string historyDir;
     private readonly HistoryStorage storage;
     private readonly Dispatcher? dispatcher;
@@ -268,13 +269,11 @@ public sealed class ScreenshotHistory
     public BitmapSource? LoadImage(HistoryEntry entry) => BitmapUtil.TryLoad(FileURL(entry));
     public BitmapSource? LoadThumbnail(HistoryEntry entry) => BitmapUtil.TryLoad(SidecarURL(entry, "_thumb.png"));
 
-    public async void CopyEntry(int index)
+    public void CopyEntry(int index)
     {
         var snapshot = Entries;
         if (index < 0 || index >= snapshot.Count) return;
-        string path = FileURL(snapshot[index]);
-        if (await Task.Run(() => BitmapUtil.TryLoad(path)) is { } image)
-            await ImageEncoder.CopyToClipboardAsync(image);
+        _ = ImageEncoder.CopyFileToClipboard(FileURL(snapshot[index]));
     }
 
     public IReadOnlyList<string> PreviewURLs(HistoryEntry entry)

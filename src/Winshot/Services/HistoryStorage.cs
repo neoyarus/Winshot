@@ -45,7 +45,8 @@ public sealed record HistoryRecord(
     public string Url(string directory, string suffix = "")
     {
         if (!IsId(Id) || (Revision is not null && !IsId(Revision)) || !KnownExtensions.Contains(FileExtension) ||
-            (suffix.Length > 0 && (!suffix.StartsWith('_') || suffix.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)))
+            (suffix.Length > 0 && (!suffix.StartsWith('_') || suffix[1..] is "" or "." or ".." ||
+                suffix.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)))
             throw new InvalidDataException("Invalid screenshot history path.");
         return Revision is not null
             ? Path.Combine(directory, Id, Revision, suffix.Length == 0 ? $"image.{FileExtension}" : suffix[1..])

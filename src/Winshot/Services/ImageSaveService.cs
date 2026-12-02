@@ -1,4 +1,6 @@
 using Microsoft.Win32;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 
 namespace Winshot;
 
@@ -20,7 +22,7 @@ public static class ImageSaveService
     }
 
     public static void Save(BitmapSource image, SaveActionPreference? action = null,
-        string? windowTitle = null, string? appName = null, int? panelLevel = null, Window? sheetWindow = null,
+        string? windowTitle = null, string? appName = null, bool? panelLevel = null, Window? sheetWindow = null,
         bool activateApp = true, bool? copyPathToClipboard = null, Action<bool>? completion = null)
     {
         if ((action ?? SaveActionPreference.Current) == SaveActionPreference.AskWhereToSave)
@@ -31,21 +33,17 @@ public static class ImageSaveService
     }
 
     public static void SaveToConfiguredFolder(BitmapSource image, string? windowTitle = null, string? appName = null,
-        int? panelLevel = null, Window? sheetWindow = null, bool activateApp = true,
+        bool? panelLevel = null, Window? sheetWindow = null, bool activateApp = true,
         bool? copyPathToClipboard = null, Action<bool>? completion = null)
     {
         var prepared = Prepare(image, completion);
         if (prepared is null) return;
         string filename = DefaultRelativePath(windowTitle, appName, prepared.Format);
         string? directory = SaveDirectoryAccess.ResolveIfAccessible();
-        // An unconfigured Windows installation can write directly to Pictures.
-        if (!Defaults.Has("saveDirectory") && Directory.Exists(SaveDirectoryAccess.PicturesDirectory))
-            directory = SaveDirectoryAccess.PicturesDirectory;
-
         if (directory is null)
         {
             var dialog = new OpenFolderDialog { Title = L("Choose a folder"), InitialDirectory = SaveDirectoryAccess.DirectoryHint() };
-            if (!ShowDialog(dialog, sheetWindow, activateApp)) { completion?.Invoke(false); return; }
+            if (!ShowDialog(dialog, sheetWindow, panelLevel, activateApp)) { completion?.Invoke(false); return; }
             directory = dialog.FolderName;
             SaveDirectoryAccess.Save(directory);
         }
@@ -53,7 +51,7 @@ public static class ImageSaveService
     }
 
     public static void ShowSavePanel(BitmapSource image, string? suggestedFilename = null, string? windowTitle = null,
-        string? appName = null, int? panelLevel = null, Window? sheetWindow = null, bool activateApp = true,
+        string? appName = null, bool? panelLevel = null, Window? sheetWindow = null, bool activateApp = true,
         bool? copyPathToClipboard = null, Action<bool>? completion = null)
     {
         var prepared = Prepare(image, completion);
@@ -84,7 +82,7 @@ public static class ImageSaveService
                 AddExtension = true,
                 OverwritePrompt = true
             };
-            if (!ShowDialog(dialog, sheetWindow, activateApp)) { completion?.Invoke(false); return; }
+            if (!ShowDialog(dialog, sheetWindow, panelLevel, activateApp)) { completion?.Invoke(false); return; }
             WritePreparedImage(snapshot, dialog.FileName, false, copyPathToClipboard: copyPathToClipboard, completion: completion,
                 dialogFormat: format);
         }
@@ -106,8 +104,11 @@ public static class ImageSaveService
     public static string RecordingDirectory() =>
         SaveDirectoryAccess.ResolveRecordingDirectoryIfAccessible() ?? SaveDirectoryAccess.ResolveIfAccessible() ?? AppPaths.RecordingsDirectory;
 
-    private static bool ShowDialog(CommonDialog dialog, Window? owner, bool activateApp)
+    private static bool ShowDialog(CommonDialog dialog, Window? owner, bool? panelLevel, bool activateApp)
     {
+        if (owner is not { IsVisible: true } && panelLevel == true && Application.Current is { } app)
+            owner = app.Windows.OfType<Window>().FirstOrDefault(window => window.IsVisible && window.Topmost && window.IsActive)
+                ?? app.Windows.OfType<Window>().FirstOrDefault(window => window.IsVisible && window.Topmost);
         if (activateApp) owner?.Activate();
         return (owner is { IsVisible: true } ? dialog.ShowDialog(owner) : dialog.ShowDialog()) == true;
     }
@@ -193,8 +194,12 @@ public static class ImageSaveService
         foreach (string part in relative.Split(Path.DirectorySeparatorChar))
         {
             root = Path.Combine(root, part);
-            var folder = Directory.CreateDirectory(root);
-            if ((folder.Attributes & FileAttributes.ReparsePoint) != 0)
+            if (!ServicesNative.CreateDirectory(root, IntPtr.Zero))
+            {
+                int error = Marshal.GetLastPInvokeError();
+                if (error != 183 || !Directory.Exists(root)) throw new Win32Exception(error);
+            }
+            if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("A screenshot template folder is a reparse point.");
         }
     }
@@ -228,6 +233,13 @@ public static class ImageSaveService
         data.SetText(Path.GetFullPath(url));
         return ImageEncoder.SetClipboard(data);
     }
+}
+
+internal static partial class ServicesNative
+{
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateDirectoryW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CreateDirectory(string path, IntPtr securityAttributes);
 }
 
 public static class ServicesQuickCaptureModeExtensions

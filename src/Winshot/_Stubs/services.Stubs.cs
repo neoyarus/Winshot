@@ -7,7 +7,7 @@ public class Annotation { }
 public static class AnnotationSerializer
 {
     public static byte[]? Encode(IEnumerable<Annotation> annotations) => throw new NotImplementedException();
-    public static List<Annotation>? Decode(byte[] data, bool requireAll = false) => throw new NotImplementedException();
+    public static List<Annotation>? Decode(byte[] data, bool requireAll = false) => null;
 }
 
 // STUB(model)

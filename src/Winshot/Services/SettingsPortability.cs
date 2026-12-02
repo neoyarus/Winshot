@@ -20,7 +20,8 @@ public static class SettingsPortability
     private static readonly string[] SecretSubstrings = ["apikey", "secret", "token", "password", "credential", "bookmark", "s3"];
     private static readonly HashSet<string> ForcedIncludeKeys = ["SUEnableAutomaticChecks"];
     // Defaults stores byte arrays as base64 strings. These keys hold binary values in the Windows settings store.
-    private static readonly HashSet<string> DataKeys = ["beautifyCustomBgImageData", "videoTextLastStyle"];
+    private static readonly HashSet<string> DataKeys =
+        ["beautifyCustomBgImageData", "videoTextLastUsedStyle", "videoEditorLook"];
 
     public static string SuggestedExportFilename() => $"winshot-settings-{DateTime.Now:yyyy-MM-dd}.json";
     public static void RevealSettingsFile() => Shell.RevealInExplorer(Defaults.FilePath);

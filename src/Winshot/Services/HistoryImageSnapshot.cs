@@ -110,11 +110,25 @@ public sealed class HistoryImageSnapshot
     {
         if (data.Length < 45 || data.Length > SavedCaptureValidation.MaximumImageBytes ||
             !data.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) ||
-            !data.AsSpan(12, 4).SequenceEqual("IHDR"u8) ||
-            !data.AsSpan(data.Length - 8, 4).SequenceEqual("IEND"u8)) return null;
+            BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(8)) != 13 ||
+            !data.AsSpan(12, 4).SequenceEqual("IHDR"u8)) return null;
         uint width = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(16));
         uint height = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(20));
         if (width == 0 || height == 0 || (ulong)width * height > SavedCaptureValidation.MaximumImagePixels) return null;
+        bool imageData = false, complete = false;
+        for (int offset = 8; offset <= data.Length - 12;)
+        {
+            uint length = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(offset));
+            if (length > data.Length - offset - 12) return null;
+            var tag = data.AsSpan(offset + 4, 4);
+            if (tag.SequenceEqual("acTL"u8)) return null;
+            imageData |= tag.SequenceEqual("IDAT"u8);
+            offset += (int)length + 12;
+            if (!tag.SequenceEqual("IEND"u8)) continue;
+            complete = length == 0 && offset == data.Length;
+            break;
+        }
+        if (!imageData || !complete) return null;
         try
         {
             BitmapSource image = BitmapUtil.LoadFromBytes(data);
@@ -135,7 +149,13 @@ public sealed class HistoryImageSnapshot
 
     internal static CaptureEditState? DecodeEditState(byte[] data)
     {
-        var edit = JsonSerializer.Deserialize<CaptureEditState>(data, SidecarOptions);
-        return edit?.CustomBeautifyBackgroundPNG is not null && edit.CustomBeautifyBackground is null ? null : edit;
+        using var document = JsonDocument.Parse(data);
+        if (document.RootElement.ValueKind != JsonValueKind.Object) return null;
+        var edit = document.RootElement.Deserialize<CaptureEditState>(SidecarOptions);
+        if (edit?.CustomBeautifyBackgroundPNG is not null) return edit.CustomBeautifyBackground is not null ? edit : null;
+        if (document.RootElement.EnumerateObject().Any(property =>
+            property.Name.Equals("customBeautifyBackgroundPNG", StringComparison.OrdinalIgnoreCase) &&
+            property.Value.ValueKind != JsonValueKind.Null)) return null;
+        return edit;
     }
 }

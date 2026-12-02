@@ -123,7 +123,8 @@ public static partial class ClipboardTextPinRenderer
         paginator.PageSize = new Size(width, limits.Height);
         var page = paginator.GetPage(0);
         if (page == DocumentPage.Missing) return null;
-        var bounds = VisualTreeHelper.GetDescendantBounds(page.Visual);
+        var bounds = InkBounds(page.Visual);
+        if (bounds.IsEmpty) bounds = VisualTreeHelper.GetDescendantBounds(page.Visual);
         if (bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0) return null;
         var size = ImageSize(Math.Min(limits.Width, bounds.Right - HorizontalPadding),
             bounds.Bottom - VerticalPadding, limits.Height);
@@ -145,6 +146,35 @@ public static partial class ClipboardTextPinRenderer
             dc.DrawRectangle(background.ToBrush(), null, new Rect(size));
             dc.DrawRectangle(brush, null, new Rect(size));
         });
+    }
+
+    private static Rect InkBounds(Visual page)
+    {
+        Rect bounds = Rect.Empty;
+        VisitVisual(page);
+        return bounds;
+
+        void VisitVisual(Visual visual)
+        {
+            if (VisualTreeHelper.GetDrawing(visual) is { } drawing)
+                VisitDrawing(drawing, Matrix.Identity, visual == page ? null : visual.TransformToAncestor(page));
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(visual); i++)
+                if (VisualTreeHelper.GetChild(visual, i) is Visual child) VisitVisual(child);
+        }
+
+        void VisitDrawing(Drawing drawing, Matrix transform, GeneralTransform? toPage)
+        {
+            if (drawing is DrawingGroup group)
+            {
+                Matrix next = group.Transform?.Value ?? Matrix.Identity;
+                next.Append(transform);
+                foreach (var child in group.Children) VisitDrawing(child, next, toPage);
+                return;
+            }
+            if (drawing is not (GlyphRunDrawing or ImageDrawing) || drawing.Bounds.IsEmpty) return;
+            Rect ink = new MatrixTransform(transform).TransformBounds(drawing.Bounds);
+            bounds.Union(toPage?.TransformBounds(ink) ?? ink);
+        }
     }
 
     private static (double Width, double Height, double Scale) Limits()

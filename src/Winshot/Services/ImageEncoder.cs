@@ -24,7 +24,15 @@ public static class ImageEncoder
     public static string FileExtension => CurrentFormat.FileExtension;
     public static bool DownscaleRetina => Defaults.Bool("downscaleRetina");
     public static bool ClipboardIncludesImageFormat => Defaults.Bool("clipboardIncludesImageFormat");
-    public static double Quality => NormalizeQuality(Defaults.Double("imageQuality", 0.85));
+    public static double Quality
+    {
+        get
+        {
+            if (Defaults.Json("imageQuality") is not JsonValue setting) return .85;
+            if (setting.TryGetValue<double>(out double quality)) return NormalizeQuality(quality);
+            return setting.TryGetValue<int>(out int whole) ? NormalizeQuality(whole) : .85;
+        }
+    }
     public static IReadOnlyList<Format> AvailableFormats => Enum.GetValues<Format>().Where(IsFormatAvailable).ToArray();
     public const int WebPMaximumDimension = 16383;
 
@@ -41,12 +49,16 @@ public static class ImageEncoder
 
     private static bool Probe(Format format)
     {
-        byte[]? data = EncodePixels(BitmapUtil.Empty(64, 64), format, .85, false);
+        const int side = 256;
+        byte[] probePixels = new byte[side * side * 4];
+        probePixels.AsSpan().Fill(255);
+        byte[]? data = EncodePixels(BitmapUtil.FromBgraPixels(probePixels, side, side), format, .85, false);
         if (data is null) return false;
         try
         {
             var decoded = BitmapUtil.LoadFromBytes(data);
-            return decoded.PixelWidth == 64 && decoded.PixelHeight == 64;
+            bool avifBrand = data.AsSpan(0, Math.Min(data.Length, 80)).IndexOf("avif"u8) >= 0;
+            return (format == Format.Avif) == avifBrand && decoded.PixelWidth == side && decoded.PixelHeight == side;
         }
         catch (Exception ex) when (ex is NotSupportedException or FileFormatException or COMException)
         {
@@ -89,10 +101,7 @@ public static class ImageEncoder
 
     public static byte[]? Encode(BitmapSource image)
     {
-        var prepared = new PreparedImage(image);
-        return prepared.Encode() ?? (prepared.Format is Format.Heic or Format.Avif
-            ? EncodePixels(prepared.PixelsForEncoding(), Format.Png, prepared.Quality, prepared.EmbedSrgbProfile)
-            : null);
+        return new PreparedImage(image, CurrentFormat).Encode();
     }
 
     public static BitmapSource ScaleImage(BitmapSource image, int pixelWidth, int pixelHeight) =>
@@ -249,22 +258,30 @@ public static class ImageEncoder
 
     public static void CopyToClipboard(BitmapSource image) => _ = CopyToClipboardAsync(image);
 
-    public static async Task CopyToClipboardAsync(BitmapSource image)
+    public static Task CopyToClipboardAsync(BitmapSource image)
     {
         var prepared = new PreparedImage(image);
-        var dispatcher = Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
+        return CopyPreparedToClipboard(() => prepared);
+    }
+
+    internal static Task CopyFileToClipboard(string path) => CopyPreparedToClipboard(() =>
+        BitmapUtil.TryLoad(path) is { } image ? new PreparedImage(image) : null);
+
+    private static async Task CopyPreparedToClipboard(Func<PreparedImage?> prepare)
+    {
+        var dispatcher = Application.Current?.Dispatcher ?? Dispatcher.FromThread(Thread.CurrentThread);
+        if (dispatcher is null) return;
         long generation = Interlocked.Increment(ref clipboardGeneration);
         uint sequence = ServicesNative.GetClipboardSequenceNumber();
         bool include = ClipboardIncludesImageFormat;
         try
         {
-            var representations = await Task.Run(() => ClipboardRepresentations(prepared, include));
+            var representations = await Task.Run(() =>
+                prepare() is { } image ? ClipboardRepresentations(image, include) : []);
             if (representations.Count == 0) return;
             await dispatcher.InvokeAsync(async () =>
             {
-                var data = new DataObject();
-                foreach (var (type, bytes) in representations)
-                    data.SetData(type, new MemoryStream(bytes, writable: false), false);
+                var data = CreateImageDataObject(representations);
                 await SetClipboard(data, () => generation == Volatile.Read(ref clipboardGeneration) &&
                     sequence == ServicesNative.GetClipboardSequenceNumber());
             }).Task.Unwrap();
@@ -286,13 +303,16 @@ public static class ImageEncoder
         return representations;
     }
 
-    public static Task WriteImagePasteboard(IEnumerable<(string Type, byte[] Data)> representations)
+    public static DataObject CreateImageDataObject(IEnumerable<(string Type, byte[] Data)> representations)
     {
         var data = new DataObject();
         foreach (var (type, bytes) in representations)
             data.SetData(type, new MemoryStream(bytes, writable: false), false);
-        return SetClipboard(data);
+        return data;
     }
+
+    public static Task WriteImagePasteboard(IEnumerable<(string Type, byte[] Data)> representations) =>
+        SetClipboard(CreateImageDataObject(representations));
 
     internal static async Task SetClipboard(DataObject data, Func<bool>? isCurrent = null)
     {
