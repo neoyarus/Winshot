@@ -1,7 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Windows.Interop;
 using Windows.ApplicationModel.DataTransfer;
-using Windows.Foundation;
 using Windows.Storage;
 using WinRT;
 

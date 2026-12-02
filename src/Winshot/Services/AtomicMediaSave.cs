@@ -13,7 +13,9 @@ public sealed class AtomicMediaSave : IDisposable
         string parent = Path.GetDirectoryName(DestinationURL)!;
         if (!Directory.Exists(parent)) throw new DirectoryNotFoundException(parent);
         stagingDirectory = Path.Combine(parent, $".winshot-stage-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(stagingDirectory);
+        var directory = Directory.CreateDirectory(stagingDirectory);
+        try { directory.Attributes |= FileAttributes.Hidden; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Debug(ex.Message); }
         StagingURL = Path.Combine(stagingDirectory, Path.GetFileName(DestinationURL));
     }
 

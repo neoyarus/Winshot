@@ -16,7 +16,8 @@ public sealed class HistoryImageSnapshot
     {
         public BitmapSource Pixels { get; }
         public Size PointSize { get; }
-        internal long RetainedBytes => checked((long)Pixels.PixelWidth * Pixels.PixelHeight * 4);
+        internal long RetainedBytes => checked(((long)Pixels.PixelWidth * Math.Max(32, Pixels.Format.BitsPerPixel) + 31) /
+            32 * 4 * Pixels.PixelHeight);
 
         public Image(BitmapSource image)
         {

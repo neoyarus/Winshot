@@ -51,7 +51,7 @@ public sealed class ScreenshotHistory
         this.maximumPendingBytes = Math.Max(1, maximumPendingBytes);
         this.maximumPendingSaves = Math.Max(1, maximumPendingSaves);
         historyDir = Path.GetFullPath(directory ?? AppPaths.HistoryDirectory);
-        Directory.CreateDirectory(historyDir);
+        AppPaths.Ensure(historyDir);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var (loaded, complete) = LoadIndex();
         committedRecords = loaded.Where(record => File.Exists(record.Url(historyDir)) && seen.Add(record.Id)).ToArray();
