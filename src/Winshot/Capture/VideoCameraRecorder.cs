@@ -128,8 +128,9 @@ public sealed class VideoCameraRecorder
                 _writer.FinishWriting();
                 if (_failed || _url is null) return;
                 if (_placements.Count == 0 && _initialPlacement is { } sample) _placements.Add(sample);
-                if (_placements.Count > 0 && new CameraPlacementTrack(_placements).Encoded() is { } data)
-                    AtomicFile.WriteAllBytes(Path.Combine(Path.GetDirectoryName(_url)!, CameraPlacementTrack.Filename), data);
+                if (_placements.Count > 0)
+                    AtomicFile.WriteAllBytes(Path.Combine(Path.GetDirectoryName(_url)!, CameraPlacementTrack.Filename),
+                        new CameraPlacementTrack(_placements).Encoded());
             }
             catch (Exception ex) { Fail(ex); }
             finally

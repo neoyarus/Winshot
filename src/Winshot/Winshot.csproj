@@ -52,6 +52,7 @@
     <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
     <!-- WASAPI loopback (system audio) + microphone capture. -->
     <PackageReference Include="NAudio.Wasapi" Version="3.3.0" />
+    <PackageReference Include="System.Speech" Version="10.0.0" />
     <!-- QR / barcode decoding (Vision barcode equivalent). -->
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <PackageReference Include="ZXingCpp" Version="0.5.4" GeneratePathProperty="true" ExcludeAssets="native" />
