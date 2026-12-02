@@ -156,7 +156,7 @@ public struct VideoLook()
     public VideoCaptionStyle Captions = new();
     public const string DefaultsKey = "videoEditorLook";
 
-    public static VideoLook RecordingDefault => new() { Frame = new() { Enabled = true } };
+    public static VideoLook RecordingDefault => new() { Frame = new() { Enabled = true, Background = new() { GradientID = VideoGradientCatalog.DefaultID } } };
 
     public static VideoLook? Remembered()
     {
@@ -256,8 +256,9 @@ public sealed class VideoProject
     {
         if (isRecording) return Path.ChangeExtension(sourcePath, ".project.json");
         string normalizedPath = Path.GetFullPath(sourcePath).ToUpperInvariant();
-        string key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(normalizedPath)));
-        return Path.Combine(AppPaths.VideoProjectsDirectory, key + ".project.json");
+        var digest = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(normalizedPath));
+        string key = Convert.ToHexStringLower(digest.AsSpan(0, 12));
+        return Path.Combine(AppPaths.VideoProjectsDirectory, key, Path.GetFileNameWithoutExtension(sourcePath) + ".project.json");
     }
 
     public void Save(string projectPath) => AtomicFile.WriteAllBytes(projectPath, Encoded());
