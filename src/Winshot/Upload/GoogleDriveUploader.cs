@@ -11,7 +11,10 @@ namespace Winshot;
 /// <summary>Uploads private files to the user's selected Drive folder.</summary>
 public sealed class GoogleDriveUploader
 {
-    private const string DefaultClientID = "92758256085-8gkpg2b9to7bu7to0vgh9c7af755hp5d.apps.googleusercontent.com";
+    // Winshot's own Google OAuth client ("Desktop app" type, project winshot). For installed apps Google
+    // treats the client secret as non-confidential: it ships inside the app (RFC 8252 + PKCE protect the flow).
+    private const string DefaultClientID = "1084802141663-ktt5cuolt1h2l3jl62ecjs09cjad8934.apps.googleusercontent.com";
+    private const string DefaultClientSecret = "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";
     private const string Scope = "https://www.googleapis.com/auth/drive.file email";
     private const string FilesURL = "https://www.googleapis.com/drive/v3/files";
     private const string UploadURL = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart";
@@ -40,7 +43,7 @@ public sealed class GoogleDriveUploader
         _session = session ?? UploadTransport.CreateSession(600);
         _tokenFile = tokenFileURL;
         _clientID = clientID ?? DefaultClientID;
-        _clientSecret = clientSecret;
+        _clientSecret = clientSecret ?? (clientID == null ? DefaultClientSecret : null);
         _retryDelay = retryDelay ?? TimeSpan.FromSeconds(2);
     }
 
