@@ -24,7 +24,11 @@ public static class LenientArrayDecoder
     {
         try
         {
-            using var document = JsonDocument.Parse(data);
+            using var document = JsonDocument.Parse(data, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = JsonOptions.Lenient.AllowTrailingCommas,
+                CommentHandling = JsonOptions.Lenient.ReadCommentHandling
+            });
             if (document.RootElement.ValueKind != JsonValueKind.Array)
                 return null;
 

@@ -37,6 +37,23 @@ public sealed record CaptureEditState
     public BitmapSource? CustomBeautifyBackground => CustomBeautifyBackgroundPNG is { } png
         ? SavedCaptureValidation.Image(png) : null;
 
+    public bool Equals(CaptureEditState? other)
+    {
+        if (ReferenceEquals(this, other))
+            return true;
+        return other is not null && Values == other.Values &&
+            (CustomBeautifyBackgroundPNG is null
+                ? other.CustomBeautifyBackgroundPNG is null
+                : other.CustomBeautifyBackgroundPNG is { } png && CustomBeautifyBackgroundPNG.AsSpan().SequenceEqual(png));
+    }
+
+    public override int GetHashCode() => HashCode.Combine(Values, CustomBeautifyBackgroundPNG?.Length);
+
+    private (int, float, float, float, float, bool, int, int, double, double, double, double, bool, bool, MeasureCalibration?) Values =>
+        (EffectsPresetRaw, EffectsBrightness, EffectsContrast, EffectsSaturation, EffectsSharpness, BeautifyEnabled,
+            BeautifyModeRaw, BeautifyStyleIndex, BeautifyPadding, BeautifyCornerRadius, BeautifyShadowRadius,
+            BeautifyBackgroundBlur, BeautifyIsWindowSnap, BeautifyBackgroundEnabled, MeasureCalibration);
+
     public BeautifyConfig BeautifyConfig()
     {
         var normalized = this with { };

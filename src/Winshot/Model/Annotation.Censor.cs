@@ -155,7 +155,10 @@ public partial class Annotation
         if (BakedBlurNSImage is { } baked)
         {
             dc.PushClip(new RectangleGeometry(bounds));
-            dc.DrawImage(baked, bounds);
+            if (Tool == AnnotationTool.Pixelate && CensorMode == CensorMode.Pixelate)
+                DrawNearestImage(dc, baked, bounds);
+            else
+                dc.DrawImage(baked, bounds);
             dc.Pop();
             return;
         }
@@ -210,7 +213,7 @@ public partial class Annotation
             return;
         double scale = lens.Width / sample.Width;
         var source = SourceImageBounds;
-        dc.DrawImage(SourceImage, new Rect(lens.X + (source.X - sample.X) * scale, lens.Y + (source.Y - sample.Y) * scale,
+        DrawNearestImage(dc, SourceImage, new Rect(lens.X + (source.X - sample.X) * scale, lens.Y + (source.Y - sample.Y) * scale,
             source.Width * scale, source.Height * scale));
     }
 
@@ -244,7 +247,7 @@ public partial class Annotation
         dc.DrawEllipse(Brushes.White, null, center, radius, radius);
         dc.PushClip(clip);
         if (BakedBlurNSImage is { } baked)
-            dc.DrawImage(baked, lens);
+            DrawNearestImage(dc, baked, lens);
         else
             DrawLoupeSample(dc, lens, LoupeSample(lens));
         dc.Pop();
@@ -257,6 +260,16 @@ public partial class Annotation
         dc.PushClip(clip);
         dc.DrawImage(shadows.Inner, lens.InsetBy(-12, -12).OffsetBy(0, 3));
         dc.Pop();
+    }
+
+    private static void DrawNearestImage(DrawingContext dc, BitmapSource image, Rect rect)
+    {
+        var group = new DrawingGroup();
+        RenderOptions.SetBitmapScalingMode(group, BitmapScalingMode.NearestNeighbor);
+        group.Children.Add(new ImageDrawing(image, rect));
+        if (group.CanFreeze)
+            group.Freeze();
+        dc.DrawDrawing(group);
     }
 
     private static (BitmapSource Outer, BitmapSource Inner) GetLoupeShadows(int size)

@@ -53,11 +53,22 @@ public sealed class TextEditingController
     public Typeface ApplyBoldItalic(Typeface font, bool bold, bool italic) =>
         new(font.FontFamily, italic ? FontStyles.Italic : FontStyles.Normal, bold ? FontWeights.Bold : FontWeights.Normal, font.Stretch);
 
-    public void Show(Canvas parentView, Point canvasPoint, Color color, AttributedText? existingText = null,
-        Rect existingFrame = default, TextEditingCanvas? canvas = null)
+    public void Show(Canvas parentView, Point canvasPoint, Color color, string? existingText,
+        Rect existingFrame, TextEditingCanvas canvas)
     {
-        ArgumentNullException.ThrowIfNull(canvas);
+        var richText = EditingAnnotation?.AttributedText;
+        if (richText is null && existingText is not null)
+            richText = new AttributedText([new AttributedTextRun(existingText, FontFamily, SafeFontSize,
+                Bold, Italic, Underline, Strikethrough, color)], Alignment);
+        ShowRichText(parentView, canvasPoint, color, richText, existingFrame, canvas);
+    }
+
+    public void ShowRichText(Canvas parentView, Point canvasPoint, Color color, AttributedText? existingText,
+        Rect existingFrame, TextEditingCanvas canvas)
+    {
         Dismiss();
+        if (EditingAnnotation is { } previous && canvas.Annotations.Contains(previous))
+            canvas.Annotations = canvas.Annotations.Where(a => a != previous).ToList();
         parent = parentView;
         currentCanvas = canvas;
         bool reediting = !existingFrame.IsZeroSize;
@@ -123,11 +134,7 @@ public sealed class TextEditingController
             Commit(canvas);
         EditingAnnotation = annotation;
         RestoreState(annotation);
-        canvas.Annotations = canvas.Annotations.Where(a => a != annotation).ToList();
-        Show(parentView, annotation.TextDrawRect.TopLeft, annotation.Color,
-            annotation.AttributedText ?? new AttributedText([new AttributedTextRun(annotation.Text ?? "", annotation.FontFamilyName,
-                annotation.FontSize, annotation.IsBold, annotation.IsItalic, annotation.IsUnderline, annotation.IsStrikethrough,
-                annotation.Color)], annotation.TextAlignment), annotation.TextDrawRect, canvas);
+        Show(parentView, annotation.TextDrawRect.TopLeft, annotation.Color, annotation.Text, annotation.TextDrawRect, canvas);
     }
 
     public void ToggleBold()
@@ -285,9 +292,9 @@ public sealed class TextEditingController
                     TextGlyphStrokeColor = GlyphStrokeEnabled ? GlyphStrokeColor : null,
                     TextImage = OutlineTextRenderer.RenderImage(richText, frame.Size, Inset, GlyphStrokeEnabled ? GlyphStrokeColor : null, SafeFontSize, ink)
                 };
-                canvas.Annotations = [.. canvas.Annotations, annotation];
                 canvas.UndoStack.Add(new UndoEntry.Added(annotation));
                 canvas.RedoStack.Clear();
+                canvas.Annotations = [.. canvas.Annotations, annotation];
             }
         }
         EditingAnnotation = null;

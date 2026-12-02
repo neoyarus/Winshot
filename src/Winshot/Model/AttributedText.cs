@@ -1,4 +1,5 @@
 using System.Windows.Documents;
+using System.Text;
 
 namespace Winshot;
 
@@ -7,19 +8,29 @@ public sealed record AttributedTextRun(string Text, string? FontFamily = null, d
 
 public sealed class AttributedText(IEnumerable<AttributedTextRun> runs, TextAlignment alignment = TextAlignment.Left)
 {
+    private const string RunDestination = @"{\*\winshotruns ";
+
     public List<AttributedTextRun> Runs { get; } = runs.ToList();
     public TextAlignment Alignment { get; set; } = alignment;
     public string Text => string.Concat(Runs.Select(run => run.Text));
 
     public AttributedText Clone() => new(Runs, Alignment);
 
-    // Keep the existing attributedTextRTF payload editable using standard RTF.
+    // Preserve exact run data in an RTF destination that other readers ignore.
+    // RTF itself rounds font sizes and cannot express translucent ink.
     public byte[] ToRtf()
     {
         var document = ToDocument();
         using var stream = new MemoryStream();
         new TextRange(document.ContentStart, document.ContentEnd).Save(stream, DataFormats.Rtf);
-        return stream.ToArray();
+        var value = new ModelRtfRuns(Alignment, Runs.Select(run => new ModelRtfRun(run.Text, run.FontFamily,
+            run.FontSize, run.Bold, run.Italic, run.Underline, run.Strikethrough, run.Foreground?.ToHexARGB())).ToArray());
+        var metadata = Encoding.ASCII.GetBytes(RunDestination + Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(value)) + "}");
+        var rtf = stream.GetBuffer().AsSpan(0, (int)stream.Length);
+        int insert = rtf.LastIndexOf((byte)'}');
+        if (insert < 0 || rtf.Length + metadata.Length > SavedCaptureValidation.MaximumRTFBytes)
+            throw new InvalidOperationException("Rich text exceeds the supported RTF size.");
+        return [.. rtf[..insert], .. metadata, .. rtf[insert..]];
     }
 
     public static AttributedText? FromRtf(byte[] rtf)
@@ -28,12 +39,32 @@ public sealed class AttributedText(IEnumerable<AttributedTextRun> runs, TextAlig
             return null;
         try
         {
+            // Older records contain ordinary RTF, so they use WPF's importer.
+            var marker = Encoding.ASCII.GetBytes(RunDestination);
+            int start = rtf.AsSpan().LastIndexOf(marker);
+            if (start >= 0)
+            {
+                var tail = rtf.AsSpan(start + marker.Length);
+                int length = tail.IndexOf((byte)'}');
+                if (length < 0)
+                    return null;
+                var metadata = Convert.FromBase64String(Encoding.ASCII.GetString(tail[..length]));
+                if (JsonSerializer.Deserialize<ModelRtfRuns>(metadata) is not { Runs: { } runs } value ||
+                    runs.Any(run => run is null))
+                    return null;
+                return new AttributedText(runs.Select(run => new AttributedTextRun(run.Text ?? "", run.FontFamily,
+                    run.FontSize is { } size ? SavedCaptureValidation.Bounded(size, 1, 4096, 20) : null,
+                    run.Bold, run.Italic, run.Underline, run.Strikethrough,
+                    ColorExtensions.TryParseHex(run.Foreground, out var ink) ? ink : null)),
+                    Enum.IsDefined(value.Alignment) ? value.Alignment : TextAlignment.Left);
+            }
+
             var document = NewDocument();
             using var stream = new MemoryStream(rtf, writable: false);
             new TextRange(document.ContentStart, document.ContentEnd).Load(stream, DataFormats.Rtf);
             return FromDocument(document);
         }
-        catch (Exception e) when (e is ArgumentException or IOException or InvalidOperationException or
+        catch (Exception e) when (e is ArgumentException or IOException or InvalidOperationException or FormatException or JsonException or
                                     System.Runtime.InteropServices.COMException)
         {
             return null;
@@ -55,16 +86,30 @@ public sealed class AttributedText(IEnumerable<AttributedTextRun> runs, TextAlig
         document.Blocks.Add(paragraph);
         foreach (var item in Runs)
         {
-            var run = new Run(item.Text)
+            var family = OutlineTextRenderer.Font(item.FontFamily);
+            var size = SavedCaptureValidation.Bounded(item.FontSize ?? 20, 1, 4096, 20);
+            var decorations = OutlineTextRenderer.Decorations(item.Underline, item.Strikethrough);
+            var brush = (item.Foreground ?? Colors.Black).ToBrush();
+
+            void Append(Inline inline)
             {
-                FontFamily = OutlineTextRenderer.Font(item.FontFamily),
-                FontSize = SavedCaptureValidation.Bounded(item.FontSize ?? 20, 1, 4096, 20),
-                FontWeight = item.Bold ? FontWeights.Bold : FontWeights.Normal,
-                FontStyle = item.Italic ? FontStyles.Italic : FontStyles.Normal,
-                TextDecorations = OutlineTextRenderer.Decorations(item.Underline, item.Strikethrough),
-                Foreground = (item.Foreground ?? Colors.Black).ToBrush()
-            };
-            paragraph.Inlines.Add(run);
+                inline.FontFamily = family;
+                inline.FontSize = size;
+                inline.FontWeight = item.Bold ? FontWeights.Bold : FontWeights.Normal;
+                inline.FontStyle = item.Italic ? FontStyles.Italic : FontStyles.Normal;
+                inline.TextDecorations = decorations;
+                inline.Foreground = brush;
+                paragraph.Inlines.Add(inline);
+            }
+
+            var lines = item.Text.ReplaceLineEndings("\n").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (i > 0)
+                    Append(new LineBreak());
+                if (lines[i].Length > 0)
+                    Append(new Run(lines[i]));
+            }
         }
         return document;
     }
@@ -82,11 +127,18 @@ public sealed class AttributedText(IEnumerable<AttributedTextRun> runs, TextAlig
                 runs.Add(run);
         }
 
-        static AttributedTextRun ReadRun(Inline inline, string text) => new(text, inline.FontFamily.Source,
-            inline.FontSize, inline.FontWeight.ToOpenTypeWeight() >= 600, inline.FontStyle != FontStyles.Normal,
-            inline.TextDecorations.Any(d => d.Location == TextDecorationLocation.Underline),
-            inline.TextDecorations.Any(d => d.Location == TextDecorationLocation.Strikethrough),
-            (inline.Foreground as SolidColorBrush)?.Color);
+        static AttributedTextRun ReadRun(Inline inline, string text)
+        {
+            bool underline = false, strikethrough = false;
+            for (Inline? part = inline; part is not null; part = part.Parent as Inline)
+            {
+                underline |= part.TextDecorations.Any(d => d.Location == TextDecorationLocation.Underline);
+                strikethrough |= part.TextDecorations.Any(d => d.Location == TextDecorationLocation.Strikethrough);
+            }
+            return new AttributedTextRun(text, inline.FontFamily.Source, inline.FontSize,
+                inline.FontWeight.ToOpenTypeWeight() >= 600, inline.FontStyle != FontStyles.Normal,
+                underline, strikethrough, (inline.Foreground as SolidColorBrush)?.Color);
+        }
 
         void ReadInlines(InlineCollection inlines)
         {
@@ -152,4 +204,8 @@ public sealed class AttributedText(IEnumerable<AttributedTextRun> runs, TextAlig
         }
         return new AttributedText(runs, alignment);
     }
+
+    private sealed record ModelRtfRuns(TextAlignment Alignment, ModelRtfRun[] Runs);
+    private sealed record ModelRtfRun(string? Text, string? FontFamily, double? FontSize, bool Bold, bool Italic,
+        bool Underline, bool Strikethrough, string? Foreground);
 }

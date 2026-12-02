@@ -1,13 +1,15 @@
-﻿namespace Winshot;
+namespace Winshot;
 
 public partial class Annotation
 {
     public void Draw(DrawingContext dc) => Draw(dc, SourceImage is { } image ? BitmapUtil.ScaleOf(image) : null);
 
     // Pass the capture's pixel/DIP scale at composition time for ruler labels.
-    public void Draw(DrawingContext dc, double? captureScale)
+    public void Draw(DrawingContext dc, double? captureScale) => Draw(dc, captureScale, includeRotation: true);
+
+    private void Draw(DrawingContext dc, double? captureScale, bool includeRotation)
     {
-        bool rotated = SupportsRotation && Rotation != 0;
+        bool rotated = includeRotation && SupportsRotation && Rotation != 0;
         if (rotated)
         {
             var center = Center(BoundingRect);
@@ -296,13 +298,13 @@ public partial class Annotation
         string label;
         if (MeasureCalibration is { IsValid: true } calibration)
             label = width * scale < 3 ? calibration.Format(height) : height * scale < 3 ? calibration.Format(width)
-                : $"{calibration.Format(distance)} ({calibration.Format(width)} Ã— {calibration.Format(height)})";
+                : $"{calibration.Format(distance)} ({calibration.Format(width)} × {calibration.Format(height)})";
         else
         {
             string unit = MeasureInPoints ? "pt" : "px";
             double s = MeasureInPoints ? 1 : scale;
             long w = (long)(width * s), h = (long)(height * s);
-            label = w < 3 ? $"{h}{unit}" : h < 3 ? $"{w}{unit}" : $"{(long)(distance * s)}{unit} ({w} Ã— {h})";
+            label = w < 3 ? $"{h}{unit}" : h < 3 ? $"{w}{unit}" : $"{(long)(distance * s)}{unit} ({w} × {h})";
         }
 
         var text = UIFonts.Text(label, 11, Colors.White, UIFonts.Weight.Semibold, mono: true);

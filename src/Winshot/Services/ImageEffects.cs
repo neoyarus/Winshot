@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Winshot;
 
 public enum ImageEffectPreset { None, Noir, Mono, Sepia, Chrome, Fade, Instant, Vivid }
@@ -28,6 +30,8 @@ public sealed record ImageEffectsConfig(ImageEffectPreset Preset = ImageEffectPr
 
 public static class ImageEffects
 {
+    private static readonly ConditionalWeakTable<BitmapSource, PreviewSource> PreviewSources = new();
+
     public static BitmapSource Apply(BitmapSource image, ImageEffectsConfig config)
     {
         if (config.IsIdentity)
@@ -70,10 +74,36 @@ public static class ImageEffects
         int longest = Math.Max(image.PixelWidth, image.PixelHeight);
         if (longest <= maxDimension)
             return Apply(image, config);
-        double factor = (double)maxDimension / longest;
-        var preview = BitmapUtil.Resize(image, Math.Max(1, (int)Math.Round(image.PixelWidth * factor)),
-            Math.Max(1, (int)Math.Round(image.PixelHeight * factor)), image.DpiX * factor);
+        var preview = image.IsFrozen
+            ? PreviewSources.GetOrCreateValue(image).Get(image, maxDimension, longest)
+            : ResizePreview(image, maxDimension, longest);
         return Apply(preview, config);
+    }
+
+    private static BitmapSource ResizePreview(BitmapSource source, int maxDimension, int longest)
+    {
+        double factor = (double)maxDimension / longest;
+        return BitmapUtil.Resize(source, Math.Max(1, (int)Math.Round(source.PixelWidth * factor)),
+            Math.Max(1, (int)Math.Round(source.PixelHeight * factor)), source.DpiX * factor);
+    }
+
+    private sealed class PreviewSource
+    {
+        private BitmapSource? image;
+        private int dimension;
+
+        internal BitmapSource Get(BitmapSource source, int maxDimension, int longest)
+        {
+            lock (this)
+            {
+                if (image is null || dimension != maxDimension)
+                {
+                    image = ResizePreview(source, maxDimension, longest);
+                    dimension = maxDimension;
+                }
+                return image;
+            }
+        }
     }
 
     public static BitmapSource PresetSwatch(ImageEffectPreset preset, double size)

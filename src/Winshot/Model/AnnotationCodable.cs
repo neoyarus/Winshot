@@ -34,7 +34,7 @@ public sealed class CodableAnnotation
     [JsonPropertyName("controlPointXY")] public double[]? ControlPointXY { get; set; }
     [JsonPropertyName("anchorPoints")] public double[]?[]? AnchorPoints { get; set; }
     [JsonPropertyName("rotation")] public double Rotation { get; set; }
-    [JsonPropertyName("isRounded")] public bool IsRounded { get; set; }
+    [JsonPropertyName("isRounded")] public bool? IsRounded { get; set; }
     [JsonPropertyName("rectCornerRadius")] public double RectCornerRadius { get; set; }
     [JsonPropertyName("lineStyle")] public int LineStyle { get; set; }
     [JsonPropertyName("arrowStyle")] public int ArrowStyle { get; set; }
@@ -115,7 +115,7 @@ public sealed class CodableAnnotation
                 ControlPointXY = root.Decode<double[]?>("controlPointXY", default, options),
                 AnchorPoints = root.Decode<double[]?[]?>("anchorPoints", default, options),
                 Rotation = root.Decode<double>("rotation", default, options),
-                IsRounded = root.Decode<bool>("isRounded", default, options),
+                IsRounded = root.Decode<bool?>("isRounded", default, options),
                 RectCornerRadius = root.Decode<double>("rectCornerRadius", default, options),
                 LineStyle = root.Decode<int>("lineStyle", default, options),
                 ArrowStyle = root.Decode<int>("arrowStyle", default, options),
@@ -164,7 +164,7 @@ public partial class Annotation
         ControlPointXY = ControlPoint is { } control ? EncodePoint(control) : null,
         AnchorPoints = AnchorPoints?.Select(EncodePoint).ToArray(),
         Rotation = Rotation,
-        IsRounded = IsRounded,
+        IsRounded = IsRounded ? true : null,
         RectCornerRadius = RectCornerRadius,
         LineStyle = (int)LineStyle,
         ArrowStyle = (int)ArrowStyle,
@@ -213,7 +213,7 @@ public partial class Annotation
             ControlPoint = SavedCaptureValidation.Point(value.ControlPointXY),
             AnchorPoints = DecodePoints(value.AnchorPoints),
             Rotation = SavedCaptureValidation.Bounded(value.Rotation, -1_000_000, 1_000_000, 0),
-            IsRounded = value.IsRounded,
+            IsRounded = value.IsRounded ?? false,
             RectCornerRadius = SavedCaptureValidation.Bounded(value.RectCornerRadius, 0, 1024, 0),
             LineStyle = EnumValue<LineStyle>(value.LineStyle),
             ArrowStyle = EnumValue<ArrowStyle>(value.ArrowStyle),
