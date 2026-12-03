@@ -198,14 +198,21 @@ Shortcuts Windows or another app already uses (`PrtScn`, `Win+Shift+S`, a graphi
 
 ## Differences from macshot
 
-Winshot keeps macshot's UI, UX and feature set, and changes only what Windows requires:
+Winshot keeps macshot's UI, UX and feature set. Every difference is deliberate and listed here.
+
+**Required by Windows**
 
 - Menu bar icon → system tray icon; Finder → File Explorer; ⌘ → `Ctrl`, ⌥ → `Alt`; Retina → high-DPI wording.
 - macOS-only items are absent: permission onboarding, Liquid Glass, Dock behaviour, Apple's on-device translation (Google Translate is used), SF Symbol names for the tray icon (presets remain).
 - Icons: SF Symbols may not be used outside Apple platforms, so the closest Phosphor glyphs (MIT) are used.
 - OCR uses Windows OCR; QR via ZXing; background removal via a bundled ISNet model and Auto-Redact's people via a bundled YOLOX-S model (ONNX Runtime), since Windows has no built-in subject or person detection.
-- Winshot launches at login by default, so its capture shortcuts work after every sign-in.
 - Recording uses Windows.Graphics.Capture + Media Foundation. Hardware H.264 encoders that are known to crash (AMD Adrenalin 32.0.32029.2010's `amdh264enc64.dll`), or that ever crashed Winshot, are bypassed in favour of the Windows software encoder.
+- Settings credits the original ("Based on macshot by sw33tLie") where macshot says "Made by sw33tLie".
+
+**Chosen for Windows users**
+
+- Shortcuts: each action can have up to four global shortcuts (Settings → Shortcuts adds +, × and reset controls), and Capture Area also defaults to PrtScn and Win+Shift+S, the keys Windows users already press for screenshots. Shortcuts that Windows or another app already uses are taken over while Winshot runs.
+- Winshot launches at login by default, so its capture shortcuts work after every sign-in.
 
 ---
 

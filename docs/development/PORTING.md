@@ -9,7 +9,9 @@ Stack: **C# 14 / .NET 10 / WPF**, x64, resident tray app. No Electron, no web vi
    spacing, colors, corner radii, icons, wording, ordering of controls, menus, tooltips, keyboard and
    mouse behaviour, animations and timings. Read the Swift source for exact numbers and copy them.
 2. **Never add UI** that macshot does not have: no new buttons, labels, text, text areas, pills,
-   badges, banners, hints, onboarding, "coming soon" notes or debug UI.
+   badges, banners, hints, onboarding, "coming soon" notes or debug UI. The only exceptions are the
+   deliberate differences the maintainer decided on, listed in README.md → "Differences from macshot"
+   (for example, several shortcuts per action). Don't add new ones on your own; propose them first.
 3. **Only change text when the OS makes it unavoidable.** All strings go through `L("English key")`
    with the *exact macshot key*; `PlatformText` already rewrites macshot→Winshot, Finder→File Explorer,
    ⌘⇧⌥⌃ glyphs→Ctrl/Shift/Alt/Win, "menu bar"→"system tray", Retina→high-DPI, System Settings→Windows
