@@ -11,7 +11,8 @@ namespace Winshot;
 /// MOD_* flags (Alt=1, Control=2, Shift=4, Win=8). NoRepeat is registration-only.
 /// A true hotkeyDisabled_{slot} overrides both a saved chord and its default.
 /// An action can have up to <see cref="MaxHotkeysPerSlot"/> shortcuts: the first lives in the original keys,
-/// the others in {prefix}Additional as [{"keyCode":…,"modifiers":…}].
+/// the others in {prefix}Additional as [{"keyCode":…,"modifiers":…}]. An action with no saved first shortcut
+/// uses <see cref="DefaultHotkeys"/>.
 /// </remarks>
 public sealed class HotkeyManager
 {
@@ -26,7 +27,7 @@ public sealed class HotkeyManager
         GlobalHotkeys.Modifiers.Alt | GlobalHotkeys.Modifiers.Control |
         GlobalHotkeys.Modifiers.Shift | GlobalHotkeys.Modifiers.Win;
 
-    public const int MaxHotkeysPerSlot = 3;
+    public const int MaxHotkeysPerSlot = 4;
     public const uint PrintScreenKey = 0x2C; // VK_SNAPSHOT
 
     public static HotkeyManager Shared { get; } = new(GlobalHotkeys.Register, GlobalHotkeys.Unregister);
@@ -130,29 +131,36 @@ public sealed class HotkeyManager
         foreach (var (slot, callback) in _callbacks) Arm(slot, callback);
     }
 
-    public static (uint KeyCode, GlobalHotkeys.Modifiers Modifiers) ReadHotkey(HotkeySlot slot)
+    /// <summary>An action's first shortcut, or (0, None) when it has none.</summary>
+    public static (uint KeyCode, GlobalHotkeys.Modifiers Modifiers) ReadHotkey(HotkeySlot slot) =>
+        ReadHotkeys(slot) is [var first, ..] ? first : default;
+
+    /// <summary>
+    /// Every shortcut of an action, first one first (empty when none). An action nobody changed has its defaults,
+    /// except any default another action was explicitly given: the user's choice wins.
+    /// </summary>
+    public static List<(uint KeyCode, GlobalHotkeys.Modifiers Modifiers)> ReadHotkeys(HotkeySlot slot) =>
+        SavedHotkeys(slot) ?? DefaultHotkeys(slot)
+            .Where(hotkey => !Enum.GetValues<HotkeySlot>().Any(other => other != slot && SavedHotkeys(other)?.Contains(hotkey) == true))
+            .ToList();
+
+    /// <summary>The shortcuts saved for an action, or null while it uses its defaults.</summary>
+    private static List<(uint KeyCode, GlobalHotkeys.Modifiers Modifiers)>? SavedHotkeys(HotkeySlot slot)
     {
-        if (Defaults.Bool(slot.DisabledKey)) return default;
+        if (Defaults.Bool(slot.DisabledKey)) return [];
         var key = (uint)Defaults.Integer(slot.KeyCodeKey);
         var mods = (GlobalHotkeys.Modifiers)Defaults.Integer(slot.ModifiersKey);
-        if (key == 0 && mods == 0) return (slot.DefaultKeyCode, slot.DefaultModifiers);
+        if (key == 0 && mods == 0) return null;
         mods &= BindingModifiers;
-        return IsBindable(key, mods) ? (key, mods) : default;
-    }
-
-    /// <summary>Every shortcut of an action, first one first (empty when none).</summary>
-    public static List<(uint KeyCode, GlobalHotkeys.Modifiers Modifiers)> ReadHotkeys(HotkeySlot slot)
-    {
-        var primary = ReadHotkey(slot);
-        if (primary.KeyCode == 0) return [];
-        List<(uint, GlobalHotkeys.Modifiers)> hotkeys = [primary];
+        if (!IsBindable(key, mods)) return [];
+        List<(uint KeyCode, GlobalHotkeys.Modifiers Modifiers)> hotkeys = [(key, mods)];
         if (Defaults.Json(slot.AdditionalKey) is JsonArray extras)
         {
             foreach (var item in extras.OfType<JsonObject>())
             {
                 if (hotkeys.Count == MaxHotkeysPerSlot) break;
-                if (!TryNumber(item["keyCode"], out long key) || !TryNumber(item["modifiers"], out long mods)) continue;
-                var hotkey = ((uint)Math.Clamp(key, 0, 0xFF), (GlobalHotkeys.Modifiers)(uint)Math.Clamp(mods, 0, 0xF) & BindingModifiers);
+                if (!TryNumber(item["keyCode"], out long extraKey) || !TryNumber(item["modifiers"], out long extraMods)) continue;
+                var hotkey = ((uint)Math.Clamp(extraKey, 0, 0xFF), (GlobalHotkeys.Modifiers)(uint)Math.Clamp(extraMods, 0, 0xF) & BindingModifiers);
                 if (IsBindable(hotkey.Item1, hotkey.Item2) && !hotkeys.Contains(hotkey)) hotkeys.Add(hotkey);
             }
         }
@@ -168,8 +176,20 @@ public sealed class HotkeyManager
         catch (Exception e) when (e is JsonException or FormatException or OverflowException) { return false; }
     }
 
-    public static List<(uint KeyCode, GlobalHotkeys.Modifiers Modifiers)> DefaultHotkeys(HotkeySlot slot) =>
-        slot.DefaultKeyCode == 0 ? [] : [(slot.DefaultKeyCode, slot.DefaultModifiers)];
+    /// <summary>
+    /// Capture Area also takes PrtScn and Win+Shift+S by default, so Winshot replaces Snipping Tool and Lightshot as
+    /// soon as it's installed. Every other action has macshot's single default (or none).
+    /// </summary>
+    public static List<(uint KeyCode, GlobalHotkeys.Modifiers Modifiers)> DefaultHotkeys(HotkeySlot slot) => slot switch
+    {
+        HotkeySlot.CaptureArea =>
+        [
+            (slot.DefaultKeyCode, slot.DefaultModifiers),
+            (PrintScreenKey, GlobalHotkeys.Modifiers.None),
+            ('S', GlobalHotkeys.Modifiers.Win | GlobalHotkeys.Modifiers.Shift),
+        ],
+        _ => slot.DefaultKeyCode == 0 ? [] : [(slot.DefaultKeyCode, slot.DefaultModifiers)],
+    };
 
     public static bool IsDefault(HotkeySlot slot) => ReadHotkeys(slot).SequenceEqual(DefaultHotkeys(slot));
 
@@ -218,7 +238,7 @@ public sealed class HotkeyManager
         SaveHotkeys(slot, hotkeys);
     }
 
-    /// <summary>Back to the action's single default shortcut (or none), taking it from another action if needed.</summary>
+    /// <summary>Back to the action's default shortcuts (or none), taking them from other actions if needed.</summary>
     public static List<HotkeySlot> ResetHotkeys(HotkeySlot slot)
     {
         var defaults = DefaultHotkeys(slot);

@@ -270,6 +270,7 @@ public class ToolShortcutTests : ShortcutDefaultsTest
 public class HotkeyManagerTests : ShortcutDefaultsTest
 {
     private const Mods DefaultModifiers = Mods.Control | Mods.Shift;
+    private const Mods WinShift = Mods.Win | Mods.Shift;
 
     [Fact]
     public void SlotsHaveUniqueKeysAndReadableLabels()
@@ -326,9 +327,61 @@ public class HotkeyManagerTests : ShortcutDefaultsTest
         Assert.Equal([Slot.CaptureLastArea], HotkeyManager.AssignHotkey(Slot.ClearHistory, 0x83, Mods.Alt));
         Assert.Equal((0u, Mods.None), HotkeyManager.ReadHotkey(Slot.CaptureLastArea));
         Assert.Equal([Slot.CaptureArea], HotkeyManager.AssignHotkey(Slot.CaptureLastArea, 'X', DefaultModifiers));
-        Assert.Equal((0u, Mods.None), HotkeyManager.ReadHotkey(Slot.CaptureArea));
+        Assert.Equal([(0x2Cu, Mods.None), ((uint)'S', WinShift)], HotkeyManager.ReadHotkeys(Slot.CaptureArea));
         Assert.Equal([Slot.CaptureLastArea], HotkeyManager.AssignHotkey(Slot.CaptureArea, 'X', DefaultModifiers));
-        Assert.Equal(((uint)'X', DefaultModifiers), HotkeyManager.ReadHotkey(Slot.CaptureArea));
+        Assert.Equal([((uint)'X', DefaultModifiers)], HotkeyManager.ReadHotkeys(Slot.CaptureArea));
+    }
+
+    [Fact]
+    public void CaptureAreaTakesOverPrintScreenAndWinShiftSByDefault()
+    {
+        List<(uint, Mods)> expected = [((uint)'X', DefaultModifiers), (0x2Cu, Mods.None), ((uint)'S', WinShift)];
+        Assert.Equal(expected, HotkeyManager.ReadHotkeys(Slot.CaptureArea));
+        Assert.Equal(expected, HotkeyManager.DefaultHotkeys(Slot.CaptureArea));
+        Assert.True(HotkeyManager.IsDefault(Slot.CaptureArea));
+        Assert.Equal("Ctrl+Shift+X", HotkeyManager.MenuShortcut(Slot.CaptureArea));
+        Assert.False(Defaults.Has(Slot.CaptureArea.KeyCodeKey));
+
+        // Saving the same three explicitly (as 1.0.4 users did by hand) still counts as the default.
+        HotkeyManager.SaveHotkeys(Slot.CaptureArea, expected);
+        Assert.True(HotkeyManager.IsDefault(Slot.CaptureArea));
+        Assert.Equal(expected, HotkeyManager.ReadHotkeys(Slot.CaptureArea));
+    }
+
+    [Fact]
+    public void AShortcutTheUserGaveAnotherActionWinsOverADefault()
+    {
+        HotkeyManager.SaveHotkey(Slot.CaptureFullScreen, 0x2C, Mods.None);
+        HotkeyManager.ResolveDuplicateHotkeys();
+        Assert.Equal([(0x2Cu, Mods.None)], HotkeyManager.ReadHotkeys(Slot.CaptureFullScreen));
+        Assert.Equal([((uint)'X', DefaultModifiers), ((uint)'S', WinShift)], HotkeyManager.ReadHotkeys(Slot.CaptureArea));
+        Assert.False(HotkeyManager.IsDefault(Slot.CaptureArea));
+        Assert.False(Defaults.Has(Slot.CaptureArea.KeyCodeKey));
+
+        // Resetting Capture Area takes PrtScn back.
+        Assert.Equal([Slot.CaptureFullScreen], HotkeyManager.ResetHotkeys(Slot.CaptureArea));
+        Assert.Empty(HotkeyManager.ReadHotkeys(Slot.CaptureFullScreen));
+        Assert.Equal(HotkeyManager.DefaultHotkeys(Slot.CaptureArea), HotkeyManager.ReadHotkeys(Slot.CaptureArea));
+        Assert.True(HotkeyManager.IsDefault(Slot.CaptureArea));
+    }
+
+    [Fact]
+    public void TheDefaultsOfAllActionsAreArmedTogether()
+    {
+        var armed = new List<(uint KeyCode, Mods Modifiers)>();
+        int id = 0;
+        var manager = new HotkeyManager((key, mods, _) =>
+        {
+            armed.Add((key, mods));
+            return ++id;
+        }, _ => { });
+        Action none = () => { };
+        manager.RegisterAll(none, none, none, none, none, none, none, none, none, none, none, none, none);
+        Assert.Equal(8, armed.Count);
+        Assert.Equal(armed.Count, armed.Distinct().Count());
+        Assert.Contains((0x2Cu, Mods.None), armed);
+        Assert.Contains(((uint)'S', WinShift), armed);
+        Assert.Contains(((uint)'S', DefaultModifiers), armed);
     }
 
     [Fact]
@@ -354,36 +407,34 @@ public class HotkeyManagerTests : ShortcutDefaultsTest
     }
 
     [Fact]
-    public void AnActionKeepsUpToThreeShortcutsInOrder()
+    public void AnActionKeepsUpToFourShortcutsInOrder()
     {
         var slot = Slot.CaptureArea;
-        Assert.Empty(HotkeyManager.SetHotkey(slot, 1, 'X', Mods.Control | Mods.Win));
-        HotkeyManager.SetHotkey(slot, 2, 'X', Mods.Shift | Mods.Win);
-        Assert.Equal([('X', DefaultModifiers), ('X', Mods.Control | Mods.Win), ('X', Mods.Shift | Mods.Win)],
+        Assert.Empty(HotkeyManager.SetHotkey(slot, 3, 'X', Mods.Control | Mods.Win));
+        Assert.Equal([('X', DefaultModifiers), ((char)0x2C, Mods.None), ('S', WinShift), ('X', Mods.Control | Mods.Win)],
             HotkeyManager.ReadHotkeys(slot).Select(h => ((char)h.KeyCode, h.Modifiers)));
-        // A fourth is ignored, a repeat of one it already has changes nothing.
-        HotkeyManager.SetHotkey(slot, 3, 'Q', Mods.Alt);
-        HotkeyManager.SetHotkey(slot, 0, 'X', Mods.Shift | Mods.Win);
-        Assert.Equal(3, HotkeyManager.ReadHotkeys(slot).Count);
+        // A fifth is ignored, a repeat of one it already has changes nothing.
+        HotkeyManager.SetHotkey(slot, 4, 'Q', Mods.Alt);
+        HotkeyManager.SetHotkey(slot, 0, 'X', Mods.Control | Mods.Win);
+        Assert.Equal(4, HotkeyManager.ReadHotkeys(slot).Count);
         Assert.Equal(('X', DefaultModifiers), ((char)HotkeyManager.ReadHotkey(slot).KeyCode, HotkeyManager.ReadHotkey(slot).Modifiers));
         Assert.False(HotkeyManager.IsDefault(slot));
         Assert.Equal("Ctrl+Shift+X", HotkeyManager.MenuShortcut(slot));
 
         // Replacing one keeps its place; removing the first promotes the next.
-        HotkeyManager.SetHotkey(slot, 1, 0x2C, Mods.None);
-        Assert.Equal("PrtScn", HotkeyManager.DisplayString(HotkeyManager.ReadHotkeys(slot)[1].KeyCode, Mods.None));
+        HotkeyManager.SetHotkey(slot, 1, 'X', Mods.Shift | Mods.Win);
+        Assert.Equal("Win+Shift+X", HotkeyManager.DisplayString(HotkeyManager.ReadHotkeys(slot)[1].KeyCode, Mods.Shift | Mods.Win));
         HotkeyManager.RemoveHotkey(slot, 0);
-        Assert.Equal([(0x2Cu, Mods.None), ((uint)'X', Mods.Shift | Mods.Win)], HotkeyManager.ReadHotkeys(slot));
-        Assert.Equal("PrtScn", HotkeyManager.MenuShortcut(slot));
+        Assert.Equal([((uint)'X', Mods.Shift | Mods.Win), ((uint)'S', WinShift), ((uint)'X', Mods.Control | Mods.Win)],
+            HotkeyManager.ReadHotkeys(slot));
+        Assert.Equal("Win+Shift+X", HotkeyManager.MenuShortcut(slot));
 
-        HotkeyManager.RemoveHotkey(slot, 0);
-        HotkeyManager.RemoveHotkey(slot, 0);
-        Assert.Empty(HotkeyManager.ReadHotkeys(slot));
+        while (HotkeyManager.ReadHotkeys(slot).Count > 0) HotkeyManager.RemoveHotkey(slot, 0);
         Assert.Null(HotkeyManager.MenuShortcut(slot));
         Assert.False(HotkeyManager.IsDefault(slot));
 
         HotkeyManager.ResetHotkeys(slot);
-        Assert.Equal([('X', DefaultModifiers)], HotkeyManager.ReadHotkeys(slot).Select(h => ((char)h.KeyCode, h.Modifiers)));
+        Assert.Equal(HotkeyManager.DefaultHotkeys(slot), HotkeyManager.ReadHotkeys(slot));
         Assert.True(HotkeyManager.IsDefault(slot));
         Assert.False(Defaults.Has(slot.AdditionalKey));
     }
@@ -415,7 +466,7 @@ public class HotkeyManagerTests : ShortcutDefaultsTest
         Assert.Equal([((uint)'J', Mods.Alt), ((uint)'K', Mods.Alt), ((uint)'L', Mods.Alt)], HotkeyManager.ReadHotkeys(Slot.ClearHistory));
         HotkeyManager.ResolveDuplicateHotkeys();
         Assert.Equal([((uint)'J', Mods.Alt), ((uint)'L', Mods.Alt)], HotkeyManager.ReadHotkeys(Slot.ClearHistory));
-        Assert.Equal(2, HotkeyManager.ReadHotkeys(Slot.CaptureArea).Count);
+        Assert.Equal([((uint)'X', DefaultModifiers), ((uint)'K', Mods.Alt), ((uint)'S', WinShift)], HotkeyManager.ReadHotkeys(Slot.CaptureArea));
     }
 
     [Fact]
