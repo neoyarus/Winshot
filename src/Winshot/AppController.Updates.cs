@@ -118,8 +118,98 @@ public sealed partial class AppController
             Shell.Open(release.Url);
             return;
         }
+        var manifest = SignedManifestAsset(release);
+        if (manifest is not null && TryComponentUpdate(version, manifest, installer!.Size)) return;
         DownloadAndInstall(version, installer!, signature!);
     }
+
+    internal static ReleaseAsset? SignedManifestAsset(Release release) =>
+        release.Assets?.FirstOrDefault(a => string.Equals(a.Name, UpdateComponents.ManifestAssetName, StringComparison.OrdinalIgnoreCase) &&
+            IsGitHubDownload(a.DownloadUrl));
+
+    /// <summary>
+    /// Downloads only the parts of the release that differ from this install (<see cref="UpdateComponents"/>), then
+    /// quits and lets Winshot-Apply.exe copy them in, showing the same progress window and relaunching like Setup.
+    /// Returns false to use the full installer instead: an install from before component updates, a folder this user
+    /// can't write, parts adding up to the installer's size, or any failure.
+    /// </summary>
+    private bool TryComponentUpdate(string version, ReleaseAsset manifestAsset, long installerSize)
+    {
+        string installDirectory = Path.TrimEndingDirectorySeparator(AppPaths.InstallDirectory);
+        if (!File.Exists(Path.Combine(installDirectory, UpdateComponents.FileListName)) || !IsWritableDirectory(installDirectory))
+            return false;
+
+        var folder = Path.Combine(AppPaths.TempDirectory, "Updates", version);
+        TryDelete(folder);
+        string? applier = null;
+        var (outcome, error) = ProgressTaskDialog.Run(L("Downloading update…"), $"{PlatformText.AppName} {version}",
+            async (progress, token) =>
+            {
+                string json = await DownloadClient.GetStringAsync(manifestAsset.DownloadUrl, token);
+                var manifest = UpdateComponents.ReadSigned(json, UpdateVerification.TrustedPublicKeys);
+                UpdateComponents.Validate(manifest, IsGitHubDownload);
+                if (CompareReleaseVersions(manifest.Version, version) != 0)
+                    throw new InvalidDataException($"The update manifest is for {manifest.Version}, not {version}.");
+                var plan = await Task.Run(() => UpdateComponents.Plan(manifest, installDirectory, token), token);
+                Log.Info($"Update {version}: {plan.Files.Count} changed file(s) in {string.Join(", ", plan.Components.Select(c => c.Name))} " +
+                    $"({plan.DownloadSize:N0} bytes), {plan.Removals.Count} removed");
+                if (plan.DownloadSize >= installerSize) return;
+                applier = await UpdateComponents.StageAsync(manifest, plan, installDirectory, folder, OpenDownloadAsync, progress, token);
+            });
+
+        if (outcome == ProgressTaskDialog.Outcome.Cancelled)
+        {
+            TryDelete(folder);
+            return true;
+        }
+        if (outcome == ProgressTaskDialog.Outcome.Failed || applier is null)
+        {
+            if (error is not null) Log.Error("Component update failed; downloading the full installer", error);
+            TryDelete(folder);
+            return false;
+        }
+
+        RequestQuit(beforeShutdown: () =>
+        {
+            Process.Start(new ProcessStartInfo(applier, ApplierArguments(Path.Combine(AppPaths.LogsDirectory, "update-install.log"),
+                installDirectory, version)) { UseShellExecute = false });
+        });
+        return true;
+    }
+
+    private static async Task<Stream> OpenDownloadAsync(string url, CancellationToken token)
+    {
+        var response = await DownloadClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
+        try
+        {
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadAsStreamAsync(token);
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
+    }
+
+    private static bool IsWritableDirectory(string directory)
+    {
+        var probe = Path.Combine(directory, $".winshot-update-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllBytes(probe, []);
+            File.Delete(probe);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Winshot-Apply.exe takes Setup's arguments plus the install folder and the version it installs.</summary>
+    internal static string ApplierArguments(string logPath, string installDirectory, string version) =>
+        $"{InstallerArguments(logPath)} \"/DIR={Path.TrimEndingDirectorySeparator(installDirectory)}\" \"/VERSION={version}\"";
 
     /// <summary>The release's installer and its detached signature, matched by name (Winshot-Setup-*.exe + .sig).</summary>
     internal static (ReleaseAsset? Installer, ReleaseAsset? Signature) SignedInstaller(Release release)
@@ -133,9 +223,7 @@ public sealed partial class AppController
         return (installer, signature);
     }
 
-    private static bool IsGitHubDownload(string url) =>
-        Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.Host == "github.com" &&
-        uri.AbsolutePath.StartsWith("/neoyarus/Winshot/releases/download/", StringComparison.OrdinalIgnoreCase);
+    private static bool IsGitHubDownload(string url) => UpdateComponents.IsReleaseDownload(url);
 
     private void DownloadAndInstall(string version, ReleaseAsset installer, ReleaseAsset signature)
     {

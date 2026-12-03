@@ -1,6 +1,9 @@
 <#
 .SYNOPSIS
   Builds a self-contained Release of Winshot and packages it with Inno Setup.
+.DESCRIPTION
+  dist\publish ends up holding exactly the installed files, including Winshot-Apply.exe (component-update applier)
+  and update-files.json (every file's size, SHA-256 and part); release.ps1 builds the component update from it.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 1.0.0
 #>
@@ -47,6 +50,21 @@ Write-Host "==> Publishing Winshot $Version (self-contained, ReadyToRun)"
     -p:PublishReadyToRun=true -p:VersionPrefix=$versionPrefix -p:VersionSuffix=$versionSuffix -p:InformationalVersion=$Version `
     -p:DebugType=none -p:DebugSymbols=false -o $publish --nologo
 if ($LASTEXITCODE -ne 0) { throw "Publish failed" }
+
+# Everything the installer puts in the app folder comes from $publish, so component updates can list and ship it.
+Copy-Item (Join-Path $root "LICENSE") (Join-Path $publish "LICENSE.txt")
+Copy-Item (Join-Path $root "NOTICE.md") $publish
+Copy-Item (Join-Path $root "src\Winshot\Resources\THIRD-PARTY-NOTICES.txt") $publish
+
+Write-Host "==> Building the update applier"
+& $iscc /Q "/DApplyOnly" "/DOutputDir=$publish" (Join-Path $root "installer\Winshot.iss")
+if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (applier)" }
+
+Write-Host "==> Listing files for component updates"
+& $dotnet build (Join-Path $root "tools\UpdateSigner\UpdateSigner.csproj") -c Release --nologo -v q
+if ($LASTEXITCODE -ne 0) { throw "UpdateSigner build failed" }
+& (Join-Path $root "tools\UpdateSigner\bin\Release\net10.0-windows\UpdateSigner.exe") files $publish $Version
+if ($LASTEXITCODE -ne 0) { throw "Listing files failed" }
 
 Write-Host "==> Building installer"
 & $iscc "/DAppVersion=$Version" "/DNumericVersion=$versionPrefix" "/DPublishDir=$publish" "/DOutputDir=$dist" (Join-Path $root "installer\Winshot.iss")

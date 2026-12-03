@@ -1,5 +1,10 @@
 ; Winshot installer (Inno Setup 6). Built by scripts/build-installer.ps1.
 ; Per-user install (no admin rights needed), like dragging macshot into Applications.
+;
+; Built with /DApplyOnly it becomes Winshot-Apply.exe, which applies a component update: Winshot stages the changed
+; files in <stage>\files and the obsolete ones in <stage>\remove.txt, quits, and runs <stage>\Winshot-Apply.exe with
+; Setup's update arguments plus /DIR=<install folder> /VERSION=<version>. It is compiled without version defines so
+; its bytes only change when this script or Inno Setup does, and ships as its own "updater" part.
 
 #ifndef AppVersion
   #define AppVersion "1.0.0"
@@ -20,13 +25,35 @@
 #define AppPublisher "Winshot"
 #define AppURL "https://github.com/neoyarus/Winshot"
 
+; /DWinshotTest (scripts/test-component-update.ps1): a separate app id with no shortcuts, file associations,
+; relaunch or uninstall steps, so tests never touch the real installation.
+#ifdef WinshotTest
+  #define AppIdValue "{{6F1D0A57-2B9E-4C3A-A8D4-0E7C5B3F9A21}"
+#else
+  #define AppIdValue "{{9C4B2E71-3F0A-4F6B-8E2D-5A1C7B9D0E42}"
+#endif
+
 [Setup]
-AppId={{9C4B2E71-3F0A-4F6B-8E2D-5A1C7B9D0E42}
+AppId={#AppIdValue}
 AppName={#AppName}
+#ifdef ApplyOnly
+AppVersion={param:VERSION|0.0.0}
+AppVerName={#AppName} {param:VERSION|}
+OutputBaseFilename=Winshot-Apply
+UsePreviousAppDir=no
+DisableDirPage=yes
+DisableReadyPage=yes
+DisableFinishedPage=yes
+#else
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
+OutputBaseFilename=Winshot-Setup-{#AppVersion}
+DisableDirPage=auto
+LicenseFile=..\LICENSE
+#endif
 VersionInfoVersion={#NumericVersion}
-VersionInfoProductVersion={#AppVersion}
+VersionInfoProductVersion={#NumericVersion}
+VersionInfoProductTextVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
@@ -34,25 +61,30 @@ AppUpdatesURL={#AppURL}/releases
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-DisableDirPage=auto
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
 OutputDir={#OutputDir}
-OutputBaseFilename=Winshot-Setup-{#AppVersion}
 SetupIconFile=..\src\Winshot\Resources\Images\AppIcon.ico
 UninstallDisplayIcon={app}\{#AppExe}
+#ifdef WinshotTest
+UninstallDisplayName={#AppName} (update test)
+#else
 UninstallDisplayName={#AppName}
+#endif
+#ifdef WinshotTest
+Compression=none
+#else
 Compression=lzma2/ultra64
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
+#endif
 WizardStyle=modern
 CloseApplications=force
 RestartApplications=no
 ChangesAssociations=yes
-LicenseFile=..\LICENSE
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -61,11 +93,14 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+#ifdef ApplyOnly
+Source: "{src}\files\*"; DestDir: "{app}"; Flags: external ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+#else
+; build-installer.ps1 puts LICENSE.txt, NOTICE.md, THIRD-PARTY-NOTICES.txt, Winshot-Apply.exe and update-files.json here.
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
-Source: "..\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\src\Winshot\Resources\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+#endif
 
+#ifndef WinshotTest
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
@@ -100,6 +135,8 @@ Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsUpdateRelaunch
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/C taskkill /IM {#AppExe} /F"; Flags: runhidden; RunOnceId: "KillWinshot"
 
+#endif
+
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
 
@@ -117,6 +154,9 @@ var
   Waited: Integer;
 begin
   Result := True;
+#ifdef WinshotTest
+  Exit;
+#endif
   { An in-app update starts Setup just before Winshot quits: give it time to drain pending saves and exit. }
   Waited := 0;
   while CheckForMutexes(WinshotMutex) and (Waited < 120) do
@@ -133,6 +173,42 @@ begin
   end;
 end;
 
+#ifdef ApplyOnly
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if (ExpandConstant('{param:VERSION|}') = '') or not FileExists(ExpandConstant('{app}\{#AppExe}')) or
+     not DirExists(ExpandConstant('{src}\files')) then
+    Result := 'This applies an update downloaded by Winshot to an installed copy; run Winshot-Setup to install Winshot.';
+end;
+
+{ Files the new version no longer has (remove.txt, one path relative to the install folder per line). }
+procedure RemoveObsoleteFiles;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+  Name: String;
+begin
+  if not LoadStringsFromFile(ExpandConstant('{src}\remove.txt'), Lines) then Exit;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Name := Trim(Lines[I]);
+    if (Name <> '') and (Pos('..', Name) = 0) and (Pos(':', Name) = 0) and (Pos('/', Name) = 0) and (Copy(Name, 1, 1) <> '\') then
+    begin
+      if DeleteFile(ExpandConstant('{app}\') + Name) then
+        Log('Removed obsolete file: ' + Name);
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    RemoveObsoleteFiles;
+end;
+#endif
+
+#ifndef WinshotTest
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
@@ -142,3 +218,4 @@ begin
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Winshot');
   end;
 end;
+#endif

@@ -1,3 +1,4 @@
+using System.IO;
 using System.Security.Cryptography;
 
 namespace Winshot;
@@ -6,7 +7,8 @@ namespace Winshot;
 /// Verifies downloaded update installers (Sparkle's EdDSA check, done with ECDSA P-256 / SHA-256).
 /// Each release ships <c>Winshot-Setup-&lt;version&gt;.exe</c> plus <c>….exe.sig</c> (base64 IEEE P1363 r||s signature
 /// over the installer bytes) made by tools/UpdateSigner with the private key kept by the release owner.
-/// An installer that doesn't verify against one of these public keys is never run.
+/// An installer that doesn't verify against one of these public keys is never run. Component updates sign their
+/// manifest (<c>winshot-update.json</c>) the same way; it carries the SHA-256 of every package and file.
 /// </summary>
 public static class UpdateVerification
 {
@@ -24,13 +26,20 @@ public static class UpdateVerification
 
     internal static bool Verify(string installerPath, string signatureBase64, IEnumerable<string> publicKeys)
     {
+        using var stream = File.OpenRead(installerPath);
+        return VerifyHash(SHA256.HashData(stream), signatureBase64, publicKeys);
+    }
+
+    /// <summary>Checks a signature over <paramref name="data"/> (the component-update manifest).</summary>
+    internal static bool VerifyData(byte[] data, string signatureBase64, IEnumerable<string> publicKeys) =>
+        VerifyHash(SHA256.HashData(data), signatureBase64, publicKeys);
+
+    private static bool VerifyHash(byte[] hash, string signatureBase64, IEnumerable<string> publicKeys)
+    {
         byte[] signature;
         try { signature = Convert.FromBase64String(signatureBase64.Trim()); }
         catch (FormatException) { return false; }
         if (signature.Length != 64) return false;
-
-        byte[] hash;
-        using (var stream = File.OpenRead(installerPath)) hash = SHA256.HashData(stream);
 
         foreach (var publicKey in publicKeys)
         {

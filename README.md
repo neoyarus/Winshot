@@ -44,9 +44,10 @@ driver's Ctrl+Shift+S) are taken over while Winshot runs, with a low-level keybo
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Version 1.0.0
 ```
 
-The installer script runs the tests, fetches the background-removal model (`scripts/fetch-models.ps1`;
-set `WINSHOT_PYTHON` to a Python with `onnx` + `onnxconverter-common` to store it as FP16), publishes a
-self-contained ReadyToRun build and packages it with Inno Setup 6.
+The installer script runs the tests, fetches the AI models (`scripts/fetch-models.ps1`; set `WINSHOT_PYTHON`
+to a Python with `onnx` + `onnxconverter-common` to store them as FP16), publishes a self-contained ReadyToRun
+build and packages it with Inno Setup 6. Releases also publish component updates, so installed copies download only
+the parts that changed ([releasing](docs/development/RELEASING.md)).
 
 Run headless checks with `Winshot.exe --selftest <outDir> [filter]`. The desktop-session helpers
 `scripts/ui.ps1` and `scripts/run-interactive.ps1` use `--devtest`, which requires

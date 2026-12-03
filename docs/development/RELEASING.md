@@ -12,15 +12,63 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.1.0-beta
 `release.ps1` refuses to run unless you're on an up-to-date, clean `main` with `gh` signed in and the signing key present.
 It then:
 
-1. runs `scripts\build-installer.ps1` (tests → self-contained ReadyToRun publish → Inno Setup),
-2. signs `dist\Winshot-Setup-<version>.exe` → `….exe.sig` with `tools\UpdateSigner`,
-3. tags `v<version>`, pushes `main` and the tag,
-4. creates the GitHub Release with the installer and its signature (`--prerelease` for `-beta.N` versions).
+1. runs `scripts\build-installer.ps1`: tests, then a self-contained ReadyToRun publish, then `Winshot-Apply.exe` and
+   `update-files.json` in the publish folder, then Inno Setup;
+2. signs `dist\Winshot-Setup-<version>.exe` → `….exe.sig` with `tools\UpdateSigner`;
+3. builds the component update (`UpdateSigner release`) into `dist\update-<version>`: a package for every part the
+   previous release's manifest doesn't already have, plus the signed `winshot-update.json`;
+4. tags `v<version>`, pushes `main` and the tag;
+5. creates the GitHub Release with the installer, its signature and the component update (`--prerelease` for
+   `-beta.N` versions).
 
 Installed copies check `api.github.com/repos/neoyarus/Winshot/releases` once a day (Settings → General → "Check for
-updates automatically"), download the installer, verify the `.sig` against `UpdateVerification.TrustedPublicKeys`,
-quit, and run Setup silently with `/RELAUNCH=1`, which reinstalls in place and starts Winshot again. Pre-releases are
-offered only with "Check for beta updates" on. An installer without a valid signature is never run.
+updates automatically"). Pre-releases are offered only with "Check for beta updates" on.
+
+## Component updates
+
+The app is split into parts:
+
+| Part | Contents |
+|---|---|
+| `app` | `Winshot.dll`/`.exe`, config, notices |
+| `updater` | `Winshot-Apply.exe` |
+| `libraries` | NuGet packages |
+| `runtime` | .NET, WPF, Windows SDK projection |
+| `model-*` | one part per ONNX model |
+
+Each release's `winshot-update.json` lists every installed file with its size, SHA-256 and part, and for each part
+the URL, size and SHA-256 of its package (`<part>-<version>.pkg`: a tar of Brotli-compressed files). It is signed with
+the update key over the manifest's UTF-8 bytes.
+
+A package is uploaded only in the release where its part changed. Later manifests point at that earlier release's
+copy, so **never delete a stable release or its assets**. A stable release reuses parts only from stable releases, so
+betas can be deleted. A beta reuses from both.
+
+An installed copy (1.0.6 or later):
+
+1. verifies the manifest;
+2. hashes its own files against it;
+3. downloads only the parts with a missing or different file, from any older version straight to the newest;
+4. checks every package and file against the manifest;
+5. stages the changed files with the list of files to delete, then quits and runs `Winshot-Apply.exe` from the stage
+   folder with Setup's update arguments plus `/DIR` and `/VERSION`.
+
+`Winshot-Apply.exe` is `installer\Winshot.iss` built with `/DApplyOnly`. It copies the files in, deletes the obsolete
+ones, updates the version Windows lists, and relaunches Winshot like Setup does.
+
+Winshot downloads the signed installer instead when:
+
+- the install is older than 1.0.6 (no `update-files.json`);
+- the folder isn't writable;
+- the parts add up to the installer's size;
+- anything fails.
+
+An installer or package without a valid signature is never run.
+
+Check the whole flow without touching the installed Winshot with
+`powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1`. It installs a test copy under its own app
+id, updates it from local packages, verifies the result and uninstalls it. It needs this PC's signing key; nothing is
+uploaded.
 
 ## The update-signing key
 

@@ -6,6 +6,7 @@
 //   UpdateSigner verify <file>        check <file>.sig against the local key
 //   UpdateSigner export-backup        print the private key (base64 PKCS#8) to stdout — pipe it into `gh secret set`
 //   UpdateSigner import-backup <file> restore the key from a backup file (base64 PKCS#8), e.g. after recovery
+//   UpdateSigner files | release ...  component updates, see ComponentRelease.cs
 //
 // The private key lives in %APPDATA%\WinshotRelease\update-signing-key.dpapi, encrypted with Windows DPAPI for the
 // current user, so only this Windows account on this PC can read it. Its only other copy is the GitHub Actions
@@ -31,8 +32,14 @@ static class Program
                 case "verify" when args.Length == 2: return Verify(args[1]);
                 case "export-backup": Console.Write(Convert.ToBase64String(LoadKey().ExportPkcs8PrivateKey())); return 0;
                 case "import-backup" when args.Length == 2: return Import(args[1]);
+                case "files" when args.Length == 3: return ComponentRelease.WriteFileList(args[1], args[2]);
+                case "release": return ComponentRelease.Release(args[1..], SignData);
+                case "stage": return ComponentRelease.Stage(args[1..]);
                 default:
                     Console.Error.WriteLine("usage: UpdateSigner init | public-key | sign <file> | verify <file> | export-backup | import-backup <file>");
+                    Console.Error.WriteLine("       UpdateSigner files <publishDir> <version>");
+                    Console.Error.WriteLine("       UpdateSigner release --publish <dir> --version <v> --out <dir> --base-url <url> [--previous <manifest>]...");
+                    Console.Error.WriteLine("       UpdateSigner stage --manifest <file> --install <dir> --stage <dir> --packages <dir>...");
                     return 2;
             }
         }
@@ -77,6 +84,12 @@ static class Program
         var signature = key.SignData(stream, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
         File.WriteAllText(file + ".sig", Convert.ToBase64String(signature));
         return Verify(file);
+    }
+
+    static byte[] SignData(byte[] data)
+    {
+        using var key = LoadKey();
+        return key.SignData(data, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
     }
 
     static int Verify(string file)
