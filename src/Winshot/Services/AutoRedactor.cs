@@ -112,7 +112,7 @@ public static class AutoRedactor
         AnnotationTool redactTool, Color color, BitmapSource? sourceImage, Rect sourceImageBounds,
         Action<List<Annotation>> completion) =>
         Redact(screenshot, selectionRect, captureDrawRect, redactTool, color, sourceImage, sourceImageBounds, completion, 4,
-            (image, _) => BackgroundRemover.DetectForegroundRegionsAsync(image));
+            (image, _) => PersonDetector.DetectPeopleAsync(image));
 
     private static async void Redact(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect,
         AnnotationTool tool, Color color, BitmapSource? sourceImage, Rect sourceImageBounds,

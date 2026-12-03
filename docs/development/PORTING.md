@@ -173,7 +173,7 @@ tests in `tests/Winshot.Tests/<Area>/` (port the matching `reference/macshot/mac
 | Core Image filters | CPU pixel ops on BGRA spans (parallel/SIMD) or Direct2D effects; WPF `BlurEffect` only for on-screen previews |
 | Vision OCR | `Windows.Media.Ocr.OcrEngine` (user profile languages; pick engine per requested language when installed) |
 | Vision barcodes | **ZXing.Net** (QR + common 1D/2D) |
-| Vision face/person detection | `Windows.Media.FaceAnalysis.FaceDetector` (faces); person masks from the background-removal model |
+| Vision face/person detection | `Windows.Media.FaceAnalysis.FaceDetector` (faces); ONNX Runtime (CPU) running YOLOX-S shipped with the app, "person" class only (`PersonDetector`) |
 | Vision foreground mask (remove background) | ONNX Runtime (CPU) running an ISNet/U²-Net style salient-object model shipped with the app |
 | Speech → captions | `System.Speech.Recognition` (`SetInputToWaveFile`, dictation grammar), on-device |
 | Carbon global hotkeys | `GlobalHotkeys` (RegisterHotKey) |

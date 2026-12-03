@@ -28,7 +28,8 @@ driver's Ctrl+Shift+S) are taken over while Winshot runs, with a low-level keybo
   translation (Google Translate is used), SF Symbol names for the tray icon (presets remain).
 - Icons: SF Symbols may not be used outside Apple platforms, so the closest Phosphor glyphs (MIT) are used.
 - OCR uses Windows OCR (install a language's OCR pack in Windows Settings to recognise that language);
-  QR via ZXing; background removal via a bundled ISNet model (ONNX Runtime).
+  QR via ZXing; background removal via a bundled ISNet model and Auto-Redact's people via a bundled YOLOX-S
+  model (ONNX Runtime), since Windows has no built-in subject or person detection.
 - HEIC / AVIF saving needs Microsoft's HEIF / AV1 codec extensions; without them Winshot saves PNG.
 - Recording uses Windows.Graphics.Capture + Media Foundation. Hardware H.264 encoders that are known to
   crash (AMD Adrenalin 32.0.32029.2010's `amdh264enc64.dll`), or that ever crashed Winshot, are bypassed in

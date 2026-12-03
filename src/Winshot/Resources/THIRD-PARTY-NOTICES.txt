@@ -26,6 +26,7 @@ Components
 - C#/WinRT runtime WinRT.Runtime.dll, shipped in Microsoft.Windows.SDK.NET.Ref 10.0.22621.57. MIT. Copyright (c) Microsoft Corporation. C#/WinRT (https://github.com/microsoft/CsWinRT)
 - Phosphor Icons. MIT. Copyright (c) 2023 Phosphor Icons. Phosphor Icons (https://phosphoricons.com/)
 - ISNet background-removal model (isnet-general-use.onnx). Apache 2.0. Copyright attribution to Xuebin Qin and the DIS authors. rembg distributes the ONNX conversion. Winshot's build can store the model weights in FP16 while retaining FP32 inference. DIS project (https://github.com/xuebinqin/DIS) · rembg model release (https://github.com/danielgatis/rembg/releases/tag/v0.0.0)
+- YOLOX-S object-detection model (yolox_s.onnx), used to find people for Auto-Redact. Apache 2.0. Copyright (c) 2021-2022 Megvii Inc. All rights reserved. Winshot's build can store the model weights in FP16 while retaining FP32 inference. YOLOX (https://github.com/Megvii-BaseDetection/YOLOX) · Model release (https://github.com/Megvii-BaseDetection/YOLOX/releases/tag/0.1.1rc0)
 
 The following upstream packages also provide notices for third-party code they incorporate. The notice files are in the corresponding NuGet packages.
 

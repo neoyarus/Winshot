@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ZXing;
 using ZXing.QrCode;
 
@@ -79,6 +80,8 @@ internal static class IntelligenceSelfTests
         SelfTest.SavePng(image, Path.Combine(outDir, "bgremove-input.png"));
         var output = BackgroundRemover.RemoveBackgroundAsync(image).GetAwaiter().GetResult() ??
             throw new InvalidOperationException("ISNet produced no foreground image.");
+        if (output.PixelWidth != image.PixelWidth || output.PixelHeight != image.PixelHeight)
+            throw new InvalidOperationException("Background removal changed the image size.");
         var pixels = BitmapUtil.GetBgraPixels(output, out _);
         bool transparent = false, opaque = false;
         for (int i = 3; i < pixels.Length; i += 4)
@@ -89,6 +92,26 @@ internal static class IntelligenceSelfTests
         if (!transparent || !opaque) throw new InvalidOperationException("The foreground matte did not contain both opacity levels.");
         SelfTest.SavePng(output, Path.Combine(outDir, "bgremove-output.png"));
         return $"{image.PixelWidth}×{image.PixelHeight} → {output.PixelWidth}×{output.PixelHeight}, with a transparent background";
+    }
+
+    [SelfTestCheck("intelligence.people")]
+    public static string PersonDetection(string outDir)
+    {
+        if (!PersonDetector.IsAvailable) return "Skipped (YOLOX model absent)";
+        var image = BitmapUtil.Render(new Size(960, 540), 1, dc =>
+        {
+            dc.DrawRectangle(Brushes.WhiteSmoke, null, new Rect(0, 0, 960, 540));
+            dc.DrawRectangle(Brushes.SteelBlue, null, new Rect(0, 0, 960, 56));
+            for (int row = 0; row < 8; row++)
+                dc.DrawRoundedRectangle(row % 2 == 0 ? Brushes.LightGray : Brushes.Gainsboro, null,
+                    new Rect(40, 90 + row * 52, 600, 36), 6, 6);
+            dc.DrawRoundedRectangle(Brushes.DodgerBlue, null, new Rect(700, 90, 200, 44), 10, 10);
+        });
+        SelfTest.SavePng(image, Path.Combine(outDir, "people-input.png"));
+        var watch = Stopwatch.StartNew();
+        var people = PersonDetector.DetectPeopleAsync(image).GetAwaiter().GetResult();
+        if (people.Count != 0) throw new InvalidOperationException($"YOLOX found {people.Count} people in a window with none.");
+        return $"No people in a plain window ({watch.ElapsedMilliseconds} ms including model load)";
     }
 
     private static BitmapSource CreateQrCode()

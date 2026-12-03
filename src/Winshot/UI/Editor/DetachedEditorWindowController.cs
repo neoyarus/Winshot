@@ -565,7 +565,7 @@ public class DetachedEditorWindowController : OverlayViewDelegate
         if (view.CaptureSelectedRegion() is not { } image) return;
         try
         {
-            if (await BackgroundRemover.RemoveBackgroundAsync(image, trim: false) is not { } output) return;
+            if (await BackgroundRemover.RemoveBackgroundAsync(image) is not { } output) return;
             ImageEncoder.CopyToClipboard(output);
             PlayCopySound();
             AppController.Shared.ShowFloatingThumbnail(output);

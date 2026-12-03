@@ -12,7 +12,9 @@ public static class BackgroundRemover
 
     public static bool IsAvailable => File.Exists(ModelPath);
 
-    public static async Task<BitmapSource?> RemoveBackgroundAsync(BitmapSource image, bool trim = true,
+    /// <summary>The image at its own size with the background made transparent (macshot blends the
+    /// Vision mask over a clear canvas of the original extent), or null when nothing is kept.</summary>
+    public static async Task<BitmapSource?> RemoveBackgroundAsync(BitmapSource image,
         CancellationToken cancellationToken = default)
     {
         if (!image.IsFrozen) image = (BitmapSource)image.GetCurrentValueAsFrozen();
@@ -23,7 +25,7 @@ public static class BackgroundRemover
             var scaled = BitmapUtil.Resize(mask.Bitmap, image.PixelWidth, image.PixelHeight);
             var alpha = BitmapUtil.GetBgraPixels(scaled, out _);
             var pixels = BitmapUtil.GetBgraPixels(image, out int stride);
-            int left = image.PixelWidth, top = image.PixelHeight, right = -1, bottom = -1;
+            bool kept = false;
             for (int y = 0; y < image.PixelHeight; y++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -31,41 +33,15 @@ public static class BackgroundRemover
                 {
                     int offset = y * stride + x * 4;
                     pixels[offset + 3] = (byte)((pixels[offset + 3] * alpha[offset] + 127) / 255);
-                    if (pixels[offset + 3] == 0) continue;
-                    left = Math.Min(left, x);
-                    right = Math.Max(right, x);
-                    top = Math.Min(top, y);
-                    bottom = y;
+                    kept |= pixels[offset + 3] != 0;
                 }
             }
-            if (right < left) return null;
+            if (!kept) return null;
             var result = BitmapSource.Create(image.PixelWidth, image.PixelHeight, image.DpiX, image.DpiY,
                 PixelFormats.Bgra32, null, pixels, stride);
             result.Freeze();
-            return trim ? BitmapUtil.Crop(result, new Int32Rect(left, top, right - left + 1, bottom - top + 1)) : result;
+            return result;
         }, cancellationToken).ConfigureAwait(false);
-    }
-
-    public static Task<BitmapSource?> RemoveBackground(BitmapSource image) => RemoveBackgroundAsync(image);
-
-    public static async void RemoveBackground(BitmapSource image, Action<BitmapSource?> completion, bool trim = true)
-    {
-        BitmapSource? output = null;
-        try { output = await RemoveBackgroundAsync(image, trim).ConfigureAwait(false); }
-        catch (Exception error) { Log.Debug($"Background removal failed: {error.GetType().Name}"); }
-        if (Application.Current != null) MainThread.Async(() => completion(output));
-        else completion(output);
-    }
-
-    /// <summary>Connected foreground regions in top-left source pixel coordinates.</summary>
-    public static async Task<IReadOnlyList<Rect>> DetectForegroundRegionsAsync(BitmapSource image,
-        CancellationToken cancellationToken = default)
-    {
-        if (!image.IsFrozen) image = (BitmapSource)image.GetCurrentValueAsFrozen();
-        var mask = await CreateMaskAsync(image, cancellationToken).ConfigureAwait(false);
-        if (mask == null) return [];
-        return await Task.Run(() => FindRegions(mask, image.PixelWidth, image.PixelHeight, cancellationToken),
-            cancellationToken).ConfigureAwait(false);
     }
 
     private sealed record Mask(byte[] Pixels, int Width, int Height)
@@ -131,39 +107,5 @@ public static class BackgroundRemover
             Log.Debug($"Foreground mask failed: {error.GetType().Name}");
             return null;
         }
-    }
-
-    private static List<Rect> FindRegions(Mask mask, int sourceWidth, int sourceHeight, CancellationToken token)
-    {
-        var regions = new List<Rect>();
-        var queue = new Queue<int>();
-        var data = mask.Pixels;
-        double sx = (double)sourceWidth / mask.Width, sy = (double)sourceHeight / mask.Height;
-        for (int i = 0; i < data.Length; i++)
-        {
-            if (data[i] < 128) continue;
-            token.ThrowIfCancellationRequested();
-            data[i] = 0;
-            queue.Enqueue(i);
-            int left = mask.Width, right = 0, top = mask.Height, bottom = 0;
-            while (queue.TryDequeue(out int pixel))
-            {
-                int x = pixel % mask.Width, y = pixel / mask.Width;
-                left = Math.Min(left, x);
-                right = Math.Max(right, x);
-                top = Math.Min(top, y);
-                bottom = Math.Max(bottom, y);
-                for (int ny = Math.Max(y - 1, 0); ny <= Math.Min(y + 1, mask.Height - 1); ny++)
-                for (int nx = Math.Max(x - 1, 0); nx <= Math.Min(x + 1, mask.Width - 1); nx++)
-                {
-                    int neighbor = ny * mask.Width + nx;
-                    if (data[neighbor] < 128) continue;
-                    data[neighbor] = 0;
-                    queue.Enqueue(neighbor);
-                }
-            }
-            regions.Add(new Rect(left * sx, top * sy, (right - left + 1) * sx, (bottom - top + 1) * sy));
-        }
-        return regions;
     }
 }
