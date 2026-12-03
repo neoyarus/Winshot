@@ -4,21 +4,60 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Winshot is a free, open-source screenshot and screen recording tool for Windows.">
+  <meta name="theme-color" content="#211BEF">
   <title>Winshot</title>
   <link rel="icon" type="image/svg+xml" href="winshot-icon.svg">
   <link rel="stylesheet" href="site.css">
 </head>
 <body>
-  <main class="home">
-    <img class="app-icon" src="winshot-icon.svg" width="112" height="112" alt="">
-    <h1>Winshot</h1>
-    <p class="intro">A native, open-source screenshot tool for Windows with 19+ annotation tools, screen recording with a full video editor, OCR and translation, automatic redaction of personal information, scroll capture, and beautify. All free.</p>
-    <nav class="links" aria-label="Winshot">
-      <a class="download" href="https://github.com/neoyarus/Winshot/releases/latest">Download</a>
-      <a href="https://github.com/neoyarus/Winshot">GitHub repository</a>
-      <a href="privacy.html">Privacy policy</a>
-    </nav>
-    <footer>Based on <a href="https://github.com/sw33tLie/macshot">macshot by sw33tLie</a></footer>
+  <div class="glow"></div>
+
+  <nav aria-label="Winshot">
+    <div class="wrap">
+      <a href="./" class="logo"><img src="winshot-icon.svg" alt="" width="32" height="32">Winshot</a>
+      <div class="links">
+        <a href="privacy.html">Privacy policy</a>
+        <a href="https://github.com/neoyarus/Winshot">GitHub repository</a>
+        <a href="https://github.com/neoyarus/Winshot/releases/latest" class="btn btn-primary">Download</a>
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <img class="app-icon" src="winshot-icon.svg" width="96" height="96" alt="">
+        <h1>Winshot</h1>
+        <p class="sub">A native, open-source screenshot tool for Windows with 19+ annotation tools, screen recording with a full video editor, OCR and translation, automatic redaction of personal information, scroll capture, and beautify. All free.</p>
+        <div class="actions">
+          <a href="https://github.com/neoyarus/Winshot/releases/latest" class="btn btn-primary btn-big">
+            <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            Download
+          </a>
+          <a href="https://github.com/neoyarus/Winshot" class="btn btn-outline btn-big">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+            GitHub repository
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <section class="preview">
+      <div class="wrap">
+        <img src="assets/preview.png" width="700" height="446" alt="Winshot's capture overlay with an arrow, numbered markers, pixelate, blur, a highlighter, a measurement, a magnifier, text and emoji stamps over Wikipedia's Print Screen article">
+        <img class="preview-studio" src="assets/preview-studio.png" width="700" height="450" alt="Winshot Studio, the built-in video editor: background, pointer, zoom, keystrokes, camera and captions, with a timeline for zooms, cuts and titles">
+      </div>
+    </section>
   </main>
+
+  <footer>
+    <div class="wrap">
+      <p>Based on <a href="https://github.com/sw33tLie/macshot">macshot by sw33tLie</a></p>
+      <div class="links">
+        <a href="privacy.html">Privacy policy</a>
+      </div>
+      <p class="credit">Captured page: <a href="https://en.wikipedia.org/wiki/Print_Screen">Print Screen</a> on Wikipedia, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a></p>
+    </div>
+  </footer>
 </body>
 </html>

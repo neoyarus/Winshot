@@ -1,0 +1,49 @@
+<!doctype html>
+<!-- The joke "blue screen" behind one of the README capture previews (scripts/make-readme-images.ps1).
+     Rendered at 1130 × 720 CSS pixels; its QR code opens the Winshot repository. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Blue screen</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <style>
+    html, body { margin: 0; height: 100%; }
+    body {
+      background: #0078d7;
+      color: #fff;
+      font-family: "Segoe UI", sans-serif;
+      font-weight: 300;
+      overflow: hidden;
+    }
+    main { position: absolute; left: 198px; top: 112px; width: 690px; }
+    .face { font-size: 128px; line-height: 1; margin: 0 0 26px -6px; }
+    .message { font-size: 24px; line-height: 1.32; margin: 0 0 26px; }
+    .progress { font-size: 24px; margin: 0 0 40px; }
+    .details { display: flex; gap: 18px; align-items: flex-start; }
+    #qr { background: #fff; padding: 5px; width: 92px; height: 92px; flex: none; }
+    #qr img, #qr canvas { display: block; width: 92px; height: 92px; }
+    .info { font-size: 14px; line-height: 1.45; }
+    .info p { margin: 0 0 12px; }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="face">:(</p>
+    <p class="message">Your PC ran into a problem and needs to restart. We're just collecting some error info, and then we'll restart for you.</p>
+    <p class="progress"><span id="percent">20%</span> complete</p>
+    <div class="details">
+      <div id="qr"></div>
+      <div class="info">
+        <p id="more">For more information about this issue and possible fixes, visit https://www.windows.com/stopcode</p>
+        <p>If you call a support person, give them this info:<br><span id="stopcode">Stop code: PRINT_SCREEN_TAKEN_OVER</span></p>
+      </div>
+    </div>
+  </main>
+  <script>
+    new QRCode(document.getElementById("qr"), {
+      text: "https://github.com/neoyarus/Winshot", width: 184, height: 184,
+      colorDark: "#0078d7", colorLight: "#ffffff", correctLevel: QRCode.CorrectLevel.M
+    });
+  </script>
+</body>
+</html>
