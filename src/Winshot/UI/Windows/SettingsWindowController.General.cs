@@ -23,7 +23,7 @@ public sealed partial class SettingsWindowController
         Put(stack, Indented(Note(L("Restart the app to fully apply the new language."))), 20);
 
         Heading(stack, L("Application"));
-        Put(stack, Indented(Toggle(L("Launch at login"), "launchAtLogin", changed: SetLaunchAtLogin)), 6);
+        Put(stack, Indented(Toggle(L("Launch at login"), "launchAtLogin", AppController.LaunchAtLoginByDefault, SetLaunchAtLogin)), 6);
         Put(stack, Indented(Toggle(L("Hide menu bar icon"), "hideMenuBarIcon",
             changed: hidden => AppController.Shared.SetMenuBarIconVisible(!hidden))), 4);
         Put(stack, Indented(Note(L("Hotkeys still work. To show the icon again, re-launch macshot."))), 10);

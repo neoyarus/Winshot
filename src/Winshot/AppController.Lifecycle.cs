@@ -179,13 +179,17 @@ public sealed partial class AppController
         });
     }
 
+    /// <summary>On unless the user turns it off (macshot defaults to off): Winshot's shortcuts, including PrtScn and
+    /// Win+Shift+S, only work while it runs, so it starts with Windows to replace Snipping Tool from install on.</summary>
+    internal const bool LaunchAtLoginByDefault = true;
+
     private static void SyncLaunchAtLogin()
     {
         try
         {
             const string path = @"Software\Microsoft\Windows\CurrentVersion\Run";
             using var run = Registry.CurrentUser.CreateSubKey(path);
-            if (Defaults.Bool("launchAtLogin"))
+            if (Defaults.Bool("launchAtLogin", LaunchAtLoginByDefault))
                 run.SetValue(AppInfo.Name, $"\"{AppPaths.ExecutablePath}\"");
             else
                 run.DeleteValue(AppInfo.Name, throwOnMissingValue: false);

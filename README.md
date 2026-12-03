@@ -18,8 +18,8 @@ and recordings (`%APPDATA%\Winshot`, `%LOCALAPPDATA%\Winshot`), like macshot kee
 
 macshot's ⌘ shortcuts map to Ctrl on Windows (⌘⇧X → Ctrl+Shift+X, ⌘C → Ctrl+C, …), ⌥ → Alt.
 Each action can have up to four global shortcuts (Settings → Shortcuts: click one to change it, + to add another),
-and PrtScn can be one of them. Capture Area defaults to Ctrl+Shift+X, PrtScn and Win+Shift+S, so Winshot replaces
-Snipping Tool's keys as soon as it's installed. Combinations Windows or another app already uses (Win+Shift+S, PrtScn,
+and PrtScn can be one of them. Capture Area defaults to Ctrl+Shift+X, PrtScn and Win+Shift+S, and Winshot launches at
+login by default (unlike macshot), so it replaces Snipping Tool's keys as soon as it's installed. Combinations Windows or another app already uses (Win+Shift+S, PrtScn,
 a graphics driver's Ctrl+Shift+S) are taken over while Winshot runs, with a low-level keyboard hook like PowerToys uses.
 
 ## Windows differences (unavoidable ones only)
