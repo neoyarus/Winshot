@@ -57,7 +57,8 @@ public static class ScrollFrameMatcher
         public List<PixelRange> DivergentSides { get; } = [];
     }
 
-    public static MatchResult? Match(Samples previous, Samples current, int hint = 0, int pinnedBottom = 0)
+    /// <param name="forward">The content can only have moved forward (auto-scroll turns the wheel one way).</param>
+    public static MatchResult? Match(Samples previous, Samples current, int hint = 0, int pinnedBottom = 0, bool forward = false)
     {
         if (previous.Width != current.Width || previous.Height != current.Height ||
             !previous.Columns.AsSpan().SequenceEqual(current.Columns) || current.Height < 16)
@@ -65,12 +66,39 @@ public static class ScrollFrameMatcher
         var change = ColumnChange(previous, current);
         if (MovingBand(change) is not { } band)
             return new MatchResult(0, new(0, current.ColumnCount), 0, []);
-        if (SpanningBand(change) is { } span && span != band && MatchInBand(previous, current, change, span, hint, pinnedBottom) is { } spanning)
+        if (SpanningBand(change) is { } span && span != band &&
+            MatchInBand(previous, current, change, span, hint, pinnedBottom, forward) is { } spanning)
             return spanning;
-        return MatchInBand(previous, current, change, band, hint, pinnedBottom);
+        return MatchInBand(previous, current, change, band, hint, pinnedBottom, forward);
     }
 
-    private static MatchResult? MatchInBand(Samples previous, Samples current, float[] change, PixelRange band, int hint, int pinnedBottom)
+    /// <summary>
+    /// The spacing of equally good shifts when they repeat at a regular interval (repeated lines), else null.
+    /// </summary>
+    private static int? Period(List<(int Shift, float Cost)> scored, float limit)
+    {
+        var best = new List<(int Shift, float Cost)>();
+        foreach (var entry in scored.Where(entry => entry.Cost <= limit).OrderBy(entry => entry.Shift))
+        {
+            if (best.Count > 0 && entry.Shift - best[^1].Shift <= 3)
+            {
+                if (entry.Cost < best[^1].Cost) best[^1] = entry;
+            }
+            else best.Add(entry);
+        }
+        if (best.Count < 2) return null;
+        int period = Enumerable.Range(1, best.Count - 1).Min(i => best[i].Shift - best[i - 1].Shift);
+        if (period < 8) return null;
+        for (int i = 1; i < best.Count; i++)
+        {
+            int gap = best[i].Shift - best[i - 1].Shift;
+            if (Abs(gap - (int)Round(gap / (double)period) * period) > 3) return null;
+        }
+        return period;
+    }
+
+    private static MatchResult? MatchInBand(Samples previous, Samples current, float[] change, PixelRange band, int hint,
+        int pinnedBottom, bool forward)
     {
         var (prev, cur, kept) = Informative(GetFeatures(previous, band), GetFeatures(current, band));
         float level = Texture(cur);
@@ -121,6 +149,23 @@ public static class ScrollFrameMatcher
             scored = masked;
         }
 
+        // Repeating content (the same lines over and over) matches equally well a whole period apart, and only the
+        // motion tells those shifts apart. Score the one that fits it: nearest the recent motion, or the smallest
+        // forward one when the scroll is known to go forward and nothing has moved yet.
+        if (Period(scored, chosen.Cost + Max(0.02f * level, chosen.Cost * 0.08f)) is int period)
+        {
+            int target = hint > 0 || !forward ? hint : ((chosen.Shift % period) + period) % period;
+            int nearest = chosen.Shift + (int)Round((target - chosen.Shift) / (double)period) * period;
+            bool masking = masked.Count > 0;
+            for (int shift = Max(-maximumBackShift, nearest - 2); shift <= Min(maximumShift, nearest + 2); shift++)
+            {
+                int candidate = shift;
+                if (scored.Exists(entry => entry.Shift == candidate)) continue;
+                float? cost = masking ? MaskedCost(prev, cur, shift, groups, unexplained, level) : BodyCost(prev, cur, shift, 1, level);
+                if (cost is float value) scored.Add((shift, value));
+            }
+        }
+
         // Thin overlaps can falsely match a large jump or a reversal while
         // scrolling steadily. Require stronger evidence for those shifts.
         if (hint > 0)
@@ -142,8 +187,9 @@ public static class ScrollFrameMatcher
         if (chosen.Cost > 0.45f * level) return null;
 
         float tolerance = Max(0.02f * level, chosen.Cost * 0.08f);
+        // While auto-scroll turns the content forward, a backward shift wins only by being clearly better.
         chosen = scored.Where(entry => entry.Cost <= chosen.Cost + tolerance && Abs(entry.Shift - chosen.Shift) > 3)
-            .Append(chosen).MinBy(entry => Abs((long)entry.Shift - hint));
+            .Append(chosen).MinBy(entry => (forward && entry.Shift < 0 ? 1 : 0, Abs((long)entry.Shift - hint)));
         if (chosen.Shift != 0)
         {
             float? still = scored.Where(entry => entry.Shift == 0).Select(entry => (float?)entry.Cost).FirstOrDefault()
@@ -679,11 +725,11 @@ public static class ScrollFrameMatcher
     public static List<int> CoarseCandidates(Features prev, Features cur, int maximumShift, int maximumBackShift,
         float level)
     {
-        const int factor = 4;
+        const int factor = 4, half = factor / 2;
         int columnStep = Max(1, cur.Width / 96);
-        int rows = cur.Height / factor, width = (cur.Width + columnStep - 1) / columnStep;
+        int rows = (cur.Height - half) / factor, width = (cur.Width + columnStep - 1) / columnStep;
         if (rows < 4) return [0];
-        Features Reduce(Features features)
+        Features Reduce(Features features, int phase)
         {
             var values = new float[rows * width];
             for (int row = 0; row < rows; row++)
@@ -692,24 +738,29 @@ public static class ScrollFrameMatcher
                 {
                     float sum = 0;
                     for (int k = 0; k < factor; k++)
-                        sum += features.Values[(row * factor + k) * features.Width + i * columnStep];
+                        sum += features.Values[(phase + row * factor + k) * features.Width + i * columnStep];
                     values[row * width + i] = sum / factor;
                 }
             }
             return new(width, rows, values);
         }
-        var a = Reduce(prev);
-        var b = Reduce(cur);
+        var b = Reduce(cur, 0);
         int back = maximumBackShift / factor, forward = maximumShift / factor;
         var shifts = Enumerable.Range(-back, back + forward + 1).ToArray();
-        var costs = ScoreBodyShifts(a, b, shifts, level, factor);
+        // Blocks of rows line up only for shifts that are whole blocks. Also compare blocks taken half a block
+        // lower, for the shifts in between: a list scrolling 90 rows lines up its similar rows (one row more or
+        // less) exactly at 48 and 132, and those would otherwise outscore 88 and 92, half a block off.
+        var costs = ScoreBodyShifts(Reduce(prev, 0), b, shifts, level, factor)
+            .Select(entry => (Shift: entry.Shift * factor, entry.Cost))
+            .Concat(ScoreBodyShifts(Reduce(prev, half), b, shifts, level, factor)
+                .Select(entry => (Shift: entry.Shift * factor + half, entry.Cost)))
+            .Where(entry => entry.Shift >= -maximumBackShift && entry.Shift <= maximumShift);
 
         var picks = new List<int>();
         foreach (var entry in costs.OrderBy(entry => entry.Cost))
         {
-            int shift = entry.Shift * factor;
-            if (!picks.All(pick => Abs(pick - shift) > 3 * factor)) continue;
-            picks.Add(shift);
+            if (!picks.All(pick => Abs(pick - entry.Shift) > 3 * factor)) continue;
+            picks.Add(entry.Shift);
             if (picks.Count == 4) break;
         }
         if (!picks.Contains(0)) picks.Add(0);
@@ -812,8 +863,47 @@ public static class ScrollFrameMatcher
                 sum += Abs(current.Value(row, column) - previous.Value(row, column));
             movesAbove[column] = sum / ((topRows + 1) / 2) > UnchangedThreshold;
         }
+        // Something pinned is one solid piece: each qualifying row must share columns with the rows below it and
+        // those columns must stay put in between. Repeated monospaced text matches itself in short scattered
+        // stretches (the same letters a period apart, in the rows that just scrolled in and have nothing to be
+        // compared with) and would otherwise add up to most of the frame, losing every step's new rows.
+        PixelRange? Continued(PixelRange columns, int row, PixelRange below, int belowRow)
+        {
+            var shared = new PixelRange(Max(columns.LowerBound, below.LowerBound), Min(columns.UpperBound, below.UpperBound));
+            if (shared.Count < minimumRun) return null;
+            for (int between = row + 1; between < belowRow; between++)
+                for (int column = shared.LowerBound; column < shared.UpperBound; column++)
+                    if (!Unchanged(between, column)) return null;
+            return shared;
+        }
+        // Evidence of pinning: the same here, but not what scrolling would have brought from below, nor gone where
+        // scrolling would have taken it. Rows that just came in have nothing below to compare; the previous
+        // frame's row must then not have moved up by the shift (repeated text matches itself in place a whole
+        // number of lines apart).
+        bool Stayed(int row, int column, float value) => row + shift < current.Height
+            ? Abs(value - previous.Value(row + shift, column)) > 4
+            : row < shift || Abs(value - current.Value(row - shift, column)) > 4;
+        // A plain line along the bottom edge (a window's border, the top of a plain bar) has no detail to qualify
+        // below, but stays put across the whole width while almost everything scrolling would bring differs.
+        // Blank rows between lines of text stay put too, but most of the text that scrolls over them is blank.
+        int edge = 0;
+        if (shift > 0)
+        {
+            for (int limit = Max(4, current.Height / 100); edge < limit; edge++)
+            {
+                int row = current.Height - 1 - edge, still = 0, stayed = 0;
+                for (int column = band.LowerBound; column < band.UpperBound; column++)
+                {
+                    float value = current.Value(row, column);
+                    if (!Unchanged(row, column)) continue;
+                    still++;
+                    if (Stayed(row, column, value)) stayed++;
+                }
+                if (still * 20 < band.Count * 19 || stayed * 4 < band.Count * 3) break;
+            }
+        }
         int highest = -1, hits = 0;
-        PixelRange? pinnedColumns = null;
+        PixelRange? pinnedColumns = null; // shared by every qualifying row so far
         for (int offset = 0; offset < cap; offset++)
         {
             int row = current.Height - 1 - offset;
@@ -832,21 +922,37 @@ public static class ScrollFrameMatcher
                 }
                 low = Min(low, value);
                 high = Max(high, value);
-                if (shift > 0 && (row + shift >= current.Height || Abs(value - previous.Value(row + shift, column)) > 4))
-                    evidence++;
+                if (shift > 0 && Stayed(row, column, value)) evidence++;
                 if (column - start + 1 < minimumRun || high - low <= 24 ||
                     (shift != 0 && evidence < Max(2, minimumRun / 4)))
                     continue;
-                highest = offset;
-                hits++;
                 int end = column + 1;
                 while (end < band.UpperBound && Unchanged(row, end)) end++;
-                pinnedColumns = new(start, end);
+                var stretch = new PixelRange(start, end);
+                if (pinnedColumns is { } below)
+                {
+                    if (Continued(stretch, row, below, current.Height - 1 - highest) is { } shared) stretch = shared;
+                    // A stray match below a box shouldn't hide the box: start over from this one.
+                    else if (hits < 3) hits = 0;
+                    else
+                    {
+                        start = end + 1;
+                        low = 255;
+                        high = 0;
+                        evidence = 0;
+                        column = end;
+                        continue;
+                    }
+                }
+                highest = offset;
+                hits++;
+                pinnedColumns = stretch;
                 break;
             }
             if (offset - Max(highest, 0) > gap) break;
         }
-        if (highest < 0 || hits < 3 || pinnedColumns is not { } columns) return 0;
+        int edgeRows = edge > 0 ? edge + 4 : 0;
+        if (highest < 0 || hits < 3 || pinnedColumns is not { } columns) return edgeRows;
         int paddingLimit = Min(cap, highest + 1 + Max(48, current.Height / 8));
         while (highest + 1 < paddingLimit)
         {
@@ -855,6 +961,6 @@ public static class ScrollFrameMatcher
             if (column < columns.UpperBound) break;
             highest++;
         }
-        return Min(cap, highest + 1 + 4);
+        return Max(edgeRows, Min(cap, highest + 1 + 4));
     }
 }

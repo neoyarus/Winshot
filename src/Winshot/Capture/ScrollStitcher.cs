@@ -39,6 +39,7 @@ public sealed class ScrollStitcher
     private int lastShift;
     private int framesSinceReference;
     private int consecutiveFailures;
+    private (Frame Frame, ScrollFrameMatcher.Samples Samples, ScrollFrameMatcher.MatchResult Match, Rect? Pointer)? tail;
 
     private readonly record struct Side(PixelRange Columns, Color Color);
 
@@ -57,9 +58,10 @@ public sealed class ScrollStitcher
     }
 
     /// <summary>
-    /// Aligns a frame with the reference. Pointer bounds, when supplied, are in frame pixels.
+    /// Aligns a frame with the reference. Pointer bounds, when supplied, are in frame pixels. Forward means the
+    /// content was scrolled forward (auto-scroll), which settles repeated content that fits several shifts.
     /// </summary>
-    public Outcome Add(BitmapSource frame, Rect? pointer = null)
+    public Outcome Add(BitmapSource frame, Rect? pointer = null, bool forward = false)
     {
         if (finished) return Outcome.Pending;
         var pixels = ReadFrame(frame);
@@ -70,7 +72,7 @@ public sealed class ScrollStitcher
         var samples = ScrollFrameMatcher.CreateSamples(pixels)!;
         framesSinceReference++;
         int hint = lastShift > 0 ? lastShift * Min(framesSinceReference, ReanchorAfterFailures) : lastShift;
-        var match = ScrollFrameMatcher.Match(referenceSamples, samples, hint, bottomRows);
+        var match = ScrollFrameMatcher.Match(referenceSamples, samples, hint, bottomRows, forward);
         if (match == null)
         {
             // Keep matching against the previous reference across transient failures.
@@ -80,13 +82,26 @@ public sealed class ScrollStitcher
                 reference = pixels;
                 referenceSamples = samples;
                 framesSinceReference = 0;
+                tail = null;
             }
             return Outcome.NoMatch;
         }
         consecutiveFailures = 0;
         if (match.Shift == 0) return Outcome.NoMovement;
-        if (Abs(match.Shift) < Max(6, pixels.Height / 24)) return Outcome.Pending;
+        if (Abs(match.Shift) < Max(6, pixels.Height / 24))
+        {
+            // Too small a step to add yet. The end of the content often moves less than a full step and nothing
+            // follows it, so Finish adds the last such step.
+            tail = match.Shift >= 6 ? (pixels, samples, match, pointer) : null;
+            return Outcome.Pending;
+        }
+        tail = null;
+        return Commit(pixels, samples, match, pointer);
+    }
 
+    /// <summary>Makes a matched frame the reference and adds the rows it brought in.</summary>
+    private Outcome Commit(Frame pixels, ScrollFrameMatcher.Samples samples, ScrollFrameMatcher.MatchResult match, Rect? pointer)
+    {
         lastShift = match.Shift / Max(1, framesSinceReference);
         if (match.Shift > 0 && lastShift == 0) lastShift = 1;
         var previousFrame = reference;
@@ -300,6 +315,11 @@ public sealed class ScrollStitcher
     /// <summary>Returns the final image, adding the held-back bottom banner once.</summary>
     public BitmapSource Finish()
     {
+        if (!finished && tail is { } last)
+        {
+            tail = null;
+            Commit(last.Frame, last.Samples, last.Match, last.Pointer);
+        }
         if (!finished && geometryDecided && bottomRows > 0)
             Append(reference, new(reference.Height - bottomRows, reference.Height), [], [], [], null, 0, default);
         finished = true;

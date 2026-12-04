@@ -199,6 +199,76 @@ public sealed class ScrollFrameMatcherTests
     }
 
     [Fact]
+    public void LettersRepeatingInTheSameColumnsAreNotAPinnedBanner()
+    {
+        // Monospaced text often has the same marks in the same columns line after line (descenders, an indent).
+        // The rows a large step brings in match the previous frame in place there: the text repeats, nothing is
+        // pinned. Holding those rows back would cut every step short.
+        var result = Assert.IsType<MatchResult>(Match(240, 408, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll);
+            for (int line = scroll / 24 - 1; line <= (scroll + Height) / 24 + 1; line++)
+                foreach (int x in (int[])[60, 140, 260])
+                    bitmap.Fill(x, line * 24 - scroll + 18, 6, 4, 0.2);
+        }));
+        Assert.Equal(168, result.Shift);
+        Assert.True(result.StaticBottomRows <= 16, $"{result.StaticBottomRows} rows held back");
+    }
+
+    [Fact]
+    public void RepeatingLinesAreReadForwardWhileAutoScrolling()
+    {
+        // Lines repeating every 96 rows fit 0+74, -22 and 170 equally after a 170-row step. Auto-scroll only moves
+        // forward, so a backward reading would add nothing, step after step.
+        var page = Frame(bitmap => DrawRepeating(bitmap, 1000));
+        var next = Frame(bitmap => DrawRepeating(bitmap, 1170));
+        var result = Assert.IsType<MatchResult>(ScrollFrameMatcher.Match(page, next, forward: true));
+        Assert.True(result.Shift > 0, $"read as {result.Shift}");
+        Assert.Equal(0, ((result.Shift - 170) % 96 + 96) % 96);
+    }
+
+    [Theory]
+    [InlineData(90)]
+    [InlineData(94)]
+    [InlineData(130)]
+    public void TheCoarseSearchFindsStepsBetweenWholeBlocks(int step)
+    {
+        // Rows with sharp detail (text) that repeat every 42 rows, plus a little that differs: a process list
+        // sorted by name. Compared in blocks of four rows, a step of 90 lines the blocks up half a block off, while
+        // 48 and 132 (a row less or more) line up exactly and match all but the small differences. The real step
+        // must still be among the candidates.
+        const int width = 40, height = 320;
+        float Value(int row, int column)
+        {
+            ulong repeated = unchecked((ulong)(((row % 42) + 42) % 42 * 97 + column) * 6364136223846793005UL + 1442695040888963407UL);
+            ulong unique = unchecked((ulong)(row * 131 + column) * 2862933555777941757UL + 3037000493UL);
+            return ScrollTestBitmap.Next(ref repeated) % 60 + ScrollTestBitmap.Next(ref unique) % 8;
+        }
+        ScrollFrameMatcher.Features Features(int scroll)
+        {
+            var values = new float[width * height];
+            for (int row = 0; row < height; row++)
+                for (int column = 0; column < width; column++)
+                    values[row * width + column] = Value(scroll + row, column);
+            return new(width, height, values);
+        }
+        var candidates = ScrollFrameMatcher.CoarseCandidates(Features(1000), Features(1000 + step), height * 4 / 5, height / 2, 30);
+        Assert.Contains(candidates, candidate => Math.Abs(candidate - step) <= 4);
+    }
+
+    private static void DrawRepeating(ScrollTestBitmap bitmap, int scroll)
+    {
+        // Four different lines over and over.
+        for (int line = scroll / 24 - 1; line <= (scroll + Height) / 24 + 1; line++)
+        {
+            ulong seed = unchecked((ulong)(((line % 4) + 4) % 4 + 11) * 6364136223846793005UL + 1442695040888963407UL);
+            int y = line * 24 - scroll;
+            for (int x = 12 + ScrollTestBitmap.Next(ref seed) % 20; x < Width - 30; x += 16 + ScrollTestBitmap.Next(ref seed) % 30)
+                bitmap.Fill(x, y + 6, 10 + ScrollTestBitmap.Next(ref seed) % 30, 11, (ScrollTestBitmap.Next(ref seed) % 60) / 255.0);
+        }
+    }
+
+    [Fact]
     public void APageWithoutPinnedContentHoldsNothingBack() =>
         Assert.Equal(0, Match(300, 370, (bitmap, scroll) => DrawPage(bitmap, scroll))?.StaticBottomRows);
 

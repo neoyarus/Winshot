@@ -32,12 +32,59 @@ public sealed class ScrollStitcherTests
         return bitmap.MakeImage();
     }
 
-    private static BitmapSource Stitch(int[] positions, Action<ScrollTestBitmap, int> frame, bool handlesPinnedContent = true)
+    private static BitmapSource Stitch(int[] positions, Action<ScrollTestBitmap, int> frame, bool handlesPinnedContent = true,
+        bool forward = false)
     {
         var stitcher = new ScrollStitcher(Image(Height, bitmap => frame(bitmap, positions[0])), handlesPinnedContent);
         foreach (int position in positions.Skip(1))
-            stitcher.Add(Image(Height, bitmap => frame(bitmap, position)));
+            stitcher.Add(Image(Height, bitmap => frame(bitmap, position)), forward: forward);
         return stitcher.Finish();
+    }
+
+    /// <summary>
+    /// The same sentence over and over in a monospaced font, wrapped every 44 characters: it repeats every three
+    /// lines, and the same letters often sit in the same columns of different lines.
+    /// </summary>
+    private static readonly string[] RepeatedLines = WrapRepeatedText(400, 51);
+
+    private static string[] WrapRepeatedText(int count, int columns)
+    {
+        string[] words = "asd asdddasdasdas dasd asf sdg asd fgdfsg dfsg dfsg dfg dergsdasd".Split(' ');
+        var lines = new List<string>();
+        int next = 0;
+        while (lines.Count < count)
+        {
+            string line = words[next++ % words.Length];
+            while (line.Length + 1 + words[next % words.Length].Length <= columns)
+                line += " " + words[next++ % words.Length];
+            lines.Add(line);
+        }
+        return [.. lines];
+    }
+
+    private static void DrawRepeatedText(ScrollTestBitmap bitmap, int scroll, int height, int introLines = 0)
+    {
+        const int lineHeight = 24, cell = 6;
+        for (int line = Math.Max(0, scroll / lineHeight - 1); line <= (scroll + height) / lineHeight + 1; line++)
+        {
+            int y = line * lineHeight - scroll;
+            if (line < introLines)
+            {
+                // Lines that don't repeat, so the first steps show how far each step scrolls.
+                ulong seed = unchecked((ulong)line * 6364136223846793005UL + 1442695040888963407UL);
+                for (int x = 12 + ScrollTestBitmap.Next(ref seed) % 18; x < Width - 40; x += 10 + ScrollTestBitmap.Next(ref seed) % 30)
+                    bitmap.Fill(x, y + 6, 6 + ScrollTestBitmap.Next(ref seed) % 20, 12, (ScrollTestBitmap.Next(ref seed) % 70) / 255.0);
+                continue;
+            }
+            string text = RepeatedLines[line - introLines];
+            for (int column = 0; column < text.Length; column++)
+            {
+                char letter = text[column];
+                if (letter == ' ') continue;
+                int top = letter is 'd' or 'f' ? 4 : 9, bottom = letter == 'g' ? 22 : 18;
+                bitmap.Fill(12 + column * cell, y + top, cell - 2, bottom - top, letter switch { 'a' => 0.1, 's' => 0.25, 'd' => 0.05, _ => 0.4 });
+            }
+        }
     }
 
     private static byte[] Pixels(BitmapSource image, PixelRange rows, PixelRange? columns = null)
@@ -72,6 +119,73 @@ public sealed class ScrollStitcherTests
         int total = Height + Positions[^1];
         Assert.Equal(total, stitched.PixelHeight);
         var expected = Image(total, bitmap => DrawPage(bitmap, 0, total));
+        AssertSameRows(stitched, expected, new(0, total));
+    }
+
+    [Fact]
+    public void AWindowsBottomBorderAppearsOnceAtTheEnd()
+    {
+        // A capture of a whole window ends in the window's plain border line. It has no detail to look pinned,
+        // but it must not be stitched in under every step.
+        void Border(ScrollTestBitmap bitmap, int bottom) => bitmap.Fill(0, bottom - 2, Width, 2, 0.63);
+        var stitched = Stitch(Positions, (bitmap, scroll) =>
+        {
+            DrawPage(bitmap, scroll, Height);
+            Border(bitmap, Height);
+        }, forward: true);
+        int total = Height + Positions[^1];
+        Assert.Equal(total, stitched.PixelHeight);
+        var expected = Image(total, bitmap =>
+        {
+            DrawPage(bitmap, 0, total);
+            Border(bitmap, total);
+        });
+        AssertSameRows(stitched, expected, new(0, total));
+    }
+
+    [Fact]
+    public void AShortLastStepIsAddedAtTheEnd()
+    {
+        // The end of a list often moves less than a step is allowed to add, and nothing comes after it.
+        int[] path = [0, 90, 180, 188, 188, 188];
+        var stitched = Stitch(path, (bitmap, scroll) => DrawPage(bitmap, scroll, Height));
+        int total = Height + path[^1];
+        Assert.Equal(total, stitched.PixelHeight);
+        var expected = Image(total, bitmap => DrawPage(bitmap, 0, total));
+        AssertSameRows(stitched, expected, new(0, total));
+    }
+
+    [Theory]
+    [InlineData(170)]
+    [InlineData(150)]
+    [InlineData(202)]
+    public void RepeatedTextStitchesWithoutSeamsWhileAutoScrolling(int step)
+    {
+        // Every step fits several shifts a period apart. Whichever is taken, the image must continue the text: no
+        // backward guesses that add nothing.
+        int[] path = Enumerable.Range(0, 12).Select(i => i * step).ToArray();
+        var stitched = Stitch(path, (bitmap, scroll) => DrawRepeatedText(bitmap, scroll, Height), forward: true);
+        Assert.True(stitched.PixelHeight > Height, "nothing was added");
+        var expected = Image(stitched.PixelHeight, bitmap => DrawRepeatedText(bitmap, 0, stitched.PixelHeight));
+        AssertSameRows(stitched, expected, new(0, stitched.PixelHeight));
+    }
+
+    [Theory]
+    [InlineData(170)]
+    [InlineData(200)]
+    [InlineData(180)]
+    [InlineData(230)]
+    public void RepeatedTextIsNotMistakenForAPinnedBanner(int step)
+    {
+        // Once the steps are known to be large, each one brings in many rows where the same letters sit in the same
+        // columns as in the previous frame. Taken for a pinned banner, they hold back most of the frame and every
+        // step loses rows.
+        int[] path = Enumerable.Range(0, 12).Select(i => i * step).ToArray();
+        void Draw(ScrollTestBitmap bitmap, int scroll) => DrawRepeatedText(bitmap, scroll, Height, introLines: 24);
+        var stitched = Stitch(path, Draw, forward: true);
+        int total = Height + path[^1];
+        Assert.Equal(total, stitched.PixelHeight);
+        var expected = Image(total, bitmap => DrawRepeatedText(bitmap, 0, total, introLines: 24));
         AssertSameRows(stitched, expected, new(0, total));
     }
 
