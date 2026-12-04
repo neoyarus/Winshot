@@ -880,26 +880,32 @@ public static class ScrollFrameMatcher
         // scrolling would have taken it. Rows that just came in have nothing below to compare; the previous
         // frame's row must then not have moved up by the shift (repeated text matches itself in place a whole
         // number of lines apart).
-        bool Stayed(int row, int column, float value) => row + shift < current.Height
-            ? Abs(value - previous.Value(row + shift, column)) > 4
-            : row < shift || Abs(value - current.Value(row - shift, column)) > 4;
-        // A plain line along the bottom edge (a window's border, the top of a plain bar) has no detail to qualify
+        bool Stayed(int row, int column, float value, float threshold = 4) => row + shift < current.Height
+            ? Abs(value - previous.Value(row + shift, column)) > threshold
+            : row < shift || Abs(value - current.Value(row - shift, column)) > threshold;
+        // A window's bottom edge (its border, rounded corners, padding below a list) has no detail to qualify
         // below, but stays put across the whole width while almost everything scrolling would bring differs.
-        // Blank rows between lines of text stay put too, but most of the text that scrolls over them is blank.
+        // Plain padding can be nearly the list's own background (Task Manager in dark mode: 23 under rows of 25),
+        // so for a plain row any difference counts; a blank row that scrolled into place matches what scrolls.
         int edge = 0;
         if (shift > 0)
         {
-            for (int limit = Max(4, current.Height / 100); edge < limit; edge++)
+            for (int limit = Max(16, current.Height / 30); edge < limit; edge++)
             {
-                int row = current.Height - 1 - edge, still = 0, stayed = 0;
+                int row = current.Height - 1 - edge, still = 0, stayed = 0, faintly = 0;
+                float low = 255, high = 0;
                 for (int column = band.LowerBound; column < band.UpperBound; column++)
                 {
                     float value = current.Value(row, column);
+                    low = Min(low, value);
+                    high = Max(high, value);
                     if (!Unchanged(row, column)) continue;
                     still++;
                     if (Stayed(row, column, value)) stayed++;
+                    if (Stayed(row, column, value, UnchangedThreshold)) faintly++;
                 }
-                if (still * 20 < band.Count * 19 || stayed * 4 < band.Count * 3) break;
+                bool differs = (high - low <= 8 ? faintly : stayed) * 4 >= band.Count * 3;
+                if (still * 20 < band.Count * 19 || !differs) break;
             }
         }
         int highest = -1, hits = 0;

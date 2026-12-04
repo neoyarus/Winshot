@@ -144,6 +144,46 @@ public sealed class ScrollStitcherTests
     }
 
     [Fact]
+    public void ADarkWindowsBottomEdgeAppearsOnceAtTheEnd()
+    {
+        // Task Manager at 100% in dark mode: below the list, a few rows of padding nearly the list's own colour,
+        // a line, more padding and the border. Each step must stop above all of it, not stitch a slice of the
+        // padding in across the rows every step.
+        const double background = 25 / 255.0;
+        void Edge(ScrollTestBitmap bitmap, int bottom)
+        {
+            bitmap.Fill(0, bottom - 14, Width, 14, 23 / 255.0);
+            bitmap.Fill(0, bottom - 10, Width, 2, 149 / 255.0);
+            bitmap.Fill(0, bottom - 1, Width, 1, 0.45);
+        }
+        void Page(ScrollTestBitmap bitmap, int scroll, int height)
+        {
+            bitmap.Fill(0, 0, Width, height, background);
+            for (int row = Math.Max(0, scroll / 28 - 1); row <= (scroll + height) / 28 + 1; row++)
+            {
+                ulong seed = unchecked((ulong)row * 6364136223846793005UL + 1442695040888963407UL);
+                int y = row * 28 - scroll;
+                for (int x = 12 + ScrollTestBitmap.Next(ref seed) % 18; x < Width - 30; x += 12 + ScrollTestBitmap.Next(ref seed) % 30)
+                    bitmap.Fill(x, y + 9, 6 + ScrollTestBitmap.Next(ref seed) % 20, 10, (120 + ScrollTestBitmap.Next(ref seed) % 130) / 255.0);
+            }
+        }
+        int[] path = Enumerable.Range(0, 9).Select(i => i * 30).ToArray();
+        var stitched = Stitch(path, (bitmap, scroll) =>
+        {
+            Page(bitmap, scroll, Height);
+            Edge(bitmap, Height);
+        }, forward: true);
+        int total = Height + path[^1];
+        Assert.Equal(total, stitched.PixelHeight);
+        var expected = Image(total, bitmap =>
+        {
+            Page(bitmap, 0, total);
+            Edge(bitmap, total);
+        });
+        AssertSameRows(stitched, expected, new(0, total));
+    }
+
+    [Fact]
     public void AShortLastStepIsAddedAtTheEnd()
     {
         // The end of a list often moves less than a step is allowed to add, and nothing comes after it.
