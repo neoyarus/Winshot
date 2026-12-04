@@ -13,6 +13,8 @@ public sealed class ScrollStitcher
 
     public BitmapSource Image => image ??= MakeImage();
     public int AppendedStrips { get; private set; }
+    /// <summary>What the last frame matched as, for the scroll capture frame dump.</summary>
+    internal string LastStep { get; private set; } = "";
 
     private readonly bool handlesPinnedContent;
     private readonly bool horizontal;
@@ -73,6 +75,9 @@ public sealed class ScrollStitcher
         framesSinceReference++;
         int hint = lastShift > 0 ? lastShift * Min(framesSinceReference, ReanchorAfterFailures) : lastShift;
         var match = ScrollFrameMatcher.Match(referenceSamples, samples, hint, bottomRows, forward);
+        LastStep = match == null ? $"hint={hint} no match" :
+            $"hint={hint} shift={match.Shift} pinned={match.StaticBottomRows} held={bottomRows} dynamic={match.DynamicRects.Count} " +
+            $"sides={match.FixedSides.Count} revisit={rowsToRevisit} strips={AppendedStrips}";
         if (match == null)
         {
             // Keep matching against the previous reference across transient failures.

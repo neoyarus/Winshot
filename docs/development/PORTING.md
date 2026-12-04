@@ -34,6 +34,9 @@ run:    src\Winshot\bin\Debug\net10.0-windows10.0.22621.0\win-x64\Winshot.exe
 check:  Winshot.exe --selftest <outDir>    (headless checks + PNG renders, see Services/SelfTest.cs)
 ```
 The build must finish with **0 errors** before you report back. Warnings are acceptable.
+To see what scroll capture did on someone's PC, start Winshot with the environment variable
+`WINSHOT_SCROLL_FRAMES` set to a folder: every session then saves its frames there (`scroll-<time>\NNN.png`)
+with `steps.txt`, each frame's outcome and shift. Feed the frames to `ScrollStitcher` to replay a capture.
 The agent shell may run in a non-interactive Windows session (no real desktop: screen capture
 returns nothing). Verify UI by rendering elements offscreen to PNG (`RenderTargetBitmap`,
 see `SelfTest`) and comparing with macshot screenshots in `reference/macshot/assets` and

@@ -41,6 +41,7 @@ public sealed class ScrollCaptureController
     private Task? captureInFlight;
     private ScrollStitcher? stitcher;
     private BitmapSource? firstImage;
+    private ScrollFrameDump? frameDump;
     private bool started, ended, horizontal, stitchingHorizontally, inputRegistered;
     private bool frozenDetectionEnabled;
     private int autoScrollSpeed, maxScrollHeight, consecutiveZeroShifts;
@@ -73,6 +74,7 @@ public sealed class ScrollCaptureController
         dispatcher.VerifyAccess();
         if (started || ended) return;
         started = true;
+        frameDump = ScrollFrameDump.StartIfRequested();
         bool autoScrollEnabled = Defaults.Bool("scrollAutoScrollEnabled", false);
         autoScrollSpeed = Defaults.Integer("scrollAutoScrollSpeed", 3);
         maxScrollHeight = Defaults.Integer("scrollMaxHeight", 30000);
@@ -354,10 +356,13 @@ public sealed class ScrollCaptureController
             bool reset = activeStitcher == null || (StripCount <= 1 && stitchingHorizontally != captureHorizontally);
             var pointer = PointerRect();
             bool forward = AutoScrollActive;
+            var dump = frameDump;
             var result = await Task.Run(() =>
             {
+                int? number = dump?.Save(seed, frame);
                 var current = reset ? new ScrollStitcher(seed, frozenDetectionEnabled, captureHorizontally) : activeStitcher!;
                 var outcome = current.Add(frame, pointer, forward);
+                if (number is int step) dump!.Outcome(step, $"{outcome} {current.LastStep}", forward, pointer);
                 return (Stitcher: current, Outcome: outcome,
                     Image: outcome == ScrollStitcher.Outcome.Appended ? current.Image : null);
             }, cancellation);

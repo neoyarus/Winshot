@@ -198,8 +198,11 @@ public sealed class ScreenshotHistory
         while (true);
     }
 
-    private static void Report(Exception error) =>
+    private static void Report(Exception error)
+    {
+        Log.Error("Could not save the screenshot to history", error);
         ImageSaveService.ReportFailure(L("Could not save the screenshot to history.") + " " + error.Message);
+    }
 
     private void PublishEntries()
     {
