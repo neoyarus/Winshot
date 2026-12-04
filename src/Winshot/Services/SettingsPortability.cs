@@ -13,7 +13,9 @@ public static class SettingsPortability
         "preSelectionResolutionPresetAspect", "preSelectionResolutionPresetWidth", "preSelectionResolutionPresetHeight",
         "selectedCameraDeviceUID", "selectedMicDeviceUID", "knownToolRawValues", "knownActionTags",
         "suppressMoveToApplications", "useWindowTitleInFilename", "relaunchHandoffPID", "relaunchHandoffDate",
-        "gdriveUserEmail", "imgbbUploads"
+        "gdriveUserEmail", "imgbbUploads",
+        // Needs the helper this PC installed through UAC (Program Files and a scheduled task).
+        ElevatedHelper.SettingKey,
     ];
     private static readonly string[] SystemPrefixes = ["NS", "Apple", "com.apple", "kCI", "_", "AK", "ACD", "KB_", "METAL_"];
     private static readonly HashSet<string> SystemExactKeys = ["Country", "NavPanelFileListModeForOpenMode", "shouldShowRSVPDataDetectors"];

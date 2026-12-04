@@ -56,6 +56,16 @@ Copy-Item (Join-Path $root "LICENSE") (Join-Path $publish "LICENSE.txt")
 Copy-Item (Join-Path $root "NOTICE.md") $publish
 Copy-Item (Join-Path $root "src\Winshot\Resources\THIRD-PARTY-NOTICES.txt") $publish
 
+Write-Host "==> Publishing the Run as administrator helper (NativeAOT)"
+# NativeAOT links with the Visual Studio C++ build tools, which its targets find with vswhere.
+$vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+if ((Test-Path $vsInstaller) -and ($env:PATH -notlike "*$vsInstaller*")) { $env:PATH = "$vsInstaller;$env:PATH" }
+$elevated = Join-Path $dist "elevated"
+if (Test-Path $elevated) { Remove-Item -Recurse -Force $elevated }
+& $dotnet publish (Join-Path $root "src\Winshot.Elevated\Winshot.Elevated.csproj") -c Release -o $elevated --nologo -v q
+if ($LASTEXITCODE -ne 0) { throw "Publish failed (Winshot-Elevated.exe; needs the Visual Studio C++ build tools)" }
+Copy-Item (Join-Path $elevated "Winshot-Elevated.exe") $publish
+
 Write-Host "==> Building the update applier"
 & $iscc /Q "/DApplyOnly" "/DOutputDir=$publish" (Join-Path $root "installer\Winshot.iss")
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (applier)" }

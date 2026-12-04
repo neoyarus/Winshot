@@ -150,6 +150,9 @@ public sealed partial class AppController
                 UpdateComponents.Validate(manifest, IsGitHubDownload);
                 if (CompareReleaseVersions(manifest.Version, version) != 0)
                     throw new InvalidDataException($"The update manifest is for {manifest.Version}, not {version}.");
+                // The updated Winshot shows this to the Run as administrator helper, which checks its files against it.
+                try { ElevatedHelper.SaveManifest(json); }
+                catch (Exception ex) { Log.Warn($"Couldn't keep the update manifest: {ex.Message}"); }
                 var plan = await Task.Run(() => UpdateComponents.Plan(manifest, installDirectory, token), token);
                 Log.Info($"Update {version}: {plan.Files.Count} changed file(s) in {string.Join(", ", plan.Components.Select(c => c.Name))} " +
                     $"({plan.DownloadSize:N0} bytes), {plan.Removals.Count} removed");

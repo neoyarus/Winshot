@@ -24,6 +24,7 @@ public sealed partial class SettingsWindowController
 
         Heading(stack, L("Application"));
         Put(stack, Indented(Toggle(L("Launch at login"), "launchAtLogin", AppController.LaunchAtLoginByDefault, SetLaunchAtLogin)), 6);
+        if (ElevatedHelper.IsSupported) Put(stack, Indented(RunAsAdministratorToggle()), 6);
         Put(stack, Indented(Toggle(L("Hide menu bar icon"), "hideMenuBarIcon",
             changed: hidden => AppController.Shared.SetMenuBarIconVisible(!hidden))), 4);
         Put(stack, Indented(Note(L("Hotkeys still work. To show the icon again, re-launch macshot."))), 10);
@@ -61,6 +62,34 @@ public sealed partial class SettingsWindowController
         });
         Put(stack, Row(L("Menu bar icon:"), mode), 6);
         Put(stack, Indented(presets), 6);
+    }
+
+    /// <summary>
+    /// Windows-only (unlike macshot): lets shortcuts, recording overlays and scroll capture work while an app running
+    /// as administrator is in front, through the helper <see cref="ElevatedHelper"/> installs with one UAC prompt.
+    /// Shown only on administrator accounts. Declining the prompt leaves it unchecked.
+    /// </summary>
+    private CheckBox RunAsAdministratorToggle()
+    {
+        CheckBox? box = null;
+        bool reverting = false;
+        box = Checkbox(L("Run as administrator"), ElevatedHelper.IsEnabled, async enabled =>
+        {
+            if (reverting) return;
+            if (!enabled)
+            {
+                ElevatedHelper.Disable();
+                return;
+            }
+            box!.IsEnabled = false;
+            bool on = await ElevatedHelper.EnableAsync();
+            box.IsEnabled = true;
+            if (on) return;
+            reverting = true;
+            box.IsChecked = false;
+            reverting = false;
+        });
+        return box;
     }
 
     private static void SetLaunchAtLogin(bool enabled)

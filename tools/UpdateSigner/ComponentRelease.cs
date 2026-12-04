@@ -166,14 +166,16 @@ static class ComponentRelease
         return files;
     }
 
-    /// <summary>Models change rarely and are large, so each is its own part; so is the applier. The .NET runtime
-    /// changes with .NET servicing, other packages when one is bumped, and everything else with every release.</summary>
+    /// <summary>Models change rarely and are large, so each is its own part; so are the applier and the Run as
+    /// administrator helper (both built reproducibly). The .NET runtime changes with .NET servicing, other packages
+    /// when one is bumped, and everything else with every release.</summary>
     internal static string Classify(string path, IReadOnlySet<string> runtime, IReadOnlySet<string> libraries)
     {
         string name = Path.GetFileName(path);
         if (path.StartsWith("Resources/Models/", StringComparison.OrdinalIgnoreCase))
             return "model-" + Path.GetFileNameWithoutExtension(name).ToLowerInvariant().Replace('_', '-');
         if (string.Equals(name, ApplierName, StringComparison.OrdinalIgnoreCase)) return "updater";
+        if (string.Equals(path, "Winshot-Elevated.exe", StringComparison.OrdinalIgnoreCase)) return "elevated";
         if (string.Equals(path, NativeZXing, StringComparison.OrdinalIgnoreCase)) return "libraries";
         if (runtime.Contains(path)) return "runtime";
         if (libraries.Contains(path)) return "libraries";

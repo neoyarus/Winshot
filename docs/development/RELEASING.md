@@ -12,8 +12,9 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.1.0-beta
 `release.ps1` refuses to run unless you're on an up-to-date, clean `main` with `gh` signed in and the signing key present.
 It then:
 
-1. runs `scripts\build-installer.ps1`: tests, then a self-contained ReadyToRun publish, then `Winshot-Apply.exe` and
-   `update-files.json` in the publish folder, then Inno Setup;
+1. runs `scripts\build-installer.ps1`: tests, then a self-contained ReadyToRun publish, then `Winshot-Elevated.exe`
+   (NativeAOT, needs the Visual Studio C++ build tools), `Winshot-Apply.exe` and `update-files.json` in the publish
+   folder, then Inno Setup;
 2. signs `dist\Winshot-Setup-<version>.exe` → `….exe.sig` with `tools\UpdateSigner`;
 3. builds the component update (`UpdateSigner release`) into `dist\update-<version>`: a package for every part the
    previous release's manifest doesn't already have, plus the signed `winshot-update.json`;
@@ -32,6 +33,7 @@ The app is split into parts:
 |---|---|
 | `app` | `Winshot.dll`/`.exe`, config, notices |
 | `updater` | `Winshot-Apply.exe` |
+| `elevated` | `Winshot-Elevated.exe` (Run as administrator) |
 | `libraries` | NuGet packages |
 | `runtime` | .NET, WPF, Windows SDK projection |
 | `model-*` | one part per ONNX model |
@@ -69,6 +71,30 @@ Check the whole flow without touching the installed Winshot with
 `powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1`. It installs a test copy under its own app
 id, updates it from local packages, verifies the result and uninstalls it. It needs this PC's signing key; nothing is
 uploaded.
+
+## Run as administrator
+
+Windows keeps input aimed at apps running as administrator (Task Manager, an admin terminal) from programs that
+aren't: Winshot's keyboard hook, PrtScn, the keystroke and click overlays and scroll capture don't work over them.
+Settings → General → Run as administrator (shown on administrator accounts only) fixes that without running Winshot
+itself as administrator:
+
+- Turning it on runs `Winshot-Elevated.exe --install` through one UAC prompt. It checks itself, `Winshot.exe` and
+  `Winshot.dll` against the signed `winshot-update.json` of the running version, copies itself to
+  `C:\Program Files\Winshot\` (only administrators can change it there) and registers the task
+  `\Winshot\Run as administrator <user SID>` (run with highest privileges, started on demand).
+- At every launch Winshot creates the pipe `Winshot.Elevated.<SID>.<session>` and starts the task without a prompt.
+  The helper connects, checks that the other end is the `Winshot.exe` its task names, running as that user, and that
+  its files match the manifest Winshot sends, then claims the shortcuts Winshot's hook would claim and passes on key
+  presses, mouse buttons and wheel turns that go to administrator windows while Winshot asks for them. It also turns
+  scroll capture's wheel and gives Winshot's own windows the focus. It never does anything else as administrator.
+- Winshot keeps the manifest in `%LOCALAPPDATA%\Winshot\winshot-update.json` (a component update saves the new one;
+  otherwise it is downloaded once from the version's release), so **every release needs its `winshot-update.json`**,
+  and the option only works with release builds.
+- The helper is built reproducibly (`/Brepro`, fixed version), so its part changes only with its code. When a
+  release ships a new one, the old helper verifies it against the manifest and replaces itself; no prompt.
+- Turning the option off stops using the helper; the uninstaller removes the task and, once no user needs it, the
+  Program Files folder (one UAC prompt).
 
 ## The update-signing key
 

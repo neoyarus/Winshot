@@ -209,8 +209,26 @@ end;
 #endif
 
 #ifndef WinshotTest
+{ Settings > Run as administrator installed a helper in Program Files and a scheduled task. Removing them needs
+  administrator rights: one UAC prompt, only when the option was ever turned on. Checked now, not when Setup wrote
+  the uninstall log ([UninstallRun] conditions are evaluated at install time). }
+procedure RemoveElevatedHelper;
+var
+  ResultCode: Integer;
+begin
+  if not FileExists(ExpandConstant('{commonpf64}\Winshot\Winshot-Elevated.exe')) or
+     not FileExists(ExpandConstant('{app}\Winshot-Elevated.exe')) then Exit;
+  if ShellExec('runas', ExpandConstant('{app}\Winshot-Elevated.exe'), '--uninstall', '', SW_HIDE,
+       ewWaitUntilTerminated, ResultCode) then
+    Log(Format('Run as administrator helper removed (exit code %d)', [ResultCode]))
+  else
+    Log(Format('Run as administrator helper not removed: %s', [SysErrorMessage(ResultCode)]));
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then
+    RemoveElevatedHelper;
   if CurUninstallStep = usPostUninstall then
   begin
     { Remove the launch-at-login entry the app may have created. User data (settings, history,

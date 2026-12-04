@@ -33,6 +33,7 @@ public sealed partial class AppController
         });
         Defaults.Changed += SettingsChanged;
         SyncLaunchAtLogin();
+        ElevatedHelper.StartIfEnabled();
         PrewarmCapturePath();
         ScheduleOverlayWarmup();
         ScheduleUpdateChecks();
@@ -60,6 +61,7 @@ public sealed partial class AppController
         _pinFromHistoryObserver?.Dispose();
         ImageSaveService.OnFailure = null;
         OverlayWindowController.RebuildOverlayPool([]);
+        ElevatedHelper.Stop();
         HotkeyManager.Shared.Unregister();
     }
 

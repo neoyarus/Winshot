@@ -151,6 +151,9 @@ public static class ForegroundHelper
         {
             if (attached) Native.AttachThreadInput(thisThread, fgThread, false);
         }
+        // Over an app running as administrator Windows drops the Alt tap and refuses AttachThreadInput; the
+        // Run as administrator helper can still hand Winshot the focus.
+        if (Native.GetForegroundWindow() != hwnd) ElevatedHelper.TryActivate(hwnd);
     }
 
     /// <summary>Returns focus to a previously active top-level window (returnFocusIfNeeded).</summary>

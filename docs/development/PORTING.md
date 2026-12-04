@@ -178,7 +178,7 @@ tests in `tests/Winshot.Tests/<Area>/` (port the matching `reference/macshot/mac
 | Vision face/person detection | `Windows.Media.FaceAnalysis.FaceDetector` (faces); ONNX Runtime (CPU) running YOLOX-S shipped with the app, "person" class only (`PersonDetector`) |
 | Vision foreground mask (remove background) | ONNX Runtime (CPU) running an ISNet/U²-Net style salient-object model shipped with the app |
 | Speech → captions | `System.Speech.Recognition` (`SetInputToWaveFile`, dictation grammar), on-device |
-| Carbon global hotkeys | `GlobalHotkeys` (RegisterHotKey) |
+| Carbon global hotkeys | `GlobalHotkeys` (RegisterHotKey); `LowLevelHotkeys` (WH_KEYBOARD_LL) for PrtScn and chords Windows or another app holds; over administrator windows, `ElevatedHelper` + `Winshot-Elevated.exe` (Run as administrator, see RELEASING.md) |
 | CGEvent taps (clicks/keystrokes) | low-level hooks `WH_MOUSE_LL` / `WH_KEYBOARD_LL` (no permission needed) |
 | CGWindowList | `WindowList` |
 | AX elements (element snap) | UI Automation (`System.Windows.Automation` / UIAutomationClient COM) |

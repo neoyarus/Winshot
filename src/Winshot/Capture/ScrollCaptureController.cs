@@ -36,6 +36,7 @@ public sealed class ScrollCaptureController
     private readonly ScrollNative.HookProc keyboardProc;
     private readonly Dictionary<IntPtr, uint> previousCaptureAffinity = [];
     private IntPtr mouseHook, keyboardHook, targetWindow;
+    private IDisposable? elevatedMouse, elevatedKeys;
     private CancellationTokenSource? mode;
     private Task? captureInFlight;
     private ScrollStitcher? stitcher;
@@ -403,6 +404,21 @@ public sealed class ScrollCaptureController
         keyboardHook = ScrollNative.SetWindowsHookEx(ScrollNative.WhKeyboardLl, keyboardProc, module, 0);
         if (mouseHook == IntPtr.Zero || keyboardHook == IntPtr.Zero)
             Log.Warn("Windows could not install all scroll capture input monitors.");
+        // Wheel turns and Esc in administrator windows, which these hooks can't see (Run as administrator).
+        elevatedMouse = ElevatedHelper.SubscribeMouse((message, _) =>
+        {
+            if (message is not (Native.WM_MOUSEWHEEL or Native.WM_MOUSEHWHEEL)) return;
+            bool horizontalWheel = message == Native.WM_MOUSEHWHEEL;
+            dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+            {
+                if (!ended && !AutoScrollActive) OnManualScrollEvent(horizontalWheel);
+            });
+        });
+        elevatedKeys = ElevatedHelper.SubscribeKeys(ElevatedProtocol.KeyStream.Escape, (message, data) =>
+        {
+            if (message is Native.WM_KEYDOWN or ScrollNative.WmSysKeyDown && BitConverter.ToInt32(data, 0) == 0x1B)
+                dispatcher.BeginInvoke(DispatcherPriority.Input, () => HandleKeyAction(ScrollCaptureKeyAction.Cancel));
+        });
         inputRegistered = true;
         dispatcher.ShutdownStarted += OnDispatcherShutdown;
     }
@@ -414,6 +430,9 @@ public sealed class ScrollCaptureController
         if (mouseHook != IntPtr.Zero) ScrollNative.UnhookWindowsHookEx(mouseHook);
         if (keyboardHook != IntPtr.Zero) ScrollNative.UnhookWindowsHookEx(keyboardHook);
         mouseHook = keyboardHook = IntPtr.Zero;
+        elevatedMouse?.Dispose();
+        elevatedKeys?.Dispose();
+        elevatedMouse = elevatedKeys = null;
         inputRegistered = false;
     }
 
@@ -523,6 +542,8 @@ internal static class ScrollNative
 
     internal static bool SendWheel(Point target, bool horizontal, int notches, int count)
     {
+        // The Run as administrator helper's wheel turns also reach administrator windows; Windows drops ours there.
+        if (ElevatedHelper.TrySendWheel(target, horizontal, notches, count)) return true;
         var cursor = ScreenInfo.CursorGlobalPixel;
         bool move = (int)target.X != (int)cursor.X || (int)target.Y != (int)cursor.Y;
         var inputs = new Input[move ? count + 2 : count];

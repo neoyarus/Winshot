@@ -10,12 +10,20 @@ namespace Winshot;
 /// hotkey and PrtScn processing, swallows it and raises the callback instead. While Settings records a shortcut, the
 /// same hook captures every key (<see cref="BeginCapture"/>) so Windows doesn't act on the combination being recorded.
 /// The hook runs on its own thread with a message loop so a busy UI thread can never delay typing.
+///
+/// Windows doesn't show this hook keys pressed in an app running as administrator. While the Run as administrator
+/// helper is connected (<see cref="ElevatedHelper"/>), it claims the shortcuts it accepts instead, everywhere, and
+/// reports them back (<see cref="FireRemote"/>); this hook keeps any others and the shortcut recording.
 /// </summary>
 internal static class LowLevelHotkeys
 {
-    private sealed record Binding(int Id, uint VirtualKey, GlobalHotkeys.Modifiers Modifiers, Action Callback);
+    private sealed record Binding(int Id, uint VirtualKey, GlobalHotkeys.Modifiers Modifiers, Action Callback)
+    {
+        public bool HelperAccepts { get; } = ElevatedProtocol.IsAllowedHotkey(VirtualKey, (uint)Modifiers & 0xF);
+    }
 
     private static readonly object Lock = new();
+    private static bool _remote;
     private static readonly List<Binding> Bindings = new();
     private static Thread? _thread;
     private static uint _threadId;
@@ -47,21 +55,58 @@ internal static class LowLevelHotkeys
             Bindings.RemoveAll(b => b.Id == id);
             Bindings.Add(new Binding(id, virtualKey, modifiers & ~GlobalHotkeys.Modifiers.NoRepeat, callback));
         }
-        EnsureHook();
+        BindingsChanged();
     }
 
     public static bool Remove(int id)
     {
         bool removed;
         lock (Lock) removed = Bindings.RemoveAll(b => b.Id == id) > 0;
-        StopHookIfUnused();
+        BindingsChanged();
         return removed;
     }
 
     public static void RemoveAll()
     {
         lock (Lock) Bindings.Clear();
-        StopHookIfUnused();
+        BindingsChanged();
+    }
+
+    /// <summary>The helper connected (true) or went away (false): move the shortcuts it accepts to it, or back.</summary>
+    public static void SetRemote(bool remote)
+    {
+        _dispatcher ??= Application.Current?.Dispatcher;
+        lock (Lock)
+        {
+            if (_remote == remote) return;
+            _remote = remote;
+        }
+        if (remote && _capture is not null) ElevatedHelper.SuspendHotkeys(true);
+        BindingsChanged();
+    }
+
+    /// <summary>The helper claimed one of the shortcuts it was given.</summary>
+    public static void FireRemote(int id)
+    {
+        Binding? binding;
+        lock (Lock) binding = Bindings.FirstOrDefault(b => b.Id == id && HandledRemotely(b));
+        if (binding is not null) Post(binding.Callback);
+    }
+
+    private static bool HandledRemotely(Binding binding) => _remote && binding.HelperAccepts;
+
+    private static void BindingsChanged()
+    {
+        List<(int, uint, uint)>? remote = null;
+        bool local;
+        lock (Lock)
+        {
+            if (_remote) remote = Bindings.Where(b => b.HelperAccepts).Select(b => (b.Id, b.VirtualKey, (uint)b.Modifiers & 0xF)).ToList();
+            local = Bindings.Any(b => !HandledRemotely(b));
+        }
+        if (remote is not null) ElevatedHelper.SendHotkeys(remote);
+        if (local) EnsureHook();
+        else StopHookIfUnused();
     }
 
     /// <summary>
@@ -79,12 +124,14 @@ internal static class LowLevelHotkeys
                 if (KeyDown(vk)) CaptureHeld.Add((uint)vk);
             _captureActivity = Environment.TickCount64;
         }
+        if (_remote) ElevatedHelper.SuspendHotkeys(true);
         EnsureHook();
     }
 
     public static void EndCapture()
     {
         lock (Lock) _capture = null;
+        if (_remote) ElevatedHelper.SuspendHotkeys(false);
         StopHookIfUnused();
     }
 
@@ -127,7 +174,7 @@ internal static class LowLevelHotkeys
         uint tid;
         lock (Lock)
         {
-            if (Bindings.Count > 0 || _capture != null) return;
+            if (Bindings.Any(b => !HandledRemotely(b)) || _capture != null) return;
             t = _thread;
             tid = _threadId;
             _thread = null;
@@ -189,7 +236,7 @@ internal static class LowLevelHotkeys
                     bool win = KeyDown(VK_LWIN) || KeyDown(VK_RWIN);
                     Binding? hit;
                     lock (Lock)
-                        hit = Bindings.FirstOrDefault(b => Matches(b.VirtualKey, b.Modifiers, vk, ctrl, alt, shift, win));
+                        hit = Bindings.FirstOrDefault(b => !HandledRemotely(b) && Matches(b.VirtualKey, b.Modifiers, vk, ctrl, alt, shift, win));
                     if (hit != null)
                     {
                         lock (SwallowedKeys) SwallowedKeys.Add(vk);

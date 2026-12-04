@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Winshot-Elevated.exe: "Run as administrator" (see src/Winshot/Services/ElevatedProtocol.cs). Published with
+       NativeAOT into Winshot's folder by scripts/build-installer.ps1, then copied to Program Files when the user turns
+       the option on. A fixed version and no PDB keep the bytes identical between releases unless the code changes,
+       so component updates ship it (and it replaces itself) only when it really changed. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AssemblyName>Winshot-Elevated</AssemblyName>
+    <RootNamespace>Winshot.Elevated</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>1.0.0</Version>
+    <Deterministic>true</Deterministic>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <IlcOptimizationPreference>Size</IlcOptimizationPreference>
+    <StackTraceSupport>false</StackTraceSupport>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Reproducible PE timestamps (the only bytes that differed between two builds). -->
+    <LinkerArg Include="/Brepro" />
+    <!-- Windows loads this exe's DLLs (bcrypt, crypt32, ncrypt aren't KnownDLLs) only from System32, never from the
+         folder it runs in: the one-time install runs it as administrator from Winshot's per-user folder. -->
+    <LinkerArg Include="/DEPENDENTLOADFLAG:0x800" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Winshot\Services\ElevatedProtocol.cs" Link="Shared\ElevatedProtocol.cs" />
+    <Compile Include="..\Winshot\Services\UpdateVerification.cs" Link="Shared\UpdateVerification.cs" />
+  </ItemGroup>
+
+</Project>

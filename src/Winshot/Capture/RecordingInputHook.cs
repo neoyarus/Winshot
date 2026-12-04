@@ -4,19 +4,29 @@ using System.Text;
 
 namespace Winshot;
 
+/// <summary>
+/// A low-level keyboard (13) or mouse (14) hook on its own thread. Input aimed at administrator windows, which
+/// Windows keeps from this hook, also arrives from the Run as administrator helper when it is connected
+/// (<see cref="ElevatedHelper"/>); it is posted to the same thread so the handler sees one ordered stream.
+/// </summary>
 internal sealed class RecordingInputHook : IDisposable
 {
+    private const uint WmElevatedInput = 0x8000 + 0x51; // WM_APP + n; lParam: a copy of the hook struct to free
     private readonly Thread _thread;
     private readonly RecordingNative.Hook _callback;
+    private readonly Action<uint, nint> _handle;
     private readonly ManualResetEventSlim _ready = new();
     private readonly int _kind;
     private uint _threadID;
     private Exception? _error;
     private bool _disposed;
+    private IDisposable? _elevated;
+    private readonly object _forwardLock = new();
 
     internal RecordingInputHook(int kind, Action<uint, nint> handle)
     {
         _kind = kind;
+        _handle = handle;
         _callback = (code, message, value) =>
         {
             if (code >= 0)
@@ -30,6 +40,21 @@ internal sealed class RecordingInputHook : IDisposable
         _thread.Start();
         _ready.Wait();
         if (_error is not null) { Dispose(); throw _error; }
+        _elevated = kind == 13
+            ? ElevatedHelper.SubscribeKeys(ElevatedProtocol.KeyStream.All, ForwardElevated)
+            : ElevatedHelper.SubscribeMouse(ForwardElevated);
+    }
+
+    /// <summary>Posts a copy to the hook thread. The lock keeps a post from landing after Dispose's final drain.</summary>
+    private void ForwardElevated(uint message, byte[] data)
+    {
+        lock (_forwardLock)
+        {
+            if (_disposed) return;
+            nint copy = Marshal.AllocHGlobal(data.Length);
+            Marshal.Copy(data, 0, copy, data.Length);
+            if (!RecordingNative.PostThreadMessage(_threadID, WmElevatedInput, message, copy)) Marshal.FreeHGlobal(copy);
+        }
     }
 
     private void Run()
@@ -44,17 +69,30 @@ internal sealed class RecordingInputHook : IDisposable
         {
             while (RecordingNative.GetMessage(out var message, 0, 0, 0) > 0)
             {
+                if (message.Id == WmElevatedInput)
+                {
+                    try { _handle((uint)message.WParam, message.LParam); }
+                    catch (Exception ex) { Log.Warn($"Recording input hook: {ex.Message}"); }
+                    finally { Marshal.FreeHGlobal(message.LParam); }
+                    continue;
+                }
                 RecordingNative.TranslateMessage(in message);
                 RecordingNative.DispatchMessage(in message);
             }
         }
-        finally { RecordingNative.UnhookWindowsHookEx(hook); }
+        finally
+        {
+            RecordingNative.UnhookWindowsHookEx(hook);
+            while (RecordingNative.PeekMessage(out var left, 0, WmElevatedInput, WmElevatedInput, 1 /* PM_REMOVE */))
+                Marshal.FreeHGlobal(left.LParam);
+        }
     }
 
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
+        _elevated?.Dispose();
+        lock (_forwardLock) _disposed = true; // posts made before this are drained after WM_QUIT
         RecordingNative.PostThreadMessage(_threadID, 0x0012, 0, 0);
         _thread.Join();
         _ready.Dispose();
