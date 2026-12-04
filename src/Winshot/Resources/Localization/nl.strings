@@ -237,6 +237,7 @@
 "Start captures in move mode" = "Opnamen starten in verplaatsmodus";
 "Show floating thumbnail after capture" = "Zwevende miniatuur tonen na opname";
 "Launch at login" = "Open bij inloggen";
+"Run as administrator" = "Als administrator uitvoeren";
 "Show snap alignment guides" = "Uitlijnhulplijnen tonen";
 "Snap selection edges to image boundaries" = "Selectieranden uitlijnen op afbeeldingsgrenzen";
 "Enhance browser and Electron element snapping" = "Verbeter browser- en Electron-element-snap";

@@ -247,6 +247,7 @@
 "Start captures in move mode" = "Έναρξη λήψης σε λειτουργία μετακίνησης";
 "Show floating thumbnail after capture" = "Εμφάνιση αιωρούμενης μικρογραφίας μετά τη λήψη";
 "Launch at login" = "Εκκίνηση κατά τη σύνδεση";
+"Run as administrator" = "Εκτέλεση ως διαχειριστής";
 "Show snap alignment guides" = "Εμφάνιση οδηγών ευθυγράμμισης κουμπώματος";
 "Snap selection edges to image boundaries" = "Κούμπωμα των άκρων επιλογής στα όρια της εικόνας";
 "Capture mouse cursor in screenshot" = "Λήψη δρομέα ποντικιού στο στιγμιότυπο";

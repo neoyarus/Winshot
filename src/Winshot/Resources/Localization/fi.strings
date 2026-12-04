@@ -246,6 +246,7 @@
 "Start captures in move mode" = "Aloita kuvakaappaukset siirtotilassa";
 "Show floating thumbnail after capture" = "Näytä kelluva pienoiskuva kaappauksen jälkeen";
 "Launch at login" = "Käynnistä kirjautumisen yhteydessä";
+"Run as administrator" = "Suorita järjestelmänvalvojana";
 "Show snap alignment guides" = "Näytä kohdistusapuviivat";
 "Snap selection edges to image boundaries" = "Kohdista valinnan reunat kuvan rajoihin";
 "Enhance browser and Electron element snapping" = "Paranna selaimen ja Electronin elementtien tartuntaa";

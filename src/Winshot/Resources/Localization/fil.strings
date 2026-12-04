@@ -250,6 +250,7 @@
 "Start captures in move mode" = "Simulan ang pagkuha sa mode ng paglipat";
 "Show floating thumbnail after capture" = "Ipakita ang lumulutang na thumbnail pagkatapos kumuha";
 "Launch at login" = "Buksan kapag nag-login";
+"Run as administrator" = "Patakbuhin bilang administrator";
 "Show snap alignment guides" = "Ipakita ang mga gabay sa pagkakahanay";
 "Snap selection edges to image boundaries" = "I-snap ang mga gilid ng seleksiyon sa hangganan ng imahe";
 "Enhance browser and Electron element snapping" = "Pahusayin ang element snapping ng browser at Electron";

@@ -232,6 +232,7 @@
 "Start captures in move mode" = "キャプチャ時は移動モードで開始";
 "Show floating thumbnail after capture" = "キャプチャ後にフローティングサムネイルを表示";
 "Launch at login" = "ログイン時に起動";
+"Run as administrator" = "管理者として実行";
 "Show snap alignment guides" = "スナップ整列ガイドを表示";
 "Snap selection edges to image boundaries" = "選択範囲の端を画像の境界にスナップ";
 "Enhance browser and Electron element snapping" = "ブラウザと Electron の要素スナップを強化";

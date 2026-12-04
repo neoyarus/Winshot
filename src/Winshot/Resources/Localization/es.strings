@@ -238,6 +238,7 @@
 "Start captures in move mode" = "Iniciar las capturas en modo de movimiento";
 "Show floating thumbnail after capture" = "Mostrar miniatura flotante después de capturar";
 "Launch at login" = "Abrir al iniciar sesión";
+"Run as administrator" = "Ejecutar como administrador";
 "Show snap alignment guides" = "Mostrar guías de alineación";
 "Snap selection edges to image boundaries" = "Ajustar los bordes de la selección a los límites de la imagen";
 "Enhance browser and Electron element snapping" = "Mejorar el ajuste de elementos de navegador y Electron";

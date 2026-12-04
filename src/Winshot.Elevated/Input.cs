@@ -271,21 +271,21 @@ internal static unsafe class Input
     }
 
     /// <summary>
-    /// Windows lets the process that sent the last input change the foreground window, so this first sends an empty
-    /// mouse event (no movement, no buttons: nothing for the app in front to act on, unlike an Alt tap), as PowerToys
-    /// does, then sharing the foreground thread's input state as a second try.
+    /// First an empty mouse event (no movement, no buttons: nothing for the app in front to act on), as PowerToys does;
+    /// that's enough right after this helper handled a shortcut. Otherwise (a capture started from the tray or a link)
+    /// Windows only lets the foreground change while Alt is down: press Alt, switch, release it, so the release goes to
+    /// Winshot's window and the app that was in front only ever sees Alt pressed, which opens nothing.
     /// </summary>
     private static void BringToFront(nint hwnd)
     {
         if (IsWindow(hwnd) == 0 || WindowProcess(hwnd) != _clientProcess) return;
         var nothing = new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dwExtraInfo = Marker } };
         SendInput(1, &nothing, sizeof(INPUT));
-        if (SetForegroundWindow(hwnd) == 0)
+        if (SetForegroundWindow(hwnd) == 0 || GetForegroundWindow() != hwnd)
         {
-            uint self = GetCurrentThreadId(), foreground = GetWindowThreadProcessId(GetForegroundWindow(), null);
-            bool attached = foreground != 0 && foreground != self && AttachThreadInput(self, foreground, 1) != 0;
-            try { SetForegroundWindow(hwnd); }
-            finally { if (attached) AttachThreadInput(self, foreground, 0); }
+            keybd_event(0x12, 0, 0, Marker);
+            SetForegroundWindow(hwnd);
+            keybd_event(0x12, 0, KEYEVENTF_KEYUP, Marker);
         }
         BringWindowToTop(hwnd);
     }

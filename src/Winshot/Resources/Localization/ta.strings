@@ -239,6 +239,7 @@
 "Start captures in move mode" = "திரைப்பிடிப்புகளை நகர்த்தும் பயன்முறையில் தொடங்கு";
 "Show floating thumbnail after capture" = "பிடிப்புக்குப் பிறகு மிதக்கும் சிறுபடத்தைக் காட்டு";
 "Launch at login" = "உள்நுழையும்போது தொடங்கு";
+"Run as administrator" = "நிர்வாகியாக இயக்கு";
 "Show snap alignment guides" = "ஒட்டு சீரமைப்பு வழிகாட்டிகளைக் காட்டு";
 "Snap selection edges to image boundaries" = "தேர்வின் விளிம்புகளைப் படத்தின் எல்லைகளுக்கு ஒட்டவை";
 "Capture mouse cursor in screenshot" = "திரைப்பிடிப்பில் சுட்டியைப் பிடி";

@@ -232,6 +232,7 @@
 "Start captures in move mode" = "캡처를 이동 모드로 시작";
 "Show floating thumbnail after capture" = "캡처 후 플로팅 썸네일 표시";
 "Launch at login" = "로그인 시 실행";
+"Run as administrator" = "관리자 권한으로 실행";
 "Show snap alignment guides" = "스냅 정렬 가이드 표시";
 "Snap selection edges to image boundaries" = "선택 영역 가장자리를 이미지 경계에 스냅";
 "Enhance browser and Electron element snapping" = "브라우저 및 Electron 요소 스냅 향상";

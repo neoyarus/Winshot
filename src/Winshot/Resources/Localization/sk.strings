@@ -255,6 +255,7 @@
 "Start captures in move mode" = "Začínať snímanie v režime presúvania";
 "Show floating thumbnail after capture" = "Zobraziť plávajúci náhľad po zachytení";
 "Launch at login" = "Spustiť pri prihlásení";
+"Run as administrator" = "Spustiť ako správca";
 "Show snap alignment guides" = "Zobraziť vodiace čiary zarovnania";
 "Snap selection edges to image boundaries" = "Prichytiť okraje výberu k hraniciam obrázka";
 "Enhance browser and Electron element snapping" = "Zlepšiť prichytenie prvkov v prehliadači a Electron";

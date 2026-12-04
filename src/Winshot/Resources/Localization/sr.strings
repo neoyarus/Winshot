@@ -255,6 +255,7 @@
 "Start captures in move mode" = "Започни снимање у режиму померања";
 "Show floating thumbnail after capture" = "Прикажи плутајући приказ после снимања";
 "Launch at login" = "Покрени при пријављивању";
+"Run as administrator" = "Покрени као администратор";
 "Show snap alignment guides" = "Прикажи водиље за поравнање";
 "Snap selection edges to image boundaries" = "Привежи ивице избора уз границе слике";
 "Enhance browser and Electron element snapping" = "Побољшај лепљење елемената у прегледачу и Electron-у";

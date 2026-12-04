@@ -246,6 +246,7 @@
 "Start captures in move mode" = "Start skærmbilleder i flyttetilstand";
 "Show floating thumbnail after capture" = "Vis flydende miniature efter optagelse";
 "Launch at login" = "Start ved login";
+"Run as administrator" = "Kør som administrator";
 "Show snap alignment guides" = "Vis fastg\U00F8relses-hj\U00E6lpelinjer";
 "Snap selection edges to image boundaries" = "Fastg\U00F8r markeringskanter til billedgr\U00E6nser";
 "Enhance browser and Electron element snapping" = "Forbedr browser- og Electron-elementfangst";

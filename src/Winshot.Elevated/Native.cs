@@ -77,9 +77,7 @@ internal static unsafe class Native
     [DllImport("user32.dll")] public static extern nint WindowFromPoint(POINT point);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(nint hwnd, uint* pid);
     [DllImport("user32.dll")] public static extern int IsWindow(nint hwnd);
-    [DllImport("user32.dll")] public static extern int SetForegroundWindow(nint hwnd);
-    [DllImport("user32.dll")] public static extern int AttachThreadInput(uint attach, uint attachTo, int doAttach);
-    [DllImport("user32.dll")] public static extern int BringWindowToTop(nint hwnd);
+    [DllImport("user32.dll")] public static extern int SetForegroundWindow(nint hwnd);    [DllImport("user32.dll")] public static extern int BringWindowToTop(nint hwnd);
 
     public static bool KeyDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
 

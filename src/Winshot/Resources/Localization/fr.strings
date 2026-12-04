@@ -245,6 +245,7 @@
 "Start captures in move mode" = "Démarrer les captures en mode déplacement";
 "Show floating thumbnail after capture" = "Afficher la vignette flottante après la capture";
 "Launch at login" = "Lancer au démarrage";
+"Run as administrator" = "Exécuter en tant qu'administrateur";
 "Show snap alignment guides" = "Afficher les guides d'alignement";
 "Snap selection edges to image boundaries" = "Aligner les bords de la sélection sur les limites de l'image";
 "Enhance browser and Electron element snapping" = "Améliorer l'accrochage des éléments des navigateurs et apps Electron";

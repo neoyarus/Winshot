@@ -249,6 +249,7 @@
 "Start captures in move mode" = "截圖時預設移動選區";
 "Show floating thumbnail after capture" = "擷取後顯示浮動縮圖";
 "Launch at login" = "登入時啟動";
+"Run as administrator" = "以系統管理員身分執行";
 "Show snap alignment guides" = "顯示對齊輔助線";
 "Snap selection edges to image boundaries" = "將選取範圍邊緣貼齊影像邊界";
 "Enhance browser and Electron element snapping" = "增強瀏覽器與 Electron 元素吸附";

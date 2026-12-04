@@ -247,6 +247,7 @@
 "Start captures in move mode" = "Képernyőképek indítása mozgatási módban";
 "Show floating thumbnail after capture" = "Lebegő bélyegkép megjelenítése rögzítés után";
 "Launch at login" = "Indítás bejelentkezéskor";
+"Run as administrator" = "Futtatás rendszergazdaként";
 "Show snap alignment guides" = "Illesztési segédvonalak megjelenítése";
 "Snap selection edges to image boundaries" = "Kijelölés széleinek illesztése a kép határaihoz";
 "Capture mouse cursor in screenshot" = "Egérmutató rögzítése a képernyőképen";

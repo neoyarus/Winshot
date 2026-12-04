@@ -232,6 +232,7 @@
 "Start captures in move mode" = "截图时默认移动选区";
 "Show floating thumbnail after capture" = "捕获后显示浮动缩略图";
 "Launch at login" = "登录时启动";
+"Run as administrator" = "以管理员身份运行";
 "Show snap alignment guides" = "显示对齐辅助线";
 "Snap selection edges to image boundaries" = "将选区边缘吸附到图像边界";
 "Enhance browser and Electron element snapping" = "增强浏览器和 Electron 元素吸附";

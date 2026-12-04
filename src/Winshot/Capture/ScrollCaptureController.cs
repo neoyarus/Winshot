@@ -223,7 +223,9 @@ public sealed class ScrollCaptureController
         try
         {
             var center = Center;
-            bool positioned = Native.SetCursorPos((int)center.X, (int)center.Y);
+            // Windows refuses SetCursorPos while an app running as administrator is in front. The Run as
+            // administrator helper's wheel turns move the pointer to the target and back themselves.
+            bool positioned = Native.SetCursorPos((int)center.X, (int)center.Y) || ElevatedHelper.IsConnected;
             ForegroundHelper.Activate(targetWindow);
             if (!positioned)
             {

@@ -250,6 +250,7 @@
 "Start captures in move mode" = "Mulai tangkapan dalam mode pindah";
 "Show floating thumbnail after capture" = "Tampilkan thumbnail mengambang setelah tangkapan";
 "Launch at login" = "Jalankan saat masuk";
+"Run as administrator" = "Jalankan sebagai administrator";
 "Show snap alignment guides" = "Tampilkan panduan perataan jepret";
 "Snap selection edges to image boundaries" = "Jepretkan tepi pilihan ke batas gambar";
 "Enhance browser and Electron element snapping" = "Tingkatkan penjepretan elemen browser dan Electron";

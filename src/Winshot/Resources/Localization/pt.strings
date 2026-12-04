@@ -239,6 +239,7 @@
 "Show shortcuts in tooltips" = "Mostrar atalhos nas descrições";
 "Show floating thumbnail after capture" = "Mostrar miniatura flutuante após captura";
 "Launch at login" = "Iniciar ao arrancar";
+"Run as administrator" = "Executar como administrador";
 "Show snap alignment guides" = "Mostrar guias de alinhamento";
 "Snap selection edges to image boundaries" = "Ajustar as margens da seleção aos limites da imagem";
 "Enhance browser and Electron element snapping" = "Melhorar ajuste de elementos de navegador e Electron";

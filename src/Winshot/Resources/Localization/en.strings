@@ -220,6 +220,7 @@
 "Start captures in move mode" = "Start captures in move mode";
 "Show floating thumbnail after capture" = "Show floating thumbnail after capture";
 "Launch at login" = "Launch at login";
+"Run as administrator" = "Run as administrator";
 "Show snap alignment guides" = "Show snap alignment guides";
 "Snap selection edges to image boundaries" = "Snap selection edges to image boundaries";
 "Enhance browser and Electron element snapping" = "Enhance browser and Electron element snapping";

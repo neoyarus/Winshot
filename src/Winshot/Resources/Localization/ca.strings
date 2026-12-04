@@ -235,6 +235,7 @@
 "Start captures in move mode" = "Inicia les captures en mode de moviment";
 "Show floating thumbnail after capture" = "Mostrar miniatura flotant després de la captura";
 "Launch at login" = "Iniciar en iniciar sessió";
+"Run as administrator" = "Executa com a administrador";
 "Show snap alignment guides" = "Mostrar guies d'alineació";
 "Snap selection edges to image boundaries" = "Ajustar les vores de la selecció als límits de la imatge";
 "Capture mouse cursor in screenshot" = "Capturar el cursor del ratolí a la captura";
