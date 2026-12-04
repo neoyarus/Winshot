@@ -208,6 +208,7 @@ Winshot keeps macshot's UI, UX and feature set. Every difference is deliberate a
 - OCR uses Windows OCR; QR via ZXing; background removal via a bundled ISNet model and Auto-Redact's people via a bundled YOLOX-S model (ONNX Runtime), since Windows has no built-in subject or person detection.
 - Recording uses Windows.Graphics.Capture + Media Foundation. Hardware H.264 encoders that are known to crash (AMD Adrenalin 32.0.32029.2010's `amdh264enc64.dll`), or that ever crashed Winshot, are bypassed in favour of the Windows software encoder.
 - Settings credits the original ("Based on macshot by sw33tLie") where macshot says "Made by sw33tLie".
+- While an app running as administrator is in front (Task Manager, an admin terminal), Windows keeps its keystrokes from the keyboard hook Winshot takes shortcuts over with. There, only shortcuts no other app uses work, plus PrtScn when no other app holds it.
 
 **Chosen for Windows users**
 

@@ -22,6 +22,10 @@ public static class DevTests
             case "hotkeys":
                 RunHotkeys(outDir, report);
                 break;
+            case "printscreen":
+                RunPrintScreenRegistration(report);
+                Finish(outDir, report);
+                break;
             case "capture":
                 RunCapture(outDir, report);
                 break;
@@ -79,6 +83,22 @@ public static class DevTests
     {
         File.WriteAllLines(Path.Combine(outDir, "devtest-report.txt"), report);
         Application.Current.Shutdown(0);
+    }
+
+    /// <summary>PrtScn is claimed by the hook and, when free, registered normally too; unregistering releases both.
+    /// Injects no input.</summary>
+    private static void RunPrintScreenRegistration(List<string> report)
+    {
+        const int probeId = 0x4FFF;
+        int id = GlobalHotkeys.Register(HotkeyManager.PrintScreenKey, GlobalHotkeys.Modifiers.None, () => { });
+        report.Add($"register PrtScn -> id {id} (hook active: {LowLevelHotkeys.IsActive}, also registered: {GlobalHotkeys.IsAlsoRegistered(id)})");
+        bool takenWhileHeld = !Native.RegisterHotKey(MessageWindow.Shared.Handle, probeId, (uint)GlobalHotkeys.Modifiers.NoRepeat, HotkeyManager.PrintScreenKey);
+        if (!takenWhileHeld) Native.UnregisterHotKey(MessageWindow.Shared.Handle, probeId);
+        report.Add($"another registration refused while held: {takenWhileHeld} (Win32 error {Marshal.GetLastWin32Error()})");
+        GlobalHotkeys.Unregister(id);
+        bool freeAfter = Native.RegisterHotKey(MessageWindow.Shared.Handle, probeId, (uint)GlobalHotkeys.Modifiers.NoRepeat, HotkeyManager.PrintScreenKey);
+        if (freeAfter) Native.UnregisterHotKey(MessageWindow.Shared.Handle, probeId);
+        report.Add($"free again after unregister: {freeAfter} (hook active: {LowLevelHotkeys.IsActive})");
     }
 
     private static void RunHotkeys(string outDir, List<string> report)
