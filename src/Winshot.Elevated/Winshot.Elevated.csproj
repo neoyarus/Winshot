@@ -15,6 +15,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Version>1.0.0</Version>
+    <!-- The SDK adds the commit to the product version ("1.0.0+<hash>"), which changed the bytes with every commit. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Deterministic>true</Deterministic>
     <PublishAot>true</PublishAot>
     <InvariantGlobalization>true</InvariantGlobalization>

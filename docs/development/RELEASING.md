@@ -91,7 +91,8 @@ itself as administrator:
 - Winshot keeps the manifest in `%LOCALAPPDATA%\Winshot\winshot-update.json` (a component update saves the new one;
   otherwise it is downloaded once from the version's release), so **every release needs its `winshot-update.json`**,
   and the option only works with release builds.
-- The helper is built reproducibly (`/Brepro`, fixed version), so its part changes only with its code. When a
+- The helper is built reproducibly (`/Brepro`, a fixed version without the commit), so its part changes only with
+  its code (or the .NET SDK). When a
   release ships a new one, the old helper verifies it against the manifest and replaces itself; no prompt.
 - Turning the option off stops using the helper; the uninstaller removes the task and, once no user needs it, the
   Program Files folder (one UAC prompt).
