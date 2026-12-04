@@ -160,6 +160,12 @@ internal static class Server
             case Message.Activate:
                 Input.Activate((nint)message.Long());
                 return false;
+            case Message.MoveCursor:
+            {
+                int x = message.Int(), y = message.Int();
+                Native.SetCursorPos(x, y);
+                return false;
+            }
             case Message.UpdateSelf:
             {
                 var (replaced, detail) = Setup.ReplaceSelf(message.Text(), files, Path.GetDirectoryName(winshotExe)!);

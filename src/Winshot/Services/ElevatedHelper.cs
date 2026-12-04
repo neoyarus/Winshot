@@ -127,6 +127,10 @@ internal static class ElevatedHelper
         _connected && IsValidWheel(notches, count) && Send(new Packet(Message.Wheel).Int((int)target.X).Int((int)target.Y)
             .Bool(horizontal).Int(notches).Int(count).ToArray());
 
+    /// <summary>Moves the pointer while an administrator window is in front, where Windows refuses SetCursorPos.</summary>
+    public static bool TryMoveCursor(Point target) =>
+        _connected && Send(new Packet(Message.MoveCursor).Int((int)target.X).Int((int)target.Y).ToArray());
+
     /// <summary>Asks the helper to bring one of Winshot's windows to the front over an administrator window.</summary>
     public static bool TryActivate(nint hwnd) => _connected && Send(new Packet(Message.Activate).Long(hwnd).ToArray());
 

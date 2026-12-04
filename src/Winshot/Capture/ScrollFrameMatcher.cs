@@ -65,7 +65,13 @@ public static class ScrollFrameMatcher
         var change = ColumnChange(previous, current);
         if (MovingBand(change) is not { } band)
             return new MatchResult(0, new(0, current.ColumnCount), 0, []);
+        if (SpanningBand(change) is { } span && span != band && MatchInBand(previous, current, change, span, hint, pinnedBottom) is { } spanning)
+            return spanning;
+        return MatchInBand(previous, current, change, band, hint, pinnedBottom);
+    }
 
+    private static MatchResult? MatchInBand(Samples previous, Samples current, float[] change, PixelRange band, int hint, int pinnedBottom)
+    {
         var (prev, cur, kept) = Informative(GetFeatures(previous, band), GetFeatures(current, band));
         float level = Texture(cur);
         if (level < 0.3f) return null;
@@ -495,6 +501,34 @@ public static class ScrollFrameMatcher
             return count;
         }
         return (candidates.Count > 0 ? candidates : merged).MaxBy(MovingCount);
+    }
+
+    /// <summary>
+    /// The span from the first to the last sizeable moving run, when there are several. Windows lists (Task Manager,
+    /// File Explorer's details view) have blank columns between their filled ones, which don't change while the rows
+    /// scroll, so <see cref="MovingBand"/> keeps only the busiest run, and that can be a column of near-identical
+    /// values ("0%", "0 MB/s") that lines up at the wrong shift. <see cref="Match"/> tries this span first and falls
+    /// back to the busiest run when it doesn't match (a sidebar moving at its own rate).
+    /// </summary>
+    public static PixelRange? SpanningBand(float[] change)
+    {
+        var runs = new List<PixelRange>();
+        int start = -1, gap = Max(2, change.Length * 6 / 100), sizeable = Max(Max(1, change.Length * 3 / 100), change.Length / 10);
+        for (int column = 0; column <= change.Length; column++)
+        {
+            if (column < change.Length && change[column] > UnchangedThreshold)
+            {
+                if (start < 0) start = column;
+            }
+            else if (start >= 0)
+            {
+                if (runs.Count > 0 && start - runs[^1].UpperBound <= gap) runs[^1] = new(runs[^1].LowerBound, column);
+                else runs.Add(new(start, column));
+                start = -1;
+            }
+        }
+        var large = runs.Where(run => run.Count >= sizeable).ToList();
+        return large.Count > 1 ? new PixelRange(large[0].LowerBound, large[^1].UpperBound) : null;
     }
 
     public static List<PixelRange> FixedSides(Samples previous, Samples current, PixelRange band,

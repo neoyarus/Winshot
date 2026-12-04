@@ -72,6 +72,7 @@ internal static unsafe class Native
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, nint extra);
     [DllImport("user32.dll")] public static extern uint SendInput(uint count, INPUT* inputs, int size);
     [DllImport("user32.dll")] public static extern int GetCursorPos(POINT* point);
+    [DllImport("user32.dll")] public static extern int SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] public static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] public static extern nint WindowFromPoint(POINT point);

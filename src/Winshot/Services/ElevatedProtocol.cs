@@ -15,8 +15,9 @@ namespace Winshot;
 /// Winshot creates the pipe (<see cref="PipeName"/>); the helper connects, checks that the server is Winshot.exe from
 /// the folder its task names, and that Winshot.exe and Winshot.dll match the signed release manifest Winshot sends
 /// (<see cref="VerifyInstalledFiles"/>), and refuses otherwise. The helper never does anything as administrator on
-/// Winshot's behalf beyond scrolling and focusing Winshot's own windows, so a tampered Winshot can't use it to gain
-/// administrator rights. Shared with src/Winshot.Elevated (NativeAOT): no reflection, no Winshot types.
+/// Winshot's behalf beyond moving the pointer, turning the wheel and focusing Winshot's own windows, so a tampered
+/// Winshot can't use it to gain administrator rights. Shared with src/Winshot.Elevated (NativeAOT): no reflection, no Winshot types.
+/// A helper ignores messages it doesn't know, so newer requests only need an older helper to be replaced.
 ///
 /// Messages are length-prefixed: int32 length (little endian) of what follows, a <see cref="Message"/> byte, fields.
 /// Hello, Welcome, Refused, UpdateSelf and Updated must never change, so any Winshot can update any helper.
@@ -49,6 +50,7 @@ internal static class ElevatedProtocol
         Wheel = 5,          // int x, int y (physical pixels), bool horizontal, int notches, int count
         Activate = 6,       // long window handle (must belong to Winshot)
         UpdateSelf = 7,     // string path of the new Winshot-Elevated.exe in Winshot's folder
+        MoveCursor = 8,     // int x, int y (physical pixels): scroll capture parks the pointer off the content
         // helper → Winshot
         Welcome = 64,       // int protocol version, string SHA-256 (hex) of the running helper
         Refused = 65,       // string reason

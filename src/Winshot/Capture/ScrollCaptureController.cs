@@ -223,9 +223,13 @@ public sealed class ScrollCaptureController
         try
         {
             var center = Center;
-            // Windows refuses SetCursorPos while an app running as administrator is in front. The Run as
-            // administrator helper's wheel turns move the pointer to the target and back themselves.
-            bool positioned = Native.SetCursorPos((int)center.X, (int)center.Y) || ElevatedHelper.IsConnected;
+            // Park the pointer off the content when there's a spot for it (see ParkingSpot). Each turn then moves it
+            // to the center, waits for the app to notice it there (WinUI lists ignore a wheel turn from a pointer that
+            // only passes through), turns the wheel and puts it back where it was, so a pointer the user moved stays
+            // put. Windows refuses SetCursorPos while an app running as administrator is in front: the Run as
+            // administrator helper moves it then.
+            var park = ParkingSpot();
+            bool positioned = MovePointer(park ?? center) || ElevatedHelper.IsConnected;
             ForegroundHelper.Activate(targetWindow);
             if (!positioned)
             {
@@ -237,6 +241,15 @@ public sealed class ScrollCaptureController
             int burstCount = autoScrollSpeed is 1 or 2 or 4 ? autoScrollSpeed : 3;
             int failures = 0;
             await Task.Delay(300, cancellation);
+            // The first frame was taken with the pointer where the selection ended, usually over a row the app
+            // highlights (and before activation scrolled a selected row into view). Nothing is stitched yet: take it
+            // again now that the pointer is parked, or the stitcher reads that highlight as changing content.
+            if (park != null && stitcher == null && StripCount <= 1 &&
+                await GrabSettledFrame(initial: true, cancellation) is { } settledStart && !ended)
+            {
+                firstImage = settledStart;
+                StitchedImage = settledStart;
+            }
             while (!cancellation.IsCancellationRequested)
             {
                 if (captureInFlight is { IsCompleted: false })
@@ -244,11 +257,19 @@ public sealed class ScrollCaptureController
                     await Task.Delay(20, cancellation);
                     continue;
                 }
+                var resting = ScreenInfo.CursorGlobalPixel;
+                bool away = (int)resting.X != (int)center.X || (int)resting.Y != (int)center.Y;
+                if (away && MovePointer(center)) await Task.Delay(40, cancellation);
                 if (!ScrollNative.SendWheel(center, horizontal, notchesPerTick, burstCount))
                 {
                     Log.Warn("Windows rejected scroll capture's synthetic wheel input.");
                     StopSession();
                     return;
+                }
+                if (away)
+                {
+                    await Task.Delay(60, cancellation);
+                    MovePointer(resting);
                 }
                 var capture = BeginCapture(settled: true, cancellation);
                 var outcome = await capture;
@@ -268,6 +289,54 @@ public sealed class ScrollCaptureController
             Log.Error("Automatic scroll capture failed.", ex);
             if (!ended) StopSession();
         }
+    }
+
+    private static bool MovePointer(Point target) =>
+        Native.SetCursorPos((int)target.X, (int)target.Y) || ElevatedHelper.TryMoveCursor(target);
+
+    /// <summary>
+    /// Windows apps highlight the row under the pointer (Task Manager, File Explorer). A highlight that stays put while
+    /// rows scroll under it looks like changing content and spoils the stitch, so Auto Scroll keeps the pointer where
+    /// the window under it isn't the captured one: just beside the selection or the captured window (the preview
+    /// panel, another window). Null when every nearby spot is still that window.
+    /// </summary>
+    private Point? ParkingSpot()
+    {
+        if (targetWindow == IntPtr.Zero) return null;
+        var screens = ScreenInfo.All;
+        double margin = 24 * backingScale;
+        var selection = new Rect(captureRect.X, captureRect.Y, captureRect.Width, captureRect.Height);
+        var frames = new List<Rect> { selection };
+        if (Native.GetWindowRect(targetWindow, out var window))
+            frames.Add(new Rect(window.Left, window.Top, window.Right - window.Left, window.Bottom - window.Top));
+        double midX = selection.X + selection.Width / 2, midY = selection.Y + selection.Height / 2;
+        foreach (var frame in frames)
+        {
+            foreach (var spot in new[]
+                     {
+                         new Point(frame.Right + margin, midY), new Point(frame.Left - margin, midY),
+                         new Point(midX, frame.Bottom + margin), new Point(midX, frame.Top - margin),
+                     })
+            {
+                if (!screens.Any(screen => screen.ContainsGlobalPixel(spot))) continue;
+                var hit = Native.WindowFromPoint(new Native.POINT((int)spot.X, (int)spot.Y));
+                if (hit != IntPtr.Zero && Native.GetAncestor(hit, 2 /* GA_ROOT */) != targetWindow) return spot;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The pointer's area in a frame (frame pixels), generous enough for large accessibility pointers;
+    /// the stitcher ignores changes there (macshot's pointerRect).</summary>
+    private Rect? PointerRect()
+    {
+        var mouse = ScreenInfo.CursorGlobalPixel;
+        double scale = backingScale, pad = 40 * scale;
+        if (mouse.X < captureRect.X - pad || mouse.Y < captureRect.Y - pad ||
+            mouse.X > captureRect.X + captureRect.Width + pad || mouse.Y > captureRect.Y + captureRect.Height + pad)
+            return null;
+        // The hotspot is the arrow's tip: the pointer extends down and right.
+        return new Rect(mouse.X - captureRect.X - 8 * scale, mouse.Y - captureRect.Y - 8 * scale, 48 * scale, 56 * scale);
     }
 
     private bool ReachedLengthLimit() => maxScrollHeight > 0 &&
@@ -323,10 +392,11 @@ public sealed class ScrollCaptureController
             var activeStitcher = stitcher;
             BitmapSource seed = firstImage!;
             bool reset = activeStitcher == null || (StripCount <= 1 && stitchingHorizontally != captureHorizontally);
+            var pointer = PointerRect();
             var result = await Task.Run(() =>
             {
                 var current = reset ? new ScrollStitcher(seed, frozenDetectionEnabled, captureHorizontally) : activeStitcher!;
-                var outcome = current.Add(frame);
+                var outcome = current.Add(frame, pointer);
                 return (Stitcher: current, Outcome: outcome,
                     Image: outcome == ScrollStitcher.Outcome.Appended ? current.Image : null);
             }, cancellation);
@@ -367,7 +437,10 @@ public sealed class ScrollCaptureController
         if (!initial) await Task.Delay(50, cancellation);
         BitmapSource? last = null;
         byte[]? previous = null;
-        double delay = initial ? 10 : 12;
+        // At least two 60 Hz screen refreshes apart: a grab takes a few milliseconds here, so grabs 10-12 ms apart
+        // (macshot's spacing) often land on the same refresh and look settled in the middle of a smooth scroll or a
+        // fading highlight.
+        double delay = 34;
         for (int attempt = 0; attempt < 30; attempt++)
         {
             cancellation.ThrowIfCancellationRequested();
