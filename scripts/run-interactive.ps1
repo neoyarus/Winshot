@@ -3,6 +3,8 @@
   Dev helper: runs a program inside the logged-on user's interactive desktop session (via a one-shot
   scheduled task) and waits for it to exit. Used to test Winshot on the real desktop from a non-interactive
   shell (e.g. an agent running in session 0).
+  -Elevated runs it as administrator (the shell running this script must be elevated), e.g. to send input to
+  administrator windows, which Windows blocks for normal programs.
 .EXAMPLE
   scripts\run-interactive.ps1 -Exe C:\path\Winshot.exe -Arguments '--devtest hotkeys C:\temp\out' -TimeoutSeconds 60
 #>
@@ -10,7 +12,8 @@ param(
     [Parameter(Mandatory)] [string]$Exe,
     [string]$Arguments = "",
     [int]$TimeoutSeconds = 120,
-    [switch]$NoWait
+    [switch]$NoWait,
+    [switch]$Elevated
 )
 $ErrorActionPreference = "Stop"
 $name = "WinshotDevRun_" + [guid]::NewGuid().ToString("N").Substring(0, 8)
@@ -19,7 +22,7 @@ $action = if ([string]::IsNullOrWhiteSpace($Arguments)) {
 } else {
     New-ScheduledTaskAction -Execute $Exe -Argument $Arguments -WorkingDirectory (Split-Path -Parent $Exe)
 }
-$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel $(if ($Elevated) { "Highest" } else { "Limited" })
 # Resident programs (-NoWait) must not be killed by the task's time limit (PT0S = unlimited).
 $limit = if ($NoWait) { New-TimeSpan -Seconds 0 } else { New-TimeSpan -Seconds ([Math]::Max(60, $TimeoutSeconds + 30)) }
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit $limit

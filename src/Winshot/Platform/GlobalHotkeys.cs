@@ -19,7 +19,6 @@ public static class GlobalHotkeys
     }
 
     private static readonly Dictionary<int, Action> Callbacks = new();
-    private static readonly HashSet<int> AlsoRegistered = new();
     private static int _nextId = 0x5000;
     private static bool _hooked;
 
@@ -28,9 +27,6 @@ public static class GlobalHotkeys
     /// A combination Windows or another app already owns (Win+Shift+S, a GPU driver's Ctrl+Shift+S, ...) is claimed
     /// through <see cref="LowLevelHotkeys"/> instead, like PowerToys does, and so is PrtScn: the hook sees the key
     /// before Windows' Snipping Tool and screenshot handling, the way Lightshot takes it over.
-    /// Windows doesn't show keys pressed in an administrator window (Task Manager, an admin terminal) to the hook of
-    /// a program that isn't one, so PrtScn is also registered normally when nothing else holds it: that registration
-    /// covers administrator windows, and everywhere else the hook swallows the key first, so it never fires twice.
     /// </summary>
     public static int Register(uint virtualKey, Modifiers modifiers, Action callback)
     {
@@ -40,10 +36,6 @@ public static class GlobalHotkeys
         {
             LowLevelHotkeys.Add(id, virtualKey, modifiers, callback);
             Callbacks[id] = callback;
-            if (Native.RegisterHotKey(MessageWindow.Shared.Handle, id, (uint)(modifiers | Modifiers.NoRepeat), virtualKey))
-                AlsoRegistered.Add(id);
-            else
-                Log.Info($"PrtScn mods={modifiers} is registered elsewhere (Win32 error {System.Runtime.InteropServices.Marshal.GetLastWin32Error()}); only the keyboard hook claims it, which doesn't see administrator windows");
             return id;
         }
         if (!Native.RegisterHotKey(MessageWindow.Shared.Handle, id, (uint)(modifiers | Modifiers.NoRepeat), virtualKey))
@@ -65,13 +57,10 @@ public static class GlobalHotkeys
         return id;
     }
 
-    /// <summary>True when a hook-claimed hotkey is also registered normally, so it works in administrator windows too.</summary>
-    internal static bool IsAlsoRegistered(int id) => AlsoRegistered.Contains(id);
-
     public static void Unregister(int id)
     {
         if (id == 0) return;
-        if (!LowLevelHotkeys.Remove(id) || AlsoRegistered.Remove(id))
+        if (!LowLevelHotkeys.Remove(id))
             Native.UnregisterHotKey(MessageWindow.Shared.Handle, id);
         Callbacks.Remove(id);
     }
