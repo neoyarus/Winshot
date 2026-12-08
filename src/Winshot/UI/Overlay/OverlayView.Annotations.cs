@@ -80,7 +80,7 @@ public partial class OverlayView : AnnotationCanvas
         DrawLive();
     }
 
-    private void StartAnnotation(Point canvasPoint, ModifierKeys modifiers, int clicks)
+    internal void StartAnnotation(Point canvasPoint, ModifierKeys modifiers, int clicks)
     {
         if (IsRecording)
             return;
@@ -153,7 +153,7 @@ public partial class OverlayView : AnnotationCanvas
         }
     }
 
-    private void UpdateAnnotation(Point canvasPoint, bool shift)
+    internal void UpdateAnnotation(Point canvasPoint, bool shift)
     {
         if (spaceRepositioning && ActiveAnnotation != null)
         {
@@ -170,7 +170,7 @@ public partial class OverlayView : AnnotationCanvas
         DrawLive();
     }
 
-    private void FinishAnnotation()
+    internal void FinishAnnotation()
     {
         if (ActiveAnnotation == null)
             return;
@@ -821,10 +821,27 @@ public partial class OverlayView : AnnotationCanvas
             TextEditor.Cancel(this);
     }
 
+    /// <summary>
+    /// Where the tool's cursor preview is drawn, or null while it is hidden. The pencil and marker previews follow
+    /// <see cref="DrawingCursorPoint"/>, which a finished stroke moves to its last point, as in macshot: the pointer
+    /// isn't tracked during a stroke, so its last hover position is where the stroke began.
+    /// </summary>
+    internal Point? ToolPreviewPoint
+    {
+        get
+        {
+            if (cursorCanvasPoint is not { } point || ActiveAnnotation != null || StartsInSelectionMoveMode
+                || State != SelectionState.Selected)
+                return null;
+            if (CurrentTool is AnnotationTool.Pencil or AnnotationTool.Marker)
+                point = DrawingCursorPoint;
+            return SelectionRect.Contains(point) ? point : null;
+        }
+    }
+
     private void DrawToolPreview(DrawingContext dc)
     {
-        if (cursorCanvasPoint is not { } point || ActiveAnnotation != null || StartsInSelectionMoveMode
-            || State != SelectionState.Selected || !SelectionRect.Contains(point))
+        if (ToolPreviewPoint is not { } point)
             return;
 
         switch (CurrentTool)
@@ -878,7 +895,7 @@ public partial class OverlayView : AnnotationCanvas
         markerPreviewBorder = MakePen(CurrentColor.WithAlpha(SmartMarkerEnabled ? .8 : .7), 1);
     }
 
-    private void UpdateToolPreview(Point viewPoint)
+    internal void UpdateToolPreview(Point viewPoint)
     {
         var point = ViewToCanvas(viewPoint);
         cursorCanvasPoint = point;

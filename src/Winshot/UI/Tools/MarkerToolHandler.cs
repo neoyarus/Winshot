@@ -67,6 +67,8 @@ public sealed class MarkerToolHandler : AnnotationToolHandler
             return;
         }
 
+        // The stroke snaps once text recognition finishes; the cursor preview moves to its end now, not then.
+        canvas.DrawingCursorPoint = annotation.Points![^1];
         AnnotationToolHandlerExtensions.CancelDrag(canvas);
         var weakCanvas = new WeakReference<AnnotationCanvas>(canvas);
         var dispatcher = Dispatcher.CurrentDispatcher;
@@ -191,7 +193,9 @@ public sealed class MarkerToolHandler : AnnotationToolHandler
 
     private static void Commit(AnnotationCanvas canvas, Annotation annotation, bool resetActive)
     {
-        if ((resetActive || canvas.ActiveAnnotation is null) && annotation.Points is { Count: > 0 } points)
+        // A stroke committed when the button is released moves the cursor preview to its end, as in macshot. One
+        // committed later (after text recognition) leaves the preview where the pointer has gone since.
+        if (resetActive && annotation.Points is { Count: > 0 } points)
             canvas.DrawingCursorPoint = points[^1];
         AnnotationToolHandlerExtensions.Commit(annotation, canvas, resetActive: resetActive);
     }
