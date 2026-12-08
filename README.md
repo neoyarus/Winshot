@@ -205,7 +205,7 @@ Winshot keeps macshot's UI, UX and feature set. Every difference is deliberate a
 - Menu bar icon → system tray icon; Finder → File Explorer; ⌘ → `Ctrl`, ⌥ → `Alt`; Retina → high-DPI wording.
 - macOS-only items are absent: permission onboarding, Liquid Glass, Dock behaviour, Apple's on-device translation (Google Translate is used), SF Symbol names for the tray icon (presets remain).
 - Icons: SF Symbols may not be used outside Apple platforms, so the closest Phosphor glyphs (MIT) are used.
-- OCR uses Windows OCR; QR via ZXing; background removal via a bundled ISNet model and Auto-Redact's people via a bundled YOLOX-S model (ONNX Runtime), since Windows has no built-in subject or person detection.
+- OCR uses Windows OCR; QR via ZXing; background removal via a bundled ISNet model and Auto-Redact's faces and people via bundled YuNet and YOLOX-S models (ONNX Runtime), since Windows has no built-in subject or person detection and its face detector misses small and turned faces.
 - Recording uses Windows.Graphics.Capture + Media Foundation. Hardware H.264 encoders that are known to crash (AMD Adrenalin 32.0.32029.2010's `amdh264enc64.dll`), or that ever crashed Winshot, are bypassed in favour of the Windows software encoder.
 - Settings credits the original ("Based on macshot by sw33tLie") where macshot says "Made by sw33tLie".
 - While an app running as administrator is in front (Task Manager, an admin terminal), Windows doesn't tell Winshot about PrtScn or about shortcuts it took over from Windows or another app. There, only shortcuts no other app uses work, unless Run as administrator is on (below). Task Manager with "Always on top" on stays above every other app's windows, Winshot's capture overlay included; turn that off to select over it.

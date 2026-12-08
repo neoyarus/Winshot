@@ -114,6 +114,25 @@ internal static class IntelligenceSelfTests
         return $"No people in a plain window ({watch.ElapsedMilliseconds} ms including model load)";
     }
 
+    [SelfTestCheck("intelligence.faces")]
+    public static string FaceDetectionCheck(string outDir)
+    {
+        if (!FaceDetection.IsAvailable) return "Skipped (YuNet model absent)";
+        var image = BitmapUtil.Render(new Size(960, 540), 1, dc =>
+        {
+            dc.DrawRectangle(Brushes.WhiteSmoke, null, new Rect(0, 0, 960, 540));
+            dc.DrawRectangle(Brushes.SteelBlue, null, new Rect(0, 0, 960, 56));
+            for (int row = 0; row < 8; row++)
+                dc.DrawText(UIFonts.Text($"Message {row + 1} from the team", 18, Colors.Black), new Point(40, 90 + row * 52));
+            dc.DrawEllipse(Brushes.LightSlateGray, null, new Point(760, 200), 60, 60);
+        });
+        SelfTest.SavePng(image, Path.Combine(outDir, "faces-input.png"));
+        var watch = Stopwatch.StartNew();
+        var faces = FaceDetection.DetectFacesAsync(image).GetAwaiter().GetResult();
+        if (faces.Count != 0) throw new InvalidOperationException($"YuNet found {faces.Count} faces in a window with none.");
+        return $"No faces in a plain window ({watch.ElapsedMilliseconds} ms including model load)";
+    }
+
     private static BitmapSource CreateQrCode()
     {
         var writer = new BarcodeWriterPixelData

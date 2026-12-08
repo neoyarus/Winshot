@@ -17,6 +17,12 @@ $catalog = @(
         Name = 'YOLOX-S'; File = 'yolox_s.onnx'; Algorithm = 'SHA256'
         Hash = 'C5C2D13E59AE883E6AF3B45DAEA64AF4833A4951C92D116EC270D9DDBE998063'
         Uri = 'https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx'
+    },
+    @{
+        # Auto-Redact faces. The Git LFS object's SHA-256 at a pinned opencv_zoo commit. At 230 KB it stays float32.
+        Name = 'YuNet'; File = 'face_detection_yunet_2026may.onnx'; Algorithm = 'SHA256'; Compress = $false
+        Hash = 'EBAFCE4E3C118D6554634BE5C27AB333B4C047A9A8C3FAF1D7CF93101C22F0F0'
+        Uri = 'https://media.githubusercontent.com/media/opencv/opencv_zoo/eb9f4f2d4b79b58e5513b5d25d5f0243a8357bf4/models/face_detection_yunet/face_detection_yunet_2026may.onnx'
     }
 )
 
@@ -72,7 +78,7 @@ foreach ($entry in $catalog) {
         }
 
         # Only the original download is converted; a model that matches no checksum is already FP16.
-        if ($canConvert -and (Get-FileHash -LiteralPath $source -Algorithm $entry.Algorithm).Hash -eq $entry.Hash) {
+        if ($canConvert -and $entry.Compress -ne $false -and (Get-FileHash -LiteralPath $source -Algorithm $entry.Algorithm).Hash -eq $entry.Hash) {
             $conversion | & $python.Source - $source $converted
             if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $converted)) {
                 Move-Item -LiteralPath $converted -Destination $model -Force
