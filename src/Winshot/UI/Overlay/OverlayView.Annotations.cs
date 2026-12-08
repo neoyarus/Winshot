@@ -190,7 +190,7 @@ public partial class OverlayView : AnnotationCanvas
         RefreshAnnotations(rebuildToolbar: true);
     }
 
-    private void BeginAnnotationManipulation(Point point)
+    internal void BeginAnnotationManipulation(Point point)
     {
         manipulationSnapshots = TakeSnapshots(selectedAnnotations);
         annotationDragStart = point;
@@ -200,7 +200,7 @@ public partial class OverlayView : AnnotationCanvas
         DrawLive();
     }
 
-    private void MoveSelectedAnnotations(Point point, ModifierKeys modifiers)
+    internal void MoveSelectedAnnotations(Point point, ModifierKeys modifiers)
     {
         if (manipulationSnapshots is not { Count: > 0 } snapshots)
             return;
@@ -312,11 +312,29 @@ public partial class OverlayView : AnnotationCanvas
         }
         else if (item.Tool is AnnotationTool.Pixelate or AnnotationTool.Blur)
         {
-            item.BakePixelate();
+            // Stretching the old effect would show the wrong pixels: the translucent preview stands in until the
+            // resize ends and the effect is applied again (as in macshot).
+            item.BakedBlurNSImage = null;
         }
     }
 
-    private void CommitAnnotationManipulationUndo()
+    /// <summary>Applies a moved or resized censor or loupe again to what is now under it.</summary>
+    private void RebakeEffect(Annotation annotation)
+    {
+        if (annotation.Tool is AnnotationTool.Pixelate or AnnotationTool.Blur)
+        {
+            annotation.SourceImage = CaptureSourceImage ?? ScreenshotImage;
+            annotation.SourceImageBounds = CaptureDrawRect;
+            annotation.BakedBlurNSImage = null;
+            annotation.BakePixelate();
+        }
+        else if (annotation.Tool == AnnotationTool.Loupe)
+        {
+            annotation.BakeLoupe();
+        }
+    }
+
+    internal void CommitAnnotationManipulationUndo()
     {
         var snapshots = manipulationSnapshots;
         manipulationSnapshots = null;
@@ -326,6 +344,8 @@ public partial class OverlayView : AnnotationCanvas
         SnapGuideX = SnapGuideY = null;
         if (snapshots != null && didMoveAnnotation)
         {
+            foreach (var (annotation, _) in snapshots)
+                RebakeEffect(annotation);
             if (snapshots.Count == 1)
                 PushPropertyChangeUndo(snapshots[0].Annotation, snapshots[0].Snapshot);
             else
@@ -353,7 +373,10 @@ public partial class OverlayView : AnnotationCanvas
             PushUndo(new UndoEntry.AnnotationsChange(TakeSnapshots(selectedAnnotations)));
         lastNudge = now;
         foreach (var annotation in selectedAnnotations)
+        {
             annotation.Move(delta.X, delta.Y);
+            RebakeEffect(annotation);
+        }
         RefreshAnnotations(rebuildToolbar: false);
     }
 
@@ -506,7 +529,7 @@ public partial class OverlayView : AnnotationCanvas
         return new Rect(Center(union).X - width / 2, union.Bottom + 8, width, 28);
     }
 
-    private bool HitAnnotationControls(Point viewPoint, bool begin)
+    internal bool HitAnnotationControls(Point viewPoint, bool begin)
     {
         if (AnnotationDeleteRect() is { } delete && delete.Contains(viewPoint))
         {
