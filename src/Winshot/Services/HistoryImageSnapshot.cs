@@ -26,8 +26,9 @@ public sealed class HistoryImageSnapshot
                 PointSize.Width <= 0 || PointSize.Height <= 0 || image.PixelWidth <= 0 || image.PixelHeight <= 0)
                 throw new ArgumentException("The capture has invalid dimensions.", nameof(image));
 
-            // Captures are frozen by the foundation. Take an owning copy for any mutable source.
-            Pixels = image.IsFrozen ? image : BitmapUtil.Materialize(image);
+            // Captures are frozen by the foundation. Take an owning copy for any mutable source, and for a decoded
+            // frame, whose decoder belongs to the thread that loaded it rather than the one that writes it.
+            Pixels = BitmapUtil.Detached(image);
         }
 
         public static BitmapSource Render(BitmapSource source, int width, int height) => BitmapUtil.Resize(source, width, height);

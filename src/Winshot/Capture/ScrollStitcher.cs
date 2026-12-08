@@ -36,12 +36,14 @@ public sealed class ScrollStitcher
     private List<PixelRange> pastedFirstFrameColumns = [];
     private readonly List<Rect> pointerHoles = [];
     private bool firstFramePointerChecked;
+    private bool firstFramePointerRowsSet;
     private bool finished;
     private int rowsToRevisit;
     private int lastShift;
     private int framesSinceReference;
     private int consecutiveFailures;
     private (Frame Frame, ScrollFrameMatcher.Samples Samples, ScrollFrameMatcher.MatchResult Match, Rect? Pointer)? tail;
+    private (ScrollFrameMatcher.Samples Samples, ScrollFrameMatcher.MatchResult Match)? smallStep;
 
     private readonly record struct Side(PixelRange Columns, Color Color);
 
@@ -71,13 +73,26 @@ public sealed class ScrollStitcher
             return Outcome.NoMatch;
         if (horizontal && pointer is { IsEmpty: false } p)
             pointer = new Rect(p.Y, p.X, p.Height, p.Width);
-        var samples = ScrollFrameMatcher.CreateSamples(pixels)!;
+        var pointerRows = horizontal ? default : PointerRows(pointer, pixels.Height);
+        var samples = ScrollFrameMatcher.CreateSamples(pixels)! with { IgnoredRows = pointerRows };
+        if (!firstFramePointerRowsSet)
+        {
+            // The first frame has no pointer of its own; it was taken with the pointer where the next one has it.
+            firstFramePointerRowsSet = true;
+            if (reference == firstFrame) referenceSamples = referenceSamples with { IgnoredRows = pointerRows };
+        }
         framesSinceReference++;
         int hint = lastShift > 0 ? lastShift * Min(framesSinceReference, ReanchorAfterFailures) : lastShift;
-        var match = ScrollFrameMatcher.Match(referenceSamples, samples, hint, bottomRows, forward);
+        ScrollFrameMatcher.MatchResult? match;
+        bool same = smallStep is { } last && ScrollFrameMatcher.Match(last.Samples, samples, 0, bottomRows) is { Shift: 0 };
+        // Nothing moved since the last frame that moved too little to add, as at the end of the content, so this one
+        // is where that one was. Matched against the reference again, repeated rows above the end (a run of identical
+        // processes) also fit a step a whole row longer, nearer the motion so far.
+        if (same) match = smallStep!.Value.Match;
+        else match = ScrollFrameMatcher.Match(referenceSamples, samples, hint, bottomRows, forward);
         LastStep = match == null ? $"hint={hint} no match" :
             $"hint={hint} shift={match.Shift} pinned={match.StaticBottomRows} held={bottomRows} dynamic={match.DynamicRects.Count} " +
-            $"sides={match.FixedSides.Count} revisit={rowsToRevisit} strips={AppendedStrips}";
+            $"sides={match.FixedSides.Count} revisit={rowsToRevisit} strips={AppendedStrips}{(same ? " same" : "")}";
         if (match == null)
         {
             // Keep matching against the previous reference across transient failures.
@@ -88,19 +103,26 @@ public sealed class ScrollStitcher
                 referenceSamples = samples;
                 framesSinceReference = 0;
                 tail = null;
+                smallStep = null;
             }
             return Outcome.NoMatch;
         }
         consecutiveFailures = 0;
-        if (match.Shift == 0) return Outcome.NoMovement;
+        if (match.Shift == 0)
+        {
+            smallStep = null;
+            return Outcome.NoMovement;
+        }
         if (Abs(match.Shift) < Max(6, pixels.Height / 24))
         {
             // Too small a step to add yet. The end of the content often moves less than a full step and nothing
             // follows it, so Finish adds the last such step.
             tail = match.Shift >= 6 ? (pixels, samples, match, pointer) : null;
+            smallStep = (samples, match);
             return Outcome.Pending;
         }
         tail = null;
+        smallStep = null;
         return Commit(pixels, samples, match, pointer);
     }
 
@@ -603,6 +625,14 @@ public sealed class ScrollStitcher
                     for (int x = left; x < Min(width, left + tile); x++)
                         target[x * height + y] = source[y * width + x];
         return result;
+    }
+
+    /// <summary>The rows a hovered list row can light up around the pointer, unless they are much of the frame.</summary>
+    private static PixelRange PointerRows(Rect? pointer, int height)
+    {
+        if (pointer is not { IsEmpty: false } rect) return default;
+        int top = Max(0, (int)Floor(rect.Top)), bottom = Min(height, (int)Ceiling(rect.Bottom));
+        return bottom > top && (bottom - top) * 4 <= height ? new(top, bottom) : default;
     }
 
     private static Rect OffsetVertically(Rect rect, int offset) => new(rect.X, rect.Y + offset, rect.Width, rect.Height);

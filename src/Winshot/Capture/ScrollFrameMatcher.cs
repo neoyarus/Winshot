@@ -21,6 +21,12 @@ public static class ScrollFrameMatcher
     {
         public int ColumnCount => Columns.Length;
         public float Value(int row, int column) => Values[row * ColumnCount + column];
+        /// <summary>
+        /// Rows under the pointer. A Windows list highlights the row it hovers, and that highlight stays with the
+        /// pointer while the rows scroll under it, so these rows say nothing about the motion.
+        /// </summary>
+        public PixelRange IgnoredRows { get; init; }
+        public bool Skips(int row) => row >= IgnoredRows.LowerBound && row < IgnoredRows.UpperBound;
     }
 
     public static Samples? SamplesOf(BitmapSource image, int maximumColumns = MaximumSampledColumns) =>
@@ -188,13 +194,25 @@ public static class ScrollFrameMatcher
 
         float tolerance = Max(0.02f * level, chosen.Cost * 0.08f);
         // While auto-scroll turns the content forward, a backward shift wins only by being clearly better.
-        chosen = scored.Where(entry => entry.Cost <= chosen.Cost + tolerance && Abs(entry.Shift - chosen.Shift) > 3)
-            .Append(chosen).MinBy(entry => (forward && entry.Shift < 0 ? 1 : 0, Abs((long)entry.Shift - hint)));
+        var tied = scored.Where(entry => entry.Cost <= chosen.Cost + tolerance && Abs(entry.Shift - chosen.Shift) > 3)
+            .Append(chosen).ToList();
+        chosen = tied.MinBy(entry => (forward && entry.Shift < 0 ? 1 : 0, Abs((long)entry.Shift - hint)));
+        // Nearest the motion so far is a period too far where the motion stops: the end of a run of identical rows.
+        if (hint > 0 && chosen.Shift > 0 && tied.Count > 1 &&
+            FitsMoreRows(prev, cur, tied.Where(entry => entry.Shift < chosen.Shift && (!forward || entry.Shift > 0)).ToList(),
+                chosen, pinnedBottom, forward, level, moving: true) is { } fits)
+            chosen = fits;
         if (chosen.Shift != 0)
         {
             float? still = scored.Where(entry => entry.Shift == 0).Select(entry => (float?)entry.Cost).FirstOrDefault()
                 ?? BodyCost(prev, cur, 0, 1, level);
             if (still < chosen.Cost + 0.1f * level)
+                return new MatchResult(0, band, 0, []);
+            // Before anything has moved, a value updating in place (a process list's CPU column at the end of the
+            // list) can be the only change, and its repeated neighbours ("0%" on every row) match a few rows away
+            // too, a shift that moves the changed row into the band it trims off. Staying put fits more rows.
+            if (hint == 0 && FitsMoreRows(prev, cur, [(0, still ?? float.MaxValue)], chosen, pinnedBottom, forward: false, level,
+                    moving: false) is { Shift: 0 })
                 return new MatchResult(0, band, 0, []);
         }
 
@@ -222,12 +240,16 @@ public static class ScrollFrameMatcher
         // that straddles groups.
         bool Diverges(int column)
         {
-            if (bodyRows.IsEmpty) return false;
             float sum = 0;
+            int rows = 0;
             for (int row = bodyRows.LowerBound; row < bodyRows.UpperBound; row++)
+            {
+                if (cur.Skips(row) || prev.Skips(row + chosen.Shift)) continue;
                 sum += Abs(cur.Values[row * cur.Width + column] -
                            prev.Values[(row + chosen.Shift) * cur.Width + column]);
-            return sum / bodyRows.Count > mismatch;
+                rows++;
+            }
+            return rows > 0 && sum / rows > mismatch;
         }
         int Extend(int start, int step, int limit)
         {
@@ -268,6 +290,61 @@ public static class ScrollFrameMatcher
         return result;
     }
 
+    /// <summary>
+    /// Shifts a period apart through repeated rows score alike because each leaves out the rows it doesn't fit:
+    /// where a run of identical processes ends, the different rows fall in the band trimmed off the bottom. Compared
+    /// row by row on the rows they all cover, a shift that fits rows the chosen one doesn't is the motion. Between
+    /// moving shifts, <paramref name="moving"/> leaves out rows that stayed put (a fixed header): a shift of a
+    /// couple of rows still fits their plain parts.
+    /// </summary>
+    private static (int Shift, float Cost)? FitsMoreRows(Features prev, Features cur, List<(int Shift, float Cost)> tied,
+        (int Shift, float Cost) chosen, int pinnedBottom, bool forward, float level, bool moving)
+    {
+        var candidates = new List<(int Shift, float Cost)> { chosen };
+        foreach (var entry in tied.OrderBy(entry => entry.Cost))
+            if ((!forward || entry.Shift >= 0 || chosen.Shift < 0) && candidates.All(other => Abs(other.Shift - entry.Shift) > 3))
+                candidates.Add(entry);
+        if (candidates.Count < 2) return null;
+        int height = cur.Height, width = cur.Width;
+        int first = candidates.Max(entry => Max(0, -entry.Shift));
+        int last = candidates.Min(entry => Min(height, height - Max(0, pinnedBottom) - entry.Shift));
+        if (last - first < Max(16, height / 6)) return null;
+        // A row fits when it differs by more than rounding: a gradient behind sparse text leaves a residue of up to
+        // a level per pixel between rows, which staying put doesn't have.
+        float threshold = Max(0.15f * level, 2 * UnchangedThreshold);
+        var misses = new int[candidates.Count];
+        var missed = new bool[candidates.Count];
+        int rows = 0;
+        float RowCost(int row, int shift)
+        {
+            var c = cur.Values.AsSpan(row * width, width);
+            var p = prev.Values.AsSpan((row + shift) * width, width);
+            float sum = 0;
+            for (int column = 0; column < width; column++) sum += Abs(c[column] - p[column]);
+            return sum / width;
+        }
+        for (int row = first; row < last; row++)
+        {
+            if (cur.Skips(row) || candidates.Any(entry => prev.Skips(row + entry.Shift))) continue;
+            if (moving && !prev.Skips(row) && RowCost(row, 0) <= threshold) continue;
+            bool fits = false;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                missed[i] = RowCost(row, candidates[i].Shift) > threshold;
+                fits |= !missed[i];
+            }
+            // Rows no shift fits (a fixed header, something animating) tell nothing.
+            if (!fits) continue;
+            rows++;
+            for (int i = 0; i < candidates.Count; i++)
+                if (missed[i]) misses[i]++;
+        }
+        int best = 0;
+        for (int i = 1; i < candidates.Count; i++)
+            if (misses[i] < misses[best]) best = i;
+        return best != 0 && misses[0] - misses[best] >= Max(8, rows / 20) ? candidates[best] : null;
+    }
+
     public static List<PixelRange> ColumnGroups(int width)
     {
         int count = Min(8, Max(1, width / 8));
@@ -282,6 +359,7 @@ public static class ScrollFrameMatcher
         int first = Max(0, -shift), last = Min(cur.Height, cur.Height - shift);
         for (int row = first; row < last; row++)
         {
+            if (cur.Skips(row) || prev.Skips(row + shift)) continue;
             int curBase = row * cur.Width, prevBase = (row + shift) * cur.Width;
             int block = row / BlockRows * groups.Count;
             for (int i = 0; i < groups.Count; i++)
@@ -500,6 +578,7 @@ public static class ScrollFrameMatcher
         var sums = new float[count];
         for (int row = 0; row < a.Height; row += 2)
         {
+            if (a.Skips(row) || b.Skips(row)) continue;
             int rowBase = row * count;
             for (int column = 0; column < count; column++)
                 sums[column] += Abs(a.Values[rowBase + column] - b.Values[rowBase + column]);
@@ -592,6 +671,7 @@ public static class ScrollFrameMatcher
                 int n = 0;
                 for (int row = scan.LowerBound; row < scan.UpperBound; row += 2)
                 {
+                    if (current.Skips(row) || previous.Skips(row)) continue;
                     sum += Abs(current.Value(row, column) - previous.Value(row, column));
                     n++;
                 }
@@ -604,6 +684,7 @@ public static class ScrollFrameMatcher
             float low = 255, high = 0;
             for (int row = scan.LowerBound; row < scan.UpperBound; row += 2)
             {
+                if (current.Skips(row)) continue;
                 float value = current.Value(row, column);
                 low = Min(low, value);
                 high = Max(high, value);
@@ -611,9 +692,15 @@ public static class ScrollFrameMatcher
             if (high - low < 8) return false;
             if (shift == 0 || last - first < 8) return change[column] <= UnchangedThreshold;
             float atShift = 0;
+            int compared = 0;
             for (int row = first; row < last; row += 2)
+            {
+                if (current.Skips(row) || previous.Skips(row + shift)) continue;
                 atShift += Abs(current.Value(row, column) - previous.Value(row + shift, column));
-            atShift /= (last - first + 1) / 2;
+                compared++;
+            }
+            if (compared == 0) return change[column] <= UnchangedThreshold;
+            atShift /= compared;
             return (atShift > Max(1, change[column] * 0.3f) && atShift > change[column] + 0.5f) ||
                    (change[column] > UnchangedThreshold && atShift > Max(2, change[column] * 0.3f));
         }
@@ -666,7 +753,21 @@ public static class ScrollFrameMatcher
         return ranges;
     }
 
-    public sealed record Features(int Width, int Height, float[] Values);
+    public sealed record Features(int Width, int Height, float[] Values)
+    {
+        public bool[]? Ignored { get; init; }
+        public bool Skips(int row) => Ignored != null && Ignored[row];
+    }
+
+    private static bool[]? IgnoredMask(Samples samples)
+    {
+        var rows = samples.IgnoredRows;
+        int low = Max(0, rows.LowerBound), high = Min(samples.Height, rows.UpperBound);
+        if (high <= low) return null;
+        var mask = new bool[samples.Height];
+        mask.AsSpan(low, high - low).Fill(true);
+        return mask;
+    }
 
     // Subtract each row's median so a fixed background gradient cancels out.
     public static Features GetFeatures(Samples samples, PixelRange band)
@@ -689,7 +790,7 @@ public static class ScrollFrameMatcher
             for (int column = 0; column < width; column++)
                 values[row * width + column] = samples.Values[rowBase + column] - median;
         }
-        return new(width, samples.Height, values);
+        return new(width, samples.Height, values) { Ignored = IgnoredMask(samples) };
     }
 
     public static float Texture(Features features)
@@ -717,7 +818,7 @@ public static class ScrollFrameMatcher
             for (int row = 0; row < features.Height; row++)
                 for (int i = 0; i < keep.Count; i++)
                     values[row * keep.Count + i] = features.Values[row * features.Width + keep[i]];
-            return new(keep.Count, features.Height, values);
+            return new(keep.Count, features.Height, values) { Ignored = features.Ignored };
         }
         return (Select(prev), Select(cur), [.. keep]);
     }
@@ -732,8 +833,12 @@ public static class ScrollFrameMatcher
         Features Reduce(Features features, int phase)
         {
             var values = new float[rows * width];
+            bool[]? ignored = features.Ignored == null ? null : new bool[rows];
             for (int row = 0; row < rows; row++)
             {
+                if (ignored != null)
+                    for (int k = 0; k < factor; k++)
+                        ignored[row] |= features.Skips(phase + row * factor + k);
                 for (int i = 0; i < width; i++)
                 {
                     float sum = 0;
@@ -742,7 +847,7 @@ public static class ScrollFrameMatcher
                     values[row * width + i] = sum / factor;
                 }
             }
-            return new(width, rows, values);
+            return new(width, rows, values) { Ignored = ignored };
         }
         var b = Reduce(cur, 0);
         int back = maximumBackShift / factor, forward = maximumShift / factor;
@@ -817,6 +922,7 @@ public static class ScrollFrameMatcher
         int count = 0;
         for (int row = first; row < last; row += rowStep)
         {
+            if (cur.Skips(row) || prev.Skips(row + shift)) continue;
             var c = cur.Values.AsSpan(row * width, width);
             var p = prev.Values.AsSpan((row + shift) * width, width);
             float sum = 0, magnitude = 0;
@@ -828,6 +934,7 @@ public static class ScrollFrameMatcher
             costs[count] = sum / width;
             detail[count++] = magnitude / (2 * width);
         }
+        if (count < 4) return null;
         var sorted = workspace.Sorted.AsSpan(0, count);
         costs.AsSpan(0, count).CopyTo(sorted);
         sorted.Sort();
@@ -887,10 +994,11 @@ public static class ScrollFrameMatcher
         // below, but stays put across the whole width while almost everything scrolling would bring differs.
         // Plain padding can be nearly the list's own background (Task Manager in dark mode: 23 under rows of 25),
         // so for a plain row any difference counts; a blank row that scrolled into place matches what scrolls.
+        // An area selected past the window's bottom adds whatever lies below it, the desktop or another window.
         int edge = 0;
         if (shift > 0)
         {
-            for (int limit = Max(16, current.Height / 30); edge < limit; edge++)
+            for (; edge < cap; edge++)
             {
                 int row = current.Height - 1 - edge, still = 0, stayed = 0, faintly = 0;
                 float low = 255, high = 0;

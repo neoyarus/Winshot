@@ -195,6 +195,96 @@ public sealed class ScrollStitcherTests
         AssertSameRows(stitched, expected, new(0, total));
     }
 
+    private const int ProcessRow = 28;
+
+    /// <summary>
+    /// A dark process list: a few different rows, then many identical ones (Console Window Host, 0%, 0.1 MB) and a
+    /// few different rows at the end. The row under <paramref name="pointer"/> is highlighted, as Windows lists do.
+    /// </summary>
+    private static void DrawProcesses(ScrollTestBitmap bitmap, int scroll, int height, int rows, int? pointer = null)
+    {
+        bitmap.Fill(0, 0, Width, height, 25 / 255.0);
+        for (int row = Math.Max(0, scroll / ProcessRow - 1); row <= Math.Min(rows - 1, (scroll + height) / ProcessRow + 1); row++)
+        {
+            int y = row * ProcessRow - scroll;
+            if (pointer is int hovered && y <= hovered && hovered < y + ProcessRow)
+                bitmap.Fill(0, y, Width, ProcessRow, 45 / 255.0);
+            bool distinct = row < 6 || row >= rows - 3;
+            ulong seed = unchecked((ulong)(distinct ? row + 1 : 0) * 6364136223846793005UL + 1442695040888963407UL);
+            bitmap.Fill(12, y + 8, 12, 12, 0.8);
+            for (int x = 34 + ScrollTestBitmap.Next(ref seed) % 10; x < 200; x += 10 + ScrollTestBitmap.Next(ref seed) % 24)
+                bitmap.Fill(x, y + 9, 5 + ScrollTestBitmap.Next(ref seed) % 14, 10, (150 + ScrollTestBitmap.Next(ref seed) % 100) / 255.0);
+            bitmap.Fill(250, y + 9, 10 + ScrollTestBitmap.Next(ref seed) % 30, 10, 0.85);
+            bitmap.Fill(310, y + 9, 24, 10, 0.85);
+        }
+    }
+
+    [Fact]
+    public void TheRowUnderThePointerDoesNotDecideTheStepThroughIdenticalRows()
+    {
+        // Task Manager highlights the row under the pointer, and the highlight stays with the pointer while the rows
+        // scroll under it. Through identical rows that highlight lines up best with a step two pixels long, and the
+        // end of the list came out with rows lost or repeated. The last step is short and nothing moves after it.
+        const int rows = 40, hovered = Height / 2;
+        int end = rows * ProcessRow - Height;
+        int[] path = [.. Enumerable.Range(0, end / 30 + 1).Select(i => i * 30), end, end, end, end];
+        var stitcher = new ScrollStitcher(Image(Height, bitmap => DrawProcesses(bitmap, path[0], Height, rows, hovered)));
+        foreach (int position in path.Skip(1))
+            stitcher.Add(Image(Height, bitmap => DrawProcesses(bitmap, position, Height, rows, hovered)),
+                new Rect(0, hovered - 28, Width, 56), forward: true);
+        var stitched = stitcher.Finish();
+        Assert.Equal(rows * ProcessRow, stitched.PixelHeight);
+        var expected = Image(rows * ProcessRow, bitmap => DrawProcesses(bitmap, 0, rows * ProcessRow, rows));
+        AssertSameRows(stitched, expected, new(Height, rows * ProcessRow));
+    }
+
+    [Fact]
+    public void TheEndOfIdenticalRowsIsNotTakenARowFurther()
+    {
+        // The list stops after a short step. Later frames are the same as that one, but matched against the last
+        // added frame, the identical rows above the end also fit a step a whole row longer, nearer the steps so far.
+        const int rows = 40;
+        int end = rows * ProcessRow - Height;
+        int[] path = [.. Enumerable.Range(0, end / 30 + 1).Select(i => i * 30), end, end, end, end];
+        var stitched = Stitch(path, (bitmap, scroll) => DrawProcesses(bitmap, scroll, Height, rows), forward: true);
+        Assert.Equal(rows * ProcessRow, stitched.PixelHeight);
+        var expected = Image(rows * ProcessRow, bitmap => DrawProcesses(bitmap, 0, rows * ProcessRow, rows));
+        AssertSameRows(stitched, expected, new(0, rows * ProcessRow));
+    }
+
+    [Fact]
+    public void AnAreaSelectedPastTheWindowsBottomAppearsOnceAtTheEnd()
+    {
+        // An area drawn a little past Task Manager's bottom edge: under the list, padding, the scroll bar, more
+        // padding and the border, then the dark desktop below the window. All of it stays put and must not be
+        // stitched in under every step.
+        const int rows = 40;
+        void Below(ScrollTestBitmap bitmap, int bottom)
+        {
+            bitmap.Fill(0, bottom - 40, Width, 8, 23 / 255.0);
+            bitmap.Fill(0, bottom - 32, Width, 2, 137 / 255.0);
+            bitmap.Fill(0, bottom - 30, Width, 7, 23 / 255.0);
+            bitmap.Fill(0, bottom - 23, Width, 1, 98 / 255.0);
+            for (int y = bottom - 22; y < bottom; y++)
+                bitmap.Fill(0, y, Width, 1, (6 + (y - bottom + 22) / 7) / 255.0);
+        }
+        int end = rows * ProcessRow - (Height - 40);
+        int[] path = [.. Enumerable.Range(0, end / 30 + 1).Select(i => i * 30), end];
+        var stitched = Stitch(path, (bitmap, scroll) =>
+        {
+            DrawProcesses(bitmap, scroll, Height, rows);
+            Below(bitmap, Height);
+        }, forward: true);
+        int total = Height + path[^1];
+        Assert.Equal(total, stitched.PixelHeight);
+        var expected = Image(total, bitmap =>
+        {
+            DrawProcesses(bitmap, 0, total, rows);
+            Below(bitmap, total);
+        });
+        AssertSameRows(stitched, expected, new(0, total));
+    }
+
     [Theory]
     [InlineData(170)]
     [InlineData(150)]

@@ -115,9 +115,7 @@ public static class BitmapUtil
     {
         using var fs = File.OpenRead(path);
         var dec = BitmapDecoder.Create(fs, BitmapCreateOptions.PreservePixelFormat | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
-        var f = dec.Frames[0];
-        f.Freeze();
-        return f;
+        return Detached(dec.Frames[0]);
     }
 
     public static BitmapSource? TryLoad(string path)
@@ -129,9 +127,31 @@ public static class BitmapUtil
     {
         using var ms = new MemoryStream(data);
         var dec = BitmapDecoder.Create(ms, BitmapCreateOptions.PreservePixelFormat | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad);
-        var f = dec.Frames[0];
-        f.Freeze();
-        return f;
+        return Detached(dec.Frames[0]);
+    }
+
+    /// <summary>
+    /// A decoded frame keeps its decoder, which stays with the thread that decoded it even once the frame is frozen:
+    /// encoding the frame on another thread (history saves run on a worker) throws "The calling thread cannot access
+    /// this object because a different thread owns it." Copy the pixels into a bitmap of their own.
+    /// </summary>
+    public static BitmapSource Detached(BitmapSource source)
+    {
+        if (source is not BitmapFrame) return source.IsFrozen ? source : Materialize(source);
+        try
+        {
+            int stride = checked((source.PixelWidth * source.Format.BitsPerPixel + 7) / 8);
+            var pixels = new byte[checked(stride * source.PixelHeight)];
+            source.CopyPixels(pixels, stride, 0);
+            var copy = BitmapSource.Create(source.PixelWidth, source.PixelHeight, source.DpiX, source.DpiY,
+                source.Format, source.Palette, pixels, stride);
+            copy.Freeze();
+            return copy;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            return Materialize(source);
+        }
     }
 
     public static byte[] EncodePng(BitmapSource src)

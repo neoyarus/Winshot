@@ -256,6 +256,35 @@ public sealed class ScrollFrameMatcherTests
         Assert.Contains(candidates, candidate => Math.Abs(candidate - step) <= 4);
     }
 
+    [Fact]
+    public void AValueChangingAtTheEndOfAListIsNotAStep()
+    {
+        // A capture started at the end of a process list: nothing scrolls, but one row's CPU value changes. Only the
+        // CPU column changes, where every row reads "0%", and a shift several rows long matches that column on all
+        // its rows while leaving out the changed one at the bottom.
+        void List(ScrollTestBitmap bitmap, bool busy)
+        {
+            bitmap.Fill(0, 0, Width, Height, 25 / 255.0);
+            bitmap.Fill(10, 14, 120, 12, 0.8);
+            bitmap.Fill(300, 14, 60, 12, 0.6);
+            for (int row = 0; row < 8; row++)
+            {
+                int y = 50 + row * 28;
+                bool last = row == 7;
+                bitmap.Fill(12, y + 8, 12, 12, 0.8);
+                bitmap.Fill(34, y + 9, last ? 150 : 110, 10, 0.75);
+                bitmap.Fill(250, y + 9, 6, 10, 0.85);
+                bitmap.Fill(258, y + 9, 8, 10, 0.85);
+                if (row == 6 && busy) bitmap.Fill(240, y + 9, 26, 10, 0.6);
+                bitmap.Fill(300, y + 9, last ? 40 : 24, 10, 0.85);
+            }
+            bitmap.Fill(10, Height - 34, Width - 20, 2, 0.55);
+        }
+        var before = Frame(bitmap => List(bitmap, busy: true));
+        var after = Frame(bitmap => List(bitmap, busy: false));
+        Assert.Equal(0, ScrollFrameMatcher.Match(before, after, forward: true)?.Shift);
+    }
+
     private static void DrawRepeating(ScrollTestBitmap bitmap, int scroll)
     {
         // Four different lines over and over.

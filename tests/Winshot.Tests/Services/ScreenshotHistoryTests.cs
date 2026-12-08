@@ -38,6 +38,35 @@ public sealed class ScreenshotHistoryTests
     }
 
     [Fact]
+    public void AnImageOpenedOnOneThreadIsWrittenOnAnother()
+    {
+        // History opens images on a worker and writes on another. A decoded frame's decoder belongs to the thread
+        // that decoded it, so writing that frame elsewhere threw "a different thread owns it".
+        using var dir = new ServicesTestDirectory();
+        var png = BitmapUtil.EncodePng(ServicesTestImage.Solid(Colors.Coral));
+        BitmapSource? loaded = null;
+        var reader = new Thread(() => loaded = BitmapUtil.LoadFromBytes(png));
+        reader.Start();
+        reader.Join();
+
+        Exception? failure = null;
+        var writer = new Thread(() =>
+        {
+            try
+            {
+                new HistoryImageSnapshot.Image(loaded!).WritePNG(dir.At("full.png"));
+                new HistoryImageSnapshot.Image(loaded!).WritePNG(dir.At("small.png"), 8);
+            }
+            catch (Exception ex) { failure = ex; }
+        });
+        writer.Start();
+        writer.Join();
+
+        Assert.Null(failure);
+        Assert.Equal(png, BitmapUtil.EncodePng(BitmapUtil.Load(dir.At("full.png"))));
+    }
+
+    [Fact]
     public void CorruptIndexAndCorruptOptionalSidecarsKeepTheFlattenedImage()
     {
         using var defaults = new ServicesTestDefaults();
