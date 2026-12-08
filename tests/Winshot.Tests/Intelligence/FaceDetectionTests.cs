@@ -169,6 +169,29 @@ public sealed class FaceDetectionTests
     }
 
     [Fact]
+    public void ScreenshotPixelsAreReadAsTheyAreWhateverTheirFourthByte()
+    {
+        var image = BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgr32, null, new byte[] { 10, 20, 30, 0 }, 4);
+        var planes = new float[3];
+
+        FaceDetection.Region.Read(image, new Int32Rect(0, 0, 1, 1)).Sample(0, 0, 1, 1, 1, planes);
+
+        Assert.Equal(new float[] { 10 - 104, 20 - 117, 30 - 123 }, planes);
+    }
+
+    [Fact]
+    public void PremultipliedPixelsShowTheWhiteCanvasThroughTheirTransparency()
+    {
+        // Half-transparent black: premultiplied (0, 0, 0, 128) over white is 127.
+        var image = BitmapSource.Create(1, 1, 96, 96, PixelFormats.Pbgra32, null, new byte[] { 0, 0, 0, 128 }, 4);
+        var planes = new float[3];
+
+        FaceDetection.Region.Read(image, new Int32Rect(0, 0, 1, 1)).Sample(0, 0, 1, 1, 1, planes);
+
+        Assert.Equal(new float[] { 127 - 104, 127 - 117, 127 - 123 }, planes);
+    }
+
+    [Fact]
     public void TransparentPixelsShowTheWhiteCanvas()
     {
         var region = FaceDetection.Region.FromBgra([0, 0, 0, 0], 0, 0, 1, 1, 1, 1);

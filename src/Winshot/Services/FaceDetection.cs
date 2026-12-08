@@ -50,6 +50,27 @@ public static class FaceDetection
 
     public static bool IsAvailable => File.Exists(ModelPath);
 
+    private static int prepared;
+
+    /// <summary>Loads the models and runs each once in the background, so the first search doesn't wait for that
+    /// (about half a second). Called when the censor tool's options appear.</summary>
+    public static void Prepare()
+    {
+        if (!IsAvailable || Interlocked.Exchange(ref prepared, 1) == 1) return;
+        _ = Task.Run(async () =>
+        {
+            await InferenceGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var input = new DenseTensor<float>([1, 3, 64, 64]);
+                Run(Session.Value, input, 1, 64, 64, ScoreThreshold);
+                if (ProposalSession.Value is { } proposer) RunYuNet(proposer, input, 64, 64);
+            }
+            catch (Exception error) { Log.Debug($"Preparing face detection failed: {error.GetType().Name}"); }
+            finally { InferenceGate.Release(); }
+        });
+    }
+
     private static InferenceSession CreateSession(string path)
     {
         // Every image has its own size; without the arena each run's memory is returned rather than kept.
@@ -73,26 +94,26 @@ public static class FaceDetection
         try
         {
             var session = Session.Value;
-            var source = Bgra(image);
+            var proposer = ProposalSession.Value;
             var candidates = new List<(Rect Box, float Score)>();
             for (double scale = 1; ; scale /= 2)
             {
                 int width = Math.Max(1, (int)Math.Round(image.PixelWidth * scale));
                 int height = Math.Max(1, (int)Math.Round(image.PixelHeight * scale));
-                var level = scale == 1 ? source : Bgra(BitmapUtil.Resize(image, width, height));
+                var level = scale == 1 ? image : BitmapUtil.Resize(image, width, height);
                 foreach (var (top, tileHeight) in TileSpans(height, MaxTile, TileOverlap))
                 foreach (var (left, tileWidth) in TileSpans(width, MaxTile, TileOverlap))
                 {
                     token.ThrowIfCancellationRequested();
                     var input = new DenseTensor<float>([1, 3, tileHeight, tileWidth]);
                     Region.Read(level, new Int32Rect(left, top, tileWidth, tileHeight))
-                        .Sample(left, top, 1, tileWidth, tileHeight, input.Buffer.Span);
+                        .Sample(left, top, 1, tileWidth, tileHeight, input.Buffer);
                     foreach (var (box, score) in Run(session, input, 1, tileWidth, tileHeight, ScoreThreshold)[0])
                         candidates.Add((new Rect((box.X + left) / scale, (box.Y + top) / scale, box.Width / scale, box.Height / scale), score));
                 }
                 if (Math.Max(width, height) <= SmallestLevel) break;
             }
-            if (ProposalSession.Value is { } proposer) candidates.AddRange(SmallFaces(source, proposer, session, token));
+            if (proposer != null) candidates.AddRange(Confirm(image, session, Propose(image, proposer, token), token));
             var bounds = new Rect(0, 0, image.PixelWidth, image.PixelHeight);
             return Faces(candidates).Select(box => Rect.Intersect(box, bounds)).Where(box => !box.IsEmpty).ToArray();
         }
@@ -103,12 +124,8 @@ public static class FaceDetection
         }
     }
 
-    private static BitmapSource Bgra(BitmapSource image) =>
-        image.Format == PixelFormats.Bgra32 ? image : new FormatConvertedBitmap(image, PixelFormats.Bgra32, null, 0);
-
-    /// <summary>Small faces: the proposal model's guesses on 2× tiles, each confirmed on an enlarged crop.</summary>
-    private static List<(Rect Box, float Score)> SmallFaces(BitmapSource source, InferenceSession proposer,
-        InferenceSession session, CancellationToken token)
+    /// <summary>Possible small faces: YuNet's guesses on 2× tiles, most confident first.</summary>
+    private static List<Rect> Propose(BitmapSource source, InferenceSession proposer, CancellationToken token)
     {
         var proposals = new List<(Rect Box, float Score)>();
         foreach (var (top, tileHeight) in TileSpans(source.PixelHeight, ProposalTile, ProposalOverlap))
@@ -120,13 +137,20 @@ public static class FaceDetection
             int paddedWidth = (width + 31) / 32 * 32, paddedHeight = (height + 31) / 32 * 32;
             var input = new DenseTensor<float>([1, 3, paddedHeight, paddedWidth]);
             Region.Read(source, new Int32Rect(left - 1, top - 1, tileWidth + 2, tileHeight + 2))
-                .Sample(left, top, 2, width, height, input.Buffer.Span, paddedWidth, paddedHeight, subtractMean: false);
+                .Sample(left, top, 2, width, height, input.Buffer, paddedWidth, paddedHeight, subtractMean: false);
             foreach (var (box, score) in RunYuNet(proposer, input, paddedWidth, paddedHeight))
                 if (Math.Max(box.Width, box.Height) / 2 < SmallFace)
                     proposals.Add((new Rect(left + box.X / 2, top + box.Y / 2, box.Width / 2, box.Height / 2), score));
         }
 
-        var chosen = Suppress(proposals).Take(ProposalLimit).ToList();
+        return Suppress(proposals).Take(ProposalLimit).ToList();
+    }
+
+    /// <summary>The proposals RetinaFace confirms, each on a crop three times its size enlarged until the face is
+    /// about 48 pixels.</summary>
+    private static List<(Rect Box, float Score)> Confirm(BitmapSource source, InferenceSession session, List<Rect> chosen,
+        CancellationToken token)
+    {
         var confirmed = new List<(Rect Box, float Score)>();
         for (int start = 0; start < chosen.Count; start += CropBatch)
         {
@@ -142,7 +166,7 @@ public static class FaceDetection
                 frames[i] = (left, top, CropSize / side);
                 int pixels = (int)Math.Ceiling(side) + 3;
                 Region.Read(source, new Int32Rect((int)Math.Floor(left) - 1, (int)Math.Floor(top) - 1, pixels, pixels))
-                    .Sample(left, top, frames[i].Scale, CropSize, CropSize, input.Buffer.Span.Slice(i * 3 * CropSize * CropSize, 3 * CropSize * CropSize));
+                    .Sample(left, top, frames[i].Scale, CropSize, CropSize, input.Buffer.Slice(i * 3 * CropSize * CropSize, 3 * CropSize * CropSize));
             }
             var faces = Run(session, input, batch.Count, CropSize, CropSize, SmallFaceThreshold);
             for (int i = 0; i < batch.Count; i++)
@@ -236,7 +260,8 @@ public static class FaceDetection
             (this.imageWidth, this.imageHeight, this.pixels) = (imageWidth, imageHeight, pixels);
         }
 
-        /// <summary>The part of <paramref name="rect"/> inside the Bgra32 <paramref name="image"/>.</summary>
+        /// <summary>The part of <paramref name="rect"/> inside <paramref name="image"/>. Screenshots (Bgr32) and
+        /// rendered copies (Pbgra32) are read as they are; other formats are converted.</summary>
         public static Region Read(BitmapSource image, Int32Rect rect)
         {
             int left = Math.Clamp(rect.X, 0, image.PixelWidth), top = Math.Clamp(rect.Y, 0, image.PixelHeight);
@@ -244,7 +269,24 @@ public static class FaceDetection
             int bottom = Math.Clamp(rect.Y + rect.Height, top, image.PixelHeight);
             int width = right - left, height = bottom - top;
             var pixels = new byte[width * height * 4];
-            if (width > 0 && height > 0) image.CopyPixels(new Int32Rect(left, top, width, height), pixels, width * 4, 0);
+            var format = image.Format;
+            var readable = format == PixelFormats.Bgr32 || format == PixelFormats.Bgra32 || format == PixelFormats.Pbgra32
+                ? image : new FormatConvertedBitmap(image, PixelFormats.Bgra32, null, 0);
+            if (width > 0 && height > 0) readable.CopyPixels(new Int32Rect(left, top, width, height), pixels, width * 4, 0);
+            if (format == PixelFormats.Bgr32)
+                return new Region(left, top, width, height, image.PixelWidth, image.PixelHeight, pixels);
+            if (format == PixelFormats.Pbgra32)
+            {
+                // Premultiplied over white: colour + (255 − alpha).
+                for (int i = 0; i < pixels.Length; i += 4)
+                {
+                    int transparency = 255 - pixels[i + 3];
+                    if (transparency == 0) continue;
+                    for (int channel = 0; channel < 3; channel++)
+                        pixels[i + channel] = (byte)Math.Min(255, pixels[i + channel] + transparency);
+                }
+                return new Region(left, top, width, height, image.PixelWidth, image.PixelHeight, pixels);
+            }
             return FromBgra(pixels, left, top, width, height, image.PixelWidth, image.PixelHeight);
         }
 
@@ -270,19 +312,22 @@ public static class FaceDetection
         /// colour outside the image; YuNet's keeps 0–255 values and shows black there. The region must hold every
         /// pixel inside the image that the view touches.
         /// </summary>
-        public void Sample(double x0, double y0, double scale, int outputWidth, int outputHeight, Span<float> planes,
+        public void Sample(double x0, double y0, double scale, int outputWidth, int outputHeight, Memory<float> planes,
             int planeWidth = 0, int planeHeight = 0, bool subtractMean = true)
         {
             if (planeWidth <= 0) planeWidth = outputWidth;
             if (planeHeight <= 0) planeHeight = outputHeight;
             int area = planeWidth * planeHeight;
-            ReadOnlySpan<float> mean = subtractMean ? Mean : NoMean;
+            var mean = subtractMean ? Mean : NoMean;
             if (scale == 1 && x0 == left && y0 == top && outputWidth == width && outputHeight == height)
             {
-                for (int v = 0, p = 0; v < outputHeight; v++)
-                for (int u = 0; u < outputWidth; u++, p += 4)
-                for (int channel = 0; channel < 3; channel++)
-                    planes[channel * area + v * planeWidth + u] = pixels[p + channel] - mean[channel];
+                ForEachRow(outputHeight, outputWidth, v =>
+                {
+                    var target = planes.Span;
+                    for (int u = 0, p = v * width * 4; u < outputWidth; u++, p += 4)
+                    for (int channel = 0; channel < 3; channel++)
+                        target[channel * area + v * planeWidth + u] = pixels[p + channel] - mean[channel];
+                });
                 return;
             }
             if (width == 0 || height == 0) return;
@@ -290,12 +335,13 @@ public static class FaceDetection
             // image (or the region) gets no weight: zero, once any mean is subtracted.
             var (columns, columnWeights) = Taps(x0, scale, outputWidth, left, width, imageWidth);
             var (rows, rowWeights) = Taps(y0, scale, outputHeight, top, height, imageHeight);
-            for (int v = 0; v < outputHeight; v++)
+            ForEachRow(outputHeight, outputWidth, v =>
             {
+                var target = planes.Span;
                 int rowA = rows[2 * v] * width, rowB = rows[2 * v + 1] * width;
                 float weightA = rowWeights[2 * v], weightB = rowWeights[2 * v + 1];
-                int target = v * planeWidth;
-                for (int u = 0; u < outputWidth; u++, target++)
+                int index = v * planeWidth;
+                for (int u = 0; u < outputWidth; u++, index++)
                 {
                     int left0 = columns[2 * u], left1 = columns[2 * u + 1];
                     float w00 = weightA * columnWeights[2 * u], w01 = weightA * columnWeights[2 * u + 1];
@@ -304,11 +350,20 @@ public static class FaceDetection
                     for (int channel = 0; channel < 3; channel++)
                     {
                         float m = mean[channel];
-                        planes[channel * area + target] = w00 * (pixels[a + channel] - m) + w01 * (pixels[b + channel] - m) +
-                                                          w10 * (pixels[c + channel] - m) + w11 * (pixels[d + channel] - m);
+                        target[channel * area + index] = w00 * (pixels[a + channel] - m) + w01 * (pixels[b + channel] - m) +
+                                                         w10 * (pixels[c + channel] - m) + w11 * (pixels[d + channel] - m);
                     }
                 }
-            }
+            });
+        }
+
+        /// <summary>Runs <paramref name="row"/> for each output row, spread over the cores for large views.</summary>
+        private static void ForEachRow(int rows, int width, Action<int> row)
+        {
+            if ((long)rows * width < 256 * 1024)
+                for (int v = 0; v < rows; v++) row(v);
+            else
+                Parallel.For(0, rows, row);
         }
 
         /// <summary>For each of <paramref name="count"/> outputs along one axis, the two region pixels it blends

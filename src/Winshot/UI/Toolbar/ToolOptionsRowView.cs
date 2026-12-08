@@ -707,6 +707,7 @@ public class ToolOptionsRowView : Canvas
         Put(pii, titleWidth + 18);
         x += 4;
         RedactButton(L("Faces"), ov.PerformRedactFaces);
+        FaceDetection.Prepare();
         RedactButton(L("People"), ov.PerformRedactPeople);
     }
 
