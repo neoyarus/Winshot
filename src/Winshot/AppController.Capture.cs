@@ -53,6 +53,19 @@ public sealed partial class AppController
         timer.Start();
     }
 
+    /// <summary>Picks where models run (CPU or a GPU) once Winshot has settled; the first time, and after a GPU or
+    /// driver change, this times each for a few seconds in the background.</summary>
+    private static void ScheduleInferenceDeviceChoice()
+    {
+        var timer = new DispatcherTimer(DispatcherPriority.ApplicationIdle) { Interval = TimeSpan.FromSeconds(20) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            InferenceDevices.Start();
+        };
+        timer.Start();
+    }
+
     private void ScreenParametersDidChange()
     {
         _refreshCapturePathPending = true;

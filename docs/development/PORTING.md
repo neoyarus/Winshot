@@ -178,8 +178,8 @@ tests in `tests/Winshot.Tests/<Area>/` (port the matching `reference/macshot/mac
 | Core Image filters | CPU pixel ops on BGRA spans (parallel/SIMD) or Direct2D effects; WPF `BlurEffect` only for on-screen previews |
 | Vision OCR | `Windows.Media.Ocr.OcrEngine` (user profile languages; pick engine per requested language when installed) |
 | Vision barcodes | **ZXing.Net** (QR + common 1D/2D) |
-| Vision face/person detection | ONNX Runtime (CPU) running models shipped with the app: RetinaFace (MobileNetV2) for faces, with YuNet proposing faces too small for it (`FaceDetection`; `Windows.Media.FaceAnalysis.FaceDetector`, which misses small and turned faces, only when the model is absent) and YOLOX-S, "person" class only, for people (`PersonDetector`) |
-| Vision foreground mask (remove background) | ONNX Runtime (CPU) running an ISNet/U²-Net style salient-object model shipped with the app |
+| Vision face/person detection | ONNX Runtime (on the CPU, or a GPU through DirectML where `InferenceDevices` timed it faster) running models shipped with the app: RetinaFace (MobileNetV2) for faces, with YuNet proposing faces too small for it (`FaceDetection`; `Windows.Media.FaceAnalysis.FaceDetector`, which misses small and turned faces, only when the model is absent) and YOLOX-S, "person" class only, for people (`PersonDetector`) |
+| Vision foreground mask (remove background) | ONNX Runtime (CPU or DirectML GPU, as above) running an ISNet/U²-Net style salient-object model shipped with the app |
 | Speech → captions | `System.Speech.Recognition` (`SetInputToWaveFile`, dictation grammar), on-device |
 | Carbon global hotkeys | `GlobalHotkeys` (RegisterHotKey); `LowLevelHotkeys` (WH_KEYBOARD_LL) for PrtScn and chords Windows or another app holds; over administrator windows, `ElevatedHelper` + `Winshot-Elevated.exe` (Run as administrator, see RELEASING.md) |
 | CGEvent taps (clicks/keystrokes) | low-level hooks `WH_MOUSE_LL` / `WH_KEYBOARD_LL` (no permission needed) |

@@ -13,6 +13,8 @@ using static Winshot.UpdateComponents;
 static class ComponentRelease
 {
     private const string NativeZXing = "Winshot.ZXing.Native.dll";
+    // ONNX Runtime's GPU path. The Microsoft.AI.DirectML package copies it with build targets, so deps.json omits it.
+    private const string DirectML = "DirectML.dll";
 
     public static int WriteFileList(string publishDirectory, string version)
     {
@@ -177,6 +179,7 @@ static class ComponentRelease
         if (string.Equals(name, ApplierName, StringComparison.OrdinalIgnoreCase)) return "updater";
         if (string.Equals(path, "Winshot-Elevated.exe", StringComparison.OrdinalIgnoreCase)) return "elevated";
         if (string.Equals(path, NativeZXing, StringComparison.OrdinalIgnoreCase)) return "libraries";
+        if (string.Equals(path, DirectML, StringComparison.OrdinalIgnoreCase)) return "libraries";
         if (runtime.Contains(path)) return "runtime";
         if (libraries.Contains(path)) return "libraries";
         return "app";

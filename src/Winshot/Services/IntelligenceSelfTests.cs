@@ -133,6 +133,51 @@ internal static class IntelligenceSelfTests
         return $"No faces in a plain window ({watch.ElapsedMilliseconds} ms including model load)";
     }
 
+    /// <summary>Times each model on the CPU and on each GPU, as Winshot does once to choose where models run.
+    /// <c>Winshot.exe --selftest &lt;dir&gt; intelligence.devices</c> shows the numbers on any PC.</summary>
+    [SelfTestCheck("intelligence.devices")]
+    public static string Devices(string outDir)
+    {
+        if (!FaceDetection.IsAvailable) return "Skipped (RetinaFace model absent)";
+        string models = Path.Combine(AppPaths.InstallDirectory, "Resources", "Models");
+        var lines = new List<string>();
+        var faces = new List<(InferenceDevice Device, double Milliseconds)>();
+        foreach (var device in InferenceDevices.Gpus().Prepend(InferenceDevices.Cpu))
+        {
+            var parts = new List<string>();
+            try
+            {
+                double milliseconds = FaceDetection.Benchmark(device);
+                faces.Add((device, milliseconds));
+                parts.Add($"faces {milliseconds:0} ms");
+            }
+            catch (Exception error) { parts.Add($"faces failed ({error.GetType().Name}: {error.Message})"); }
+            parts.Add(TimeModel("people", Path.Combine(models, "yolox_s.onnx"), device, [1, 3, 640, 640]));
+            parts.Add(TimeModel("background", Path.Combine(models, "isnet-general-use.onnx"), device, [1, 3, 1024, 1024]));
+            lines.Add($"{device.Name}: {string.Join(", ", parts)}");
+        }
+        File.WriteAllLines(Path.Combine(outDir, "devices.txt"), lines);
+        if (!faces.Any(time => !time.Device.IsGpu)) throw new InvalidOperationException("The CPU could not run the face models.");
+        return $"{string.Join("; ", lines)}. Chosen: {InferenceDevices.Fastest(faces).Name}";
+    }
+
+    private static string TimeModel(string label, string path, InferenceDevice device, int[] shape)
+    {
+        if (!File.Exists(path)) return $"{label} skipped";
+        try
+        {
+            using var session = InferenceDevices.CreateSession(path, device, varyingSizes: false);
+            var input = new Microsoft.ML.OnnxRuntime.Tensors.DenseTensor<float>(shape);
+            var name = session.InputMetadata.Keys.First();
+            double milliseconds = InferenceDevices.Timed(() =>
+            {
+                using var _ = session.Run([Microsoft.ML.OnnxRuntime.NamedOnnxValue.CreateFromTensor(name, input)]);
+            });
+            return $"{label} {milliseconds:0} ms";
+        }
+        catch (Exception error) { return $"{label} failed ({error.GetType().Name})"; }
+    }
+
     private static BitmapSource CreateQrCode()
     {
         var writer = new BarcodeWriterPixelData

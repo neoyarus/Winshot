@@ -7,7 +7,7 @@ public static class BackgroundRemover
 {
     private const int InputSize = 1024;
     private static readonly string ModelPath = Path.Combine(AppPaths.InstallDirectory, "Resources", "Models", "isnet-general-use.onnx");
-    private static readonly Lazy<InferenceSession> Session = new(() => new InferenceSession(ModelPath));
+    private static readonly DeviceSession Session = new(ModelPath);
     private static readonly SemaphoreSlim InferenceGate = new(1, 1);
 
     public static bool IsAvailable => File.Exists(ModelPath);
@@ -52,7 +52,7 @@ public static class BackgroundRemover
     private static async Task<Mask?> CreateMaskAsync(BitmapSource image, CancellationToken token)
     {
         if (!IsAvailable) return null;
-        // ISNet has large working tensors. Each inference gets the CPU session
+        // ISNet has large working tensors. Each inference gets the session
         // to itself so concurrent editor actions cannot multiply peak memory.
         await InferenceGate.WaitAsync(token).ConfigureAwait(false);
         try { return await Task.Run(() => TryCreateMask(image, token), token).ConfigureAwait(false); }
@@ -80,16 +80,19 @@ public static class BackgroundRemover
                 values[area + i] = pixels[i * 4 + 1] * scale - 0.5f;
                 values[2 * area + i] = pixels[i * 4] * scale - 0.5f;
             }
-            var session = Session.Value;
             token.ThrowIfCancellationRequested();
-            var inputName = session.InputMetadata.Keys.First();
-            var outputName = session.OutputMetadata.Keys.First();
-            using var output = session.Run([NamedOnnxValue.CreateFromTensor(inputName, input)], [outputName]);
+            var (prediction, width, height) = Session.Run(session =>
+            {
+                var inputName = session.InputMetadata.Keys.First();
+                var outputName = session.OutputMetadata.Keys.First();
+                using var output = session.Run([NamedOnnxValue.CreateFromTensor(inputName, input)], [outputName]);
+                var tensor = output.First().AsTensor<float>();
+                int rows = tensor.Dimensions[^2], columns = tensor.Dimensions[^1];
+                var values = tensor is DenseTensor<float> dense ? dense.Buffer.Span[..(columns * rows)].ToArray() :
+                    tensor.Take(columns * rows).ToArray();
+                return (values, columns, rows);
+            });
             token.ThrowIfCancellationRequested();
-            var tensor = output.First().AsTensor<float>();
-            int height = tensor.Dimensions[^2], width = tensor.Dimensions[^1];
-            var prediction = tensor is DenseTensor<float> dense ? dense.Buffer.Span[..(width * height)] :
-                tensor.Take(width * height).ToArray().AsSpan();
             float min = float.PositiveInfinity, max = float.NegativeInfinity;
             foreach (float value in prediction)
             {

@@ -19,7 +19,7 @@ public static class PersonDetector
     private const byte PaddingValue = 114;
     private static readonly int[] Strides = [8, 16, 32];
     private static readonly string ModelPath = Path.Combine(AppPaths.InstallDirectory, "Resources", "Models", "yolox_s.onnx");
-    private static readonly Lazy<InferenceSession> Session = new(() => new InferenceSession(ModelPath));
+    private static readonly DeviceSession Session = new(ModelPath);
     private static readonly SemaphoreSlim InferenceGate = new(1, 1);
 
     public static bool IsAvailable => File.Exists(ModelPath);
@@ -61,14 +61,16 @@ public static class PersonDetector
                 }
             }
             token.ThrowIfCancellationRequested();
-            var session = Session.Value;
-            var inputName = session.InputMetadata.Keys.First();
-            var outputName = session.OutputMetadata.Keys.First();
-            using var output = session.Run([NamedOnnxValue.CreateFromTensor(inputName, input)], [outputName]);
+            var prediction = Session.Run(session =>
+            {
+                var inputName = session.InputMetadata.Keys.First();
+                var outputName = session.OutputMetadata.Keys.First();
+                using var output = session.Run([NamedOnnxValue.CreateFromTensor(inputName, input)], [outputName]);
+                var tensor = output.First().AsTensor<float>();
+                return tensor.Dimensions.Length == 3 && tensor.Dimensions[2] == OutputColumns ? tensor.ToArray() : null;
+            });
             token.ThrowIfCancellationRequested();
-            var tensor = output.First().AsTensor<float>();
-            if (tensor.Dimensions.Length != 3 || tensor.Dimensions[2] != OutputColumns) return [];
-            var prediction = tensor is DenseTensor<float> dense ? dense.Buffer.Span : tensor.ToArray().AsSpan();
+            if (prediction == null) return [];
             return PeopleFromOutput(prediction, scale, image.PixelWidth, image.PixelHeight);
         }
         catch (Exception error) when (!token.IsCancellationRequested)

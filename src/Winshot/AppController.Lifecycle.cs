@@ -36,6 +36,7 @@ public sealed partial class AppController
         ElevatedHelper.StartIfEnabled();
         PrewarmCapturePath();
         ScheduleOverlayWarmup();
+        ScheduleInferenceDeviceChoice();
         ScheduleUpdateChecks();
 
         MainThread.Async(() =>

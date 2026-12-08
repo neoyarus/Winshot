@@ -29,6 +29,8 @@
     <NoWarn>$(NoWarn);CA1416;CS1591;CS8618;CS0649;CS0169;CS0414;NU1701;WFAC010</NoWarn>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <!-- Resolve the SDK's Crossgen2 and runtime packs for local Release builds. -->
+    <!-- DirectML ships with the app (ONNX Runtime's GPU path); its debug layer and symbols do not. -->
+    <Microsoft_AI_DirectML_SkipDebugLayerCopy>true</Microsoft_AI_DirectML_SkipDebugLayerCopy>
     <PublishReadyToRun Condition="'$(Configuration)' == 'Release' and '$(PublishReadyToRun)' == '' and '$(_IsPublishing)' != 'true'">true</PublishReadyToRun>
   </PropertyGroup>
 
@@ -64,7 +66,7 @@
     <!-- QR / barcode decoding (Vision barcode equivalent). -->
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <PackageReference Include="ZXingCpp" Version="0.5.4" GeneratePathProperty="true" ExcludeAssets="native" />
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.23.2" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
     <!-- WebP encoding (Swift-WebP equivalent). -->
     <PackageReference Include="SkiaSharp" Version="3.119.1" />
     <PackageReference Include="AngleSharp" Version="1.7.3" />
@@ -92,6 +94,13 @@
   <Target Name="CopyLocalReadyToRun" AfterTargets="Build" DependsOnTargets="CompileLocalReadyToRun"
           Condition="'$(Configuration)' == 'Release' and '$(PublishReadyToRun)' == 'true' and '$(_IsPublishing)' != 'true' and '$(DesignTimeBuild)' != 'true'">
     <Copy SourceFiles="$(IntermediateOutputPath)r2r\$(TargetFileName)" DestinationFiles="$(TargetPath)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- The DirectML package copies its symbols (8.6 MB) next to DirectML.dll; Winshot ships no symbols. -->
+  <Target Name="WinshotDropDirectMLSymbols" BeforeTargets="AssignTargetPaths">
+    <ItemGroup>
+      <Content Remove="@(Content)" Condition="'%(Filename)%(Extension)' == 'DirectML.pdb'" />
+    </ItemGroup>
   </Target>
 
 </Project>

@@ -33,6 +33,12 @@ public static class FaceDetection
     private const int ProposalTile = 960, ProposalOverlap = 64, ProposalLimit = 300;
     internal const int CropSize = 144;
     private const int CropBatch = 64;
+    // A GPU builds its work for each input size it meets, which can take a second, so there every input is padded to
+    // a size built ahead of time: screen-shaped tiles, and quarter-size ones for halved copies and small selections,
+    // for RetinaFace and, at twice the size, for YuNet; and batches of 16 crops. The CPU takes each tile at its own
+    // size, which costs it least.
+    internal const int GpuTileWidth = 1920, GpuTileHeight = 1088, GpuSmallTileWidth = 960, GpuSmallTileHeight = 544;
+    internal const int GpuCropBatch = 16;
     private const float OverlapThreshold = 0.4f;
     private const float ContainedThreshold = 0.6f;
     // RetinaFace's priors (stride, anchor sizes), box variances and BGR channel means.
@@ -43,39 +49,102 @@ public static class FaceDetection
     private static readonly string ModelPath = Path.Combine(ModelDirectory, "retinaface_mv2.onnx");
     private static readonly string ProposalModelPath = Path.Combine(ModelDirectory, "yunet_n_dynamic.onnx");
     private static readonly int[] YuNetStrides = [8, 16, 32];
-    private static readonly Lazy<InferenceSession> Session = new(() => CreateSession(ModelPath));
-    private static readonly Lazy<InferenceSession?> ProposalSession =
-        new(() => File.Exists(ProposalModelPath) ? CreateSession(ProposalModelPath) : null);
     private static readonly SemaphoreSlim InferenceGate = new(1, 1);
+    private static Models? models;
+    private static int prepared;
 
     public static bool IsAvailable => File.Exists(ModelPath);
 
-    private static int prepared;
+    /// <summary>Both models on one device, with the input sizes that suit it.</summary>
+    private sealed class Models : IDisposable
+    {
+        public readonly InferenceDevice Device;
+        public readonly InferenceSession Main;
+        public readonly InferenceSession? Proposer;
 
-    /// <summary>Loads the models and runs each once in the background, so the first search doesn't wait for that
-    /// (about half a second). Called when the censor tool's options appear.</summary>
+        public Models(InferenceDevice device)
+        {
+            Device = device;
+            Main = InferenceDevices.CreateSession(ModelPath, device, varyingSizes: true);
+            try
+            {
+                Proposer = File.Exists(ProposalModelPath)
+                    ? InferenceDevices.CreateSession(ProposalModelPath, device, varyingSizes: true) : null;
+            }
+            catch
+            {
+                Main.Dispose();
+                throw;
+            }
+        }
+
+        public bool FixedSizes => Device.IsGpu;
+        public int MainTileWidth => FixedSizes ? GpuTileWidth : MaxTile;
+        public int MainTileHeight => FixedSizes ? GpuTileHeight : MaxTile;
+        public int ProposalTileWidth => FixedSizes ? GpuTileWidth : ProposalTile;
+        public int ProposalTileHeight => FixedSizes ? GpuTileHeight : ProposalTile;
+        public int Batch => FixedSizes ? GpuCropBatch : CropBatch;
+
+        /// <summary>The input a tile goes into: on a GPU the smallest fixed size that holds it, padded; on the CPU
+        /// the tile's own size.</summary>
+        public (int Width, int Height) InputFor(int tileWidth, int tileHeight) =>
+            !FixedSizes ? (tileWidth, tileHeight) :
+            tileWidth <= GpuSmallTileWidth && tileHeight <= GpuSmallTileHeight ? (GpuSmallTileWidth, GpuSmallTileHeight) :
+            (GpuTileWidth, GpuTileHeight);
+
+        /// <summary>Runs each model once at the sizes it will meet, so a GPU builds that work now.</summary>
+        public void Warm()
+        {
+            if (FixedSizes)
+            {
+                foreach (var (width, height) in new[] { (GpuTileWidth, GpuTileHeight), (GpuSmallTileWidth, GpuSmallTileHeight) })
+                {
+                    Run(Main, new DenseTensor<float>([1, 3, height, width]), 1, width, height, ScoreThreshold);
+                    if (Proposer != null) RunYuNet(Proposer, new DenseTensor<float>([1, 3, 2 * height, 2 * width]), 2 * width, 2 * height);
+                }
+                Run(Main, new DenseTensor<float>([GpuCropBatch, 3, CropSize, CropSize]), GpuCropBatch, CropSize, CropSize, SmallFaceThreshold);
+                return;
+            }
+            var input = new DenseTensor<float>([1, 3, 64, 64]);
+            Run(Main, input, 1, 64, 64, ScoreThreshold);
+            if (Proposer != null) RunYuNet(Proposer, input, 64, 64);
+        }
+
+        public void Dispose()
+        {
+            Main.Dispose();
+            Proposer?.Dispose();
+        }
+    }
+
+    /// <summary>The models on <paramref name="device"/>, kept for the next search. Callers hold the gate.</summary>
+    private static Models ModelsOn(InferenceDevice device)
+    {
+        if (models != null && models.Device == device) return models;
+        models?.Dispose();
+        models = null;
+        models = new Models(device);
+        return models;
+    }
+
+    /// <summary>Loads the models on the current device and runs each once in the background, so the first search
+    /// doesn't wait for that. Called when the censor tool's options appear.</summary>
     public static void Prepare()
     {
         if (!IsAvailable || Interlocked.Exchange(ref prepared, 1) == 1) return;
         _ = Task.Run(async () =>
         {
             await InferenceGate.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                var input = new DenseTensor<float>([1, 3, 64, 64]);
-                Run(Session.Value, input, 1, 64, 64, ScoreThreshold);
-                if (ProposalSession.Value is { } proposer) RunYuNet(proposer, input, 64, 64);
-            }
+            try { ModelsOn(InferenceDevices.Preferred).Warm(); }
             catch (Exception error) { Log.Debug($"Preparing face detection failed: {error.GetType().Name}"); }
             finally { InferenceGate.Release(); }
         });
     }
 
-    private static InferenceSession CreateSession(string path)
+    /// <summary>Prepares again on a newly chosen device, if the models were prepared before.</summary>
+    internal static void DeviceChanged()
     {
-        // Every image has its own size; without the arena each run's memory is returned rather than kept.
-        using var options = new SessionOptions { EnableCpuMemArena = false };
-        return new InferenceSession(path, options);
+        if (Interlocked.Exchange(ref prepared, 0) == 1) Prepare();
     }
 
     /// <summary>Each face's bounding box in top-left source pixel coordinates.</summary>
@@ -91,31 +160,12 @@ public static class FaceDetection
 
     private static IReadOnlyList<Rect> Detect(BitmapSource image, CancellationToken token)
     {
-        try
+        var device = InferenceDevices.Preferred;
+        try { return Find(image, ModelsOn(device), token); }
+        catch (Exception error) when (device.IsGpu && error is not OperationCanceledException)
         {
-            var session = Session.Value;
-            var proposer = ProposalSession.Value;
-            var candidates = new List<(Rect Box, float Score)>();
-            for (double scale = 1; ; scale /= 2)
-            {
-                int width = Math.Max(1, (int)Math.Round(image.PixelWidth * scale));
-                int height = Math.Max(1, (int)Math.Round(image.PixelHeight * scale));
-                var level = scale == 1 ? image : BitmapUtil.Resize(image, width, height);
-                foreach (var (top, tileHeight) in TileSpans(height, MaxTile, TileOverlap))
-                foreach (var (left, tileWidth) in TileSpans(width, MaxTile, TileOverlap))
-                {
-                    token.ThrowIfCancellationRequested();
-                    var input = new DenseTensor<float>([1, 3, tileHeight, tileWidth]);
-                    Region.Read(level, new Int32Rect(left, top, tileWidth, tileHeight))
-                        .Sample(left, top, 1, tileWidth, tileHeight, input.Buffer);
-                    foreach (var (box, score) in Run(session, input, 1, tileWidth, tileHeight, ScoreThreshold)[0])
-                        candidates.Add((new Rect((box.X + left) / scale, (box.Y + top) / scale, box.Width / scale, box.Height / scale), score));
-                }
-                if (Math.Max(width, height) <= SmallestLevel) break;
-            }
-            if (proposer != null) candidates.AddRange(Confirm(image, session, Propose(image, proposer, token), token));
-            var bounds = new Rect(0, 0, image.PixelWidth, image.PixelHeight);
-            return Faces(candidates).Select(box => Rect.Intersect(box, bounds)).Where(box => !box.IsEmpty).ToArray();
+            InferenceDevices.GpuFailed(device, error);
+            return Detect(image, token);
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
@@ -124,21 +174,81 @@ public static class FaceDetection
         }
     }
 
+    /// <summary>Milliseconds for a face search of a 1920×1080 image on <paramref name="device"/>, after one untimed
+    /// search; throws when the device can't run the models.</summary>
+    internal static double Benchmark(InferenceDevice device)
+    {
+        var image = BenchmarkImage();
+        InferenceGate.Wait();
+        try
+        {
+            using var trial = new Models(device);
+            trial.Warm();
+            return InferenceDevices.Timed(() => Find(image, trial, CancellationToken.None));
+        }
+        finally { InferenceGate.Release(); }
+    }
+
+    private static BitmapSource BenchmarkImage()
+    {
+        const int width = 1920, height = 1080;
+        var pixels = new byte[width * height * 4];
+        for (int y = 0, i = 0; y < height; y++)
+        for (int x = 0; x < width; x++, i += 4)
+        {
+            pixels[i] = (byte)(x * 255 / width);
+            pixels[i + 1] = (byte)(y * 255 / height);
+            pixels[i + 2] = (byte)((x ^ y) & 0xFF);
+        }
+        var image = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgr32, null, pixels, width * 4);
+        image.Freeze();
+        return image;
+    }
+
+    private static IReadOnlyList<Rect> Find(BitmapSource image, Models models, CancellationToken token)
+    {
+        var candidates = new List<(Rect Box, float Score)>();
+        for (double scale = 1; ; scale /= 2)
+        {
+            int width = Math.Max(1, (int)Math.Round(image.PixelWidth * scale));
+            int height = Math.Max(1, (int)Math.Round(image.PixelHeight * scale));
+            var level = scale == 1 ? image : BitmapUtil.Resize(image, width, height);
+            foreach (var (top, tileHeight) in TileSpans(height, models.MainTileHeight, TileOverlap))
+            foreach (var (left, tileWidth) in TileSpans(width, models.MainTileWidth, TileOverlap))
+            {
+                token.ThrowIfCancellationRequested();
+                // A tile smaller than its input sits at the top left, with the mean colour around it.
+                var (inputWidth, inputHeight) = models.InputFor(tileWidth, tileHeight);
+                var input = new DenseTensor<float>([1, 3, inputHeight, inputWidth]);
+                Region.Read(level, new Int32Rect(left, top, tileWidth, tileHeight))
+                    .Sample(left, top, 1, tileWidth, tileHeight, input.Buffer, inputWidth, inputHeight);
+                foreach (var (box, score) in Run(models.Main, input, 1, inputWidth, inputHeight, ScoreThreshold)[0])
+                    candidates.Add((new Rect((box.X + left) / scale, (box.Y + top) / scale, box.Width / scale, box.Height / scale), score));
+            }
+            if (Math.Max(width, height) <= SmallestLevel) break;
+        }
+        if (models.Proposer != null) candidates.AddRange(Confirm(image, models, Propose(image, models, token), token));
+        var bounds = new Rect(0, 0, image.PixelWidth, image.PixelHeight);
+        return Faces(candidates).Select(box => Rect.Intersect(box, bounds)).Where(box => !box.IsEmpty).ToArray();
+    }
+
     /// <summary>Possible small faces: YuNet's guesses on 2× tiles, most confident first.</summary>
-    private static List<Rect> Propose(BitmapSource source, InferenceSession proposer, CancellationToken token)
+    private static List<Rect> Propose(BitmapSource source, Models models, CancellationToken token)
     {
         var proposals = new List<(Rect Box, float Score)>();
-        foreach (var (top, tileHeight) in TileSpans(source.PixelHeight, ProposalTile, ProposalOverlap))
-        foreach (var (left, tileWidth) in TileSpans(source.PixelWidth, ProposalTile, ProposalOverlap))
+        foreach (var (top, tileHeight) in TileSpans(source.PixelHeight, models.ProposalTileHeight, ProposalOverlap))
+        foreach (var (left, tileWidth) in TileSpans(source.PixelWidth, models.ProposalTileWidth, ProposalOverlap))
         {
             token.ThrowIfCancellationRequested();
             // YuNet's input: BGR planes with 0–255 values, zero-padded right and down to a multiple of 32.
             int width = tileWidth * 2, height = tileHeight * 2;
-            int paddedWidth = (width + 31) / 32 * 32, paddedHeight = (height + 31) / 32 * 32;
-            var input = new DenseTensor<float>([1, 3, paddedHeight, paddedWidth]);
+            var (fixedWidth, fixedHeight) = models.InputFor(tileWidth, tileHeight);
+            int inputWidth = models.FixedSizes ? 2 * fixedWidth : (width + 31) / 32 * 32;
+            int inputHeight = models.FixedSizes ? 2 * fixedHeight : (height + 31) / 32 * 32;
+            var input = new DenseTensor<float>([1, 3, inputHeight, inputWidth]);
             Region.Read(source, new Int32Rect(left - 1, top - 1, tileWidth + 2, tileHeight + 2))
-                .Sample(left, top, 2, width, height, input.Buffer, paddedWidth, paddedHeight, subtractMean: false);
-            foreach (var (box, score) in RunYuNet(proposer, input, paddedWidth, paddedHeight))
+                .Sample(left, top, 2, width, height, input.Buffer, inputWidth, inputHeight, subtractMean: false);
+            foreach (var (box, score) in RunYuNet(models.Proposer!, input, inputWidth, inputHeight))
                 if (Math.Max(box.Width, box.Height) / 2 < SmallFace)
                     proposals.Add((new Rect(left + box.X / 2, top + box.Y / 2, box.Width / 2, box.Height / 2), score));
         }
@@ -148,15 +258,16 @@ public static class FaceDetection
 
     /// <summary>The proposals RetinaFace confirms, each on a crop three times its size enlarged until the face is
     /// about 48 pixels.</summary>
-    private static List<(Rect Box, float Score)> Confirm(BitmapSource source, InferenceSession session, List<Rect> chosen,
+    private static List<(Rect Box, float Score)> Confirm(BitmapSource source, Models models, List<Rect> chosen,
         CancellationToken token)
     {
         var confirmed = new List<(Rect Box, float Score)>();
-        for (int start = 0; start < chosen.Count; start += CropBatch)
+        for (int start = 0; start < chosen.Count; start += models.Batch)
         {
             token.ThrowIfCancellationRequested();
-            var batch = chosen.Skip(start).Take(CropBatch).ToList();
-            var input = new DenseTensor<float>([batch.Count, 3, CropSize, CropSize]);
+            var batch = chosen.Skip(start).Take(models.Batch).ToList();
+            int inputs = models.FixedSizes ? GpuCropBatch : batch.Count;
+            var input = new DenseTensor<float>([inputs, 3, CropSize, CropSize]);
             var frames = new (double Left, double Top, double Scale)[batch.Count];
             for (int i = 0; i < batch.Count; i++)
             {
@@ -168,7 +279,7 @@ public static class FaceDetection
                 Region.Read(source, new Int32Rect((int)Math.Floor(left) - 1, (int)Math.Floor(top) - 1, pixels, pixels))
                     .Sample(left, top, frames[i].Scale, CropSize, CropSize, input.Buffer.Slice(i * 3 * CropSize * CropSize, 3 * CropSize * CropSize));
             }
-            var faces = Run(session, input, batch.Count, CropSize, CropSize, SmallFaceThreshold);
+            var faces = Run(models.Main, input, inputs, CropSize, CropSize, SmallFaceThreshold);
             for (int i = 0; i < batch.Count; i++)
             {
                 var (left, top, scale) = frames[i];
