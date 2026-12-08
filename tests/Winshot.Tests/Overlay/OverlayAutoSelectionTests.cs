@@ -78,6 +78,32 @@ public class OverlayAutoSelectionTests
     });
 
     [Fact]
+    public void RightClickWithoutDragKeepsTheColorWheelOpenForAClick() => OverlayTestScope.Run(() =>
+    {
+        var (view, _) = OverlayTestScope.Create();
+        view.ApplySelection(new Rect(30, 40, 300, 220));
+        var center = new Point(150, 120);
+        var swatch = new Point(222, 120);
+        var wheel = view.ColorWheel;
+        var original = view.CurrentColor;
+
+        view.RightMouseDown(center);
+        view.RightMouseUp(center);
+        Assert.True(wheel.IsVisible);
+        Assert.True(wheel.IsSticky);
+        Assert.Equal(original, view.CurrentColor);
+
+        view.ApplyColorWheelChoice(swatch);
+        Assert.False(wheel.IsVisible);
+        Assert.Equal(wheel.Colors[4], view.CurrentColor);
+
+        view.RightMouseDown(center);
+        view.RightMouseUp(center + new Vector(0, 72));
+        Assert.False(wheel.IsVisible);
+        Assert.Equal(wheel.Colors[0], view.CurrentColor);
+    });
+
+    [Fact]
     public void OcrHidesToolbarsAndBlocksConfirmUntilCancelledOrReset() => OverlayTestScope.Run(() =>
     {
         var (view, capture) = OverlayTestScope.Create();

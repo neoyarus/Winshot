@@ -264,10 +264,7 @@ public partial class OverlayView
         var point = e.GetPosition(this);
         if (e.ChangedButton == MouseButton.Right && rightDown)
         {
-            rightDown = false;
-            if (colorWheel.IsVisible && !colorWheel.IsSticky)
-                ApplyColorWheelChoice(point);
-            ReleaseMouseCapture();
+            RightMouseUp(point);
             e.Handled = true;
             return;
         }
@@ -387,7 +384,28 @@ public partial class OverlayView
         DrawLive();
     }
 
-    private void ApplyColorWheelChoice(Point point)
+    internal void RightMouseUp(Point point)
+    {
+        rightDown = false;
+        if (colorWheel.IsVisible && !colorWheel.IsSticky)
+        {
+            colorWheel.UpdateHover(point);
+            if (colorWheel.HoveredColor != null)
+                ApplyColorWheelChoice(point);
+            else
+            {
+                // Released without dragging to a color (a trackpad tap, say):
+                // keep the wheel open so the next click picks one.
+                colorWheel.IsSticky = true;
+                DrawLive();
+            }
+        }
+        ReleaseMouseCapture();
+    }
+
+    internal ColorWheelRenderer ColorWheel => colorWheel;
+
+    internal void ApplyColorWheelChoice(Point point)
     {
         colorWheel.UpdateHover(point);
         if (colorWheel.HoveredColor is { } color)
