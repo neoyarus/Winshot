@@ -23,6 +23,12 @@ $catalog = @(
         Name = 'RetinaFace-MobileNetV2'; File = 'retinaface_mv2.onnx'; Algorithm = 'SHA256'
         Hash = '3CA44C045651CABEED1193A1FAE8946AD1F3A55DA8FA74B341FEAB5A8319F757'
         Uri = 'https://github.com/yakhyo/retinaface-pytorch/releases/download/v0.0.1/retinaface_mv2.onnx'
+    },
+    @{
+        # Auto-Redact faces: proposes faces too small for the main model, which then confirms them.
+        Name = 'RetinaFace-MobileNet0.25'; File = 'retinaface_mv1_0.25.onnx'; Algorithm = 'SHA256'
+        Hash = 'B7A7ACAB55E104DCE6F32CDFFF929BD83946DA5CD869B9E2E9BDFFAFD1B7E4A5'
+        Uri = 'https://github.com/yakhyo/retinaface-pytorch/releases/download/v0.0.1/retinaface_mv1_0.25.onnx'
     }
 )
 

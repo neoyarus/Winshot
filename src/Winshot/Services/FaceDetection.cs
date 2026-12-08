@@ -22,22 +22,38 @@ public static class FaceDetection
     // the dataset leaves unlabelled), and they cover 81% of its faces 20 pixels or taller. Hands, the backs of heads
     // and faces in patterns score lower.
     private const float ScoreThreshold = 0.85f;
+    // Faces below the smallest anchor, like those in chat avatars (6 to 16 pixels), are proposed by the small
+    // RetinaFace (MobileNet 0.25) in a copy at twice the size, and each proposal is confirmed by the main model on a
+    // crop three times its size, enlarged until the face is about 48 pixels. Clear avatars score 0.99 there. Small
+    // boxes need 0.9: most small boxes between 0.85 and 0.9 on WIDER FACE were ears, hands or crowd textures.
+    internal const int SmallFace = 32;
+    private const float SmallFaceThreshold = 0.9f;
+    private const float ProposalThreshold = 0.05f;
+    private const int ProposalTile = 960, ProposalOverlap = 64, ProposalLimit = 300;
+    internal const int CropSize = 144;
+    private const int CropBatch = 64;
     private const float OverlapThreshold = 0.4f;
     private const float ContainedThreshold = 0.6f;
     // RetinaFace's priors (stride, anchor sizes), box variances and BGR channel means.
     private static readonly (int Stride, int[] Sizes)[] Anchors = [(8, [16, 32]), (16, [64, 128]), (32, [256, 512])];
     private const double CenterVariance = 0.1, SizeVariance = 0.2;
     private static readonly float[] Mean = [104, 117, 123];
-    private static readonly string ModelPath = Path.Combine(AppPaths.InstallDirectory, "Resources", "Models", "retinaface_mv2.onnx");
-    private static readonly Lazy<InferenceSession> Session = new(() =>
-    {
-        // Every image has its own size; without the arena each run's memory is returned rather than kept.
-        using var options = new SessionOptions { EnableCpuMemArena = false };
-        return new InferenceSession(ModelPath, options);
-    });
+    private static readonly string ModelDirectory = Path.Combine(AppPaths.InstallDirectory, "Resources", "Models");
+    private static readonly string ModelPath = Path.Combine(ModelDirectory, "retinaface_mv2.onnx");
+    private static readonly string ProposalModelPath = Path.Combine(ModelDirectory, "retinaface_mv1_0.25.onnx");
+    private static readonly Lazy<InferenceSession> Session = new(() => CreateSession(ModelPath));
+    private static readonly Lazy<InferenceSession?> ProposalSession =
+        new(() => File.Exists(ProposalModelPath) ? CreateSession(ProposalModelPath) : null);
     private static readonly SemaphoreSlim InferenceGate = new(1, 1);
 
     public static bool IsAvailable => File.Exists(ModelPath);
+
+    private static InferenceSession CreateSession(string path)
+    {
+        // Every image has its own size; without the arena each run's memory is returned rather than kept.
+        using var options = new SessionOptions { EnableCpuMemArena = false };
+        return new InferenceSession(path, options);
+    }
 
     /// <summary>Each face's bounding box in top-left source pixel coordinates.</summary>
     public static async Task<IReadOnlyList<Rect>> DetectFacesAsync(BitmapSource image, CancellationToken cancellationToken = default)
@@ -55,26 +71,28 @@ public static class FaceDetection
         try
         {
             var session = Session.Value;
-            var inputName = session.InputMetadata.Keys.First();
+            var source = Bgra(image);
             var candidates = new List<(Rect Box, float Score)>();
             for (double scale = 1; ; scale /= 2)
             {
                 int width = Math.Max(1, (int)Math.Round(image.PixelWidth * scale));
                 int height = Math.Max(1, (int)Math.Round(image.PixelHeight * scale));
-                BitmapSource level = scale == 1 ? image : BitmapUtil.Resize(image, width, height);
-                if (level.Format != PixelFormats.Bgra32) level = new FormatConvertedBitmap(level, PixelFormats.Bgra32, null, 0);
-                foreach (var (top, tileHeight) in TileSpans(height))
-                foreach (var (left, tileWidth) in TileSpans(width))
+                var level = scale == 1 ? source : Bgra(BitmapUtil.Resize(image, width, height));
+                foreach (var (top, tileHeight) in TileSpans(height, MaxTile, TileOverlap))
+                foreach (var (left, tileWidth) in TileSpans(width, MaxTile, TileOverlap))
                 {
                     token.ThrowIfCancellationRequested();
-                    var tile = new Int32Rect(left, top, tileWidth, tileHeight);
-                    foreach (var (box, score) in DetectTile(session, inputName, level, tile))
+                    var input = new DenseTensor<float>([1, 3, tileHeight, tileWidth]);
+                    Region.Read(level, new Int32Rect(left, top, tileWidth, tileHeight))
+                        .Sample(left, top, 1, tileWidth, tileHeight, input.Buffer.Span);
+                    foreach (var (box, score) in Run(session, input, 1, tileWidth, tileHeight, ScoreThreshold)[0])
                         candidates.Add((new Rect((box.X + left) / scale, (box.Y + top) / scale, box.Width / scale, box.Height / scale), score));
                 }
                 if (Math.Max(width, height) <= SmallestLevel) break;
             }
+            if (ProposalSession.Value is { } proposer) candidates.AddRange(SmallFaces(source, proposer, session, token));
             var bounds = new Rect(0, 0, image.PixelWidth, image.PixelHeight);
-            return Suppress(candidates).Select(box => Rect.Intersect(box, bounds)).Where(box => !box.IsEmpty).ToArray();
+            return Faces(candidates).Select(box => Rect.Intersect(box, bounds)).Where(box => !box.IsEmpty).ToArray();
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
@@ -83,49 +101,206 @@ public static class FaceDetection
         }
     }
 
-    /// <summary>Evenly spaced tiles of at most <see cref="MaxTile"/> along one side, overlapping by at least
-    /// <see cref="TileOverlap"/>.</summary>
-    internal static IReadOnlyList<(int Start, int Length)> TileSpans(int length)
+    private static BitmapSource Bgra(BitmapSource image) =>
+        image.Format == PixelFormats.Bgra32 ? image : new FormatConvertedBitmap(image, PixelFormats.Bgra32, null, 0);
+
+    /// <summary>Small faces: the proposal model's guesses on 2× tiles, each confirmed on an enlarged crop.</summary>
+    private static List<(Rect Box, float Score)> SmallFaces(BitmapSource source, InferenceSession proposer,
+        InferenceSession session, CancellationToken token)
     {
-        if (length <= MaxTile) return [(0, length)];
-        int count = (length - TileOverlap + MaxTile - TileOverlap - 1) / (MaxTile - TileOverlap);
-        int size = (length + (count - 1) * TileOverlap + count - 1) / count;
+        var proposals = new List<(Rect Box, float Score)>();
+        foreach (var (top, tileHeight) in TileSpans(source.PixelHeight, ProposalTile, ProposalOverlap))
+        foreach (var (left, tileWidth) in TileSpans(source.PixelWidth, ProposalTile, ProposalOverlap))
+        {
+            token.ThrowIfCancellationRequested();
+            int width = tileWidth * 2, height = tileHeight * 2;
+            var input = new DenseTensor<float>([1, 3, height, width]);
+            Region.Read(source, new Int32Rect(left - 1, top - 1, tileWidth + 2, tileHeight + 2))
+                .Sample(left, top, 2, width, height, input.Buffer.Span);
+            foreach (var (box, score) in Run(proposer, input, 1, width, height, ProposalThreshold)[0])
+                if (Math.Max(box.Width, box.Height) / 2 < SmallFace)
+                    proposals.Add((new Rect(left + box.X / 2, top + box.Y / 2, box.Width / 2, box.Height / 2), score));
+        }
+
+        var chosen = Suppress(proposals).Take(ProposalLimit).ToList();
+        var confirmed = new List<(Rect Box, float Score)>();
+        for (int start = 0; start < chosen.Count; start += CropBatch)
+        {
+            token.ThrowIfCancellationRequested();
+            var batch = chosen.Skip(start).Take(CropBatch).ToList();
+            var input = new DenseTensor<float>([batch.Count, 3, CropSize, CropSize]);
+            var frames = new (double Left, double Top, double Scale)[batch.Count];
+            for (int i = 0; i < batch.Count; i++)
+            {
+                var proposal = batch[i];
+                double side = 3 * Math.Max(4, Math.Max(proposal.Width, proposal.Height));
+                double left = proposal.X + proposal.Width / 2 - side / 2, top = proposal.Y + proposal.Height / 2 - side / 2;
+                frames[i] = (left, top, CropSize / side);
+                int pixels = (int)Math.Ceiling(side) + 3;
+                Region.Read(source, new Int32Rect((int)Math.Floor(left) - 1, (int)Math.Floor(top) - 1, pixels, pixels))
+                    .Sample(left, top, frames[i].Scale, CropSize, CropSize, input.Buffer.Span.Slice(i * 3 * CropSize * CropSize, 3 * CropSize * CropSize));
+            }
+            var faces = Run(session, input, batch.Count, CropSize, CropSize, SmallFaceThreshold);
+            for (int i = 0; i < batch.Count; i++)
+            {
+                var (left, top, scale) = frames[i];
+                var proposal = batch[i];
+                var found = faces[i]
+                    .Select(face => (Box: new Rect(left + face.Box.X / scale, top + face.Box.Y / scale, face.Box.Width / scale, face.Box.Height / scale), face.Score))
+                    .Where(face => proposal.Contains(new Point(face.Box.X + face.Box.Width / 2, face.Box.Y + face.Box.Height / 2)))
+                    .OrderByDescending(face => face.Score)
+                    .Take(1);
+                confirmed.AddRange(found);
+            }
+        }
+        return confirmed;
+    }
+
+    /// <summary>Runs <paramref name="session"/> on <paramref name="count"/> inputs of one size and decodes each
+    /// one's faces at or above <paramref name="threshold"/>.</summary>
+    private static List<(Rect Box, float Score)>[] Run(InferenceSession session, DenseTensor<float> input, int count,
+        int width, int height, float threshold)
+    {
+        using var outputs = session.Run([NamedOnnxValue.CreateFromTensor(session.InputMetadata.Keys.First(), input)]);
+        var boxes = Values(outputs, "loc");
+        var scores = Values(outputs, "conf");
+        int boxesEach = boxes.Length / count, scoresEach = scores.Length / count;
+        var faces = new List<(Rect Box, float Score)>[count];
+        for (int i = 0; i < count; i++)
+            faces[i] = FacesFromOutput(width, height, boxes.Slice(i * boxesEach, boxesEach), scores.Slice(i * scoresEach, scoresEach), threshold);
+        return faces;
+    }
+
+    private static ReadOnlySpan<float> Values(IReadOnlyCollection<DisposableNamedOnnxValue> outputs, string name)
+    {
+        var tensor = outputs.First(output => output.Name == name).AsTensor<float>();
+        return tensor is DenseTensor<float> dense ? dense.Buffer.Span : tensor.ToArray();
+    }
+
+    /// <summary>Evenly spaced tiles of at most <paramref name="maxTile"/> along one side, overlapping by at least
+    /// <paramref name="overlap"/>.</summary>
+    internal static IReadOnlyList<(int Start, int Length)> TileSpans(int length, int maxTile, int overlap)
+    {
+        if (length <= maxTile) return [(0, length)];
+        int count = (length - overlap + maxTile - overlap - 1) / (maxTile - overlap);
+        int size = (length + (count - 1) * overlap + count - 1) / count;
         return Enumerable.Range(0, count).Select(k => (k * (length - size) / (count - 1), size)).ToArray();
     }
 
-    private static List<(Rect Box, float Score)> DetectTile(InferenceSession session, string inputName, BitmapSource level, Int32Rect tile)
+    /// <summary>A rectangle of an image's pixels, with transparent pixels shown on the editor's white canvas (as for
+    /// OCR).</summary>
+    internal sealed class Region
     {
-        // RetinaFace's input: BGR planes minus the channel means, at any size.
-        int width = tile.Width, height = tile.Height, stride = width * 4, area = width * height;
-        var pixels = new byte[stride * height];
-        level.CopyPixels(tile, pixels, stride, 0);
-        var input = new DenseTensor<float>([1, 3, height, width]);
-        var values = input.Buffer.Span;
-        for (int y = 0; y < height; y++)
+        private readonly int left, top, width, height, imageWidth, imageHeight;
+        private readonly byte[] pixels;
+
+        private Region(int left, int top, int width, int height, int imageWidth, int imageHeight, byte[] pixels)
         {
-            for (int x = 0; x < width; x++)
+            (this.left, this.top, this.width, this.height) = (left, top, width, height);
+            (this.imageWidth, this.imageHeight, this.pixels) = (imageWidth, imageHeight, pixels);
+        }
+
+        /// <summary>The part of <paramref name="rect"/> inside the Bgra32 <paramref name="image"/>.</summary>
+        public static Region Read(BitmapSource image, Int32Rect rect)
+        {
+            int left = Math.Clamp(rect.X, 0, image.PixelWidth), top = Math.Clamp(rect.Y, 0, image.PixelHeight);
+            int right = Math.Clamp(rect.X + rect.Width, left, image.PixelWidth);
+            int bottom = Math.Clamp(rect.Y + rect.Height, top, image.PixelHeight);
+            int width = right - left, height = bottom - top;
+            var pixels = new byte[width * height * 4];
+            if (width > 0 && height > 0) image.CopyPixels(new Int32Rect(left, top, width, height), pixels, width * 4, 0);
+            return FromBgra(pixels, left, top, width, height, image.PixelWidth, image.PixelHeight);
+        }
+
+        /// <summary>A region from straight (not premultiplied) BGRA pixels.</summary>
+        internal static Region FromBgra(byte[] pixels, int left, int top, int width, int height, int imageWidth, int imageHeight)
+        {
+            for (int i = 0; i < pixels.Length; i += 4)
             {
-                int source = y * stride + x * 4, target = y * width + x;
-                int alpha = pixels[source + 3];
+                int alpha = pixels[i + 3];
+                if (alpha == 255) continue;
                 for (int channel = 0; channel < 3; channel++)
+                    pixels[i + channel] = (byte)(255 - ((255 - pixels[i + channel]) * alpha + 127) / 255);
+                pixels[i + 3] = 255;
+            }
+            return new Region(left, top, width, height, imageWidth, imageHeight, pixels);
+        }
+
+        /// <summary>
+        /// Fills RetinaFace's input planes (BGR minus the channel means) with an <paramref name="outputWidth"/>×
+        /// <paramref name="outputHeight"/> view: output pixel (u, v) shows image point (<paramref name="x0"/> +
+        /// (u + 0.5) / <paramref name="scale"/> − 0.5, …), interpolated bilinearly, and the mean colour outside the
+        /// image. The region must hold every pixel inside the image that the view touches.
+        /// </summary>
+        public void Sample(double x0, double y0, double scale, int outputWidth, int outputHeight, Span<float> planes)
+        {
+            int area = outputWidth * outputHeight;
+            if (scale == 1 && x0 == left && y0 == top && outputWidth == width && outputHeight == height)
+            {
+                for (int i = 0, p = 0; i < area; i++, p += 4)
+                for (int channel = 0; channel < 3; channel++)
+                    planes[channel * area + i] = pixels[p + channel] - Mean[channel];
+                return;
+            }
+            if (width == 0 || height == 0)
+            {
+                planes[..(3 * area)].Clear();
+                return;
+            }
+            // Each output column's two source columns and weights, and likewise for rows. A source pixel outside the
+            // image (or the region) gets no weight, which is the mean colour: zero once the mean is subtracted.
+            var (columns, columnWeights) = Taps(x0, scale, outputWidth, left, width, imageWidth);
+            var (rows, rowWeights) = Taps(y0, scale, outputHeight, top, height, imageHeight);
+            Span<float> mean = [Mean[0], Mean[1], Mean[2]];
+            for (int v = 0; v < outputHeight; v++)
+            {
+                int rowA = rows[2 * v] * width, rowB = rows[2 * v + 1] * width;
+                float weightA = rowWeights[2 * v], weightB = rowWeights[2 * v + 1];
+                int target = v * outputWidth;
+                for (int u = 0; u < outputWidth; u++, target++)
                 {
-                    int value = pixels[source + channel];
-                    // Transparent pixels show the editor's white canvas, as for OCR.
-                    if (alpha != 255) value = 255 - ((255 - value) * alpha + 127) / 255;
-                    values[channel * area + target] = value - Mean[channel];
+                    int left0 = columns[2 * u], left1 = columns[2 * u + 1];
+                    float w00 = weightA * columnWeights[2 * u], w01 = weightA * columnWeights[2 * u + 1];
+                    float w10 = weightB * columnWeights[2 * u], w11 = weightB * columnWeights[2 * u + 1];
+                    int a = (rowA + left0) * 4, b = (rowA + left1) * 4, c = (rowB + left0) * 4, d = (rowB + left1) * 4;
+                    for (int channel = 0; channel < 3; channel++)
+                    {
+                        float m = mean[channel];
+                        planes[channel * area + target] = w00 * (pixels[a + channel] - m) + w01 * (pixels[b + channel] - m) +
+                                                          w10 * (pixels[c + channel] - m) + w11 * (pixels[d + channel] - m);
+                    }
                 }
             }
         }
-        using var outputs = session.Run([NamedOnnxValue.CreateFromTensor(inputName, input)]);
-        static ReadOnlySpan<float> Values(DisposableNamedOnnxValue output) =>
-            output.AsTensor<float>() is DenseTensor<float> dense ? dense.Buffer.Span : output.AsTensor<float>().ToArray();
-        return FacesFromOutput(width, height, Values(outputs.First(output => output.Name == "loc")),
-            Values(outputs.First(output => output.Name == "conf")));
+
+        /// <summary>For each of <paramref name="count"/> outputs along one axis, the two region pixels it blends
+        /// and their weights (zero for pixels outside the image or the region).</summary>
+        private static (int[] Indices, float[] Weights) Taps(double origin, double scale, int count, int regionStart,
+            int regionLength, int imageLength)
+        {
+            var indices = new int[2 * count];
+            var weights = new float[2 * count];
+            for (int i = 0; i < count; i++)
+            {
+                double position = origin + (i + 0.5) / scale - 0.5;
+                int first = (int)Math.Floor(position);
+                double fraction = position - first;
+                for (int k = 0; k < 2; k++)
+                {
+                    int pixel = first + k, local = pixel - regionStart;
+                    bool inside = pixel >= 0 && pixel < imageLength && local >= 0 && local < regionLength;
+                    indices[2 * i + k] = inside ? local : 0;
+                    weights[2 * i + k] = inside ? (float)(k == 0 ? 1 - fraction : fraction) : 0;
+                }
+            }
+            return (indices, weights);
+        }
     }
 
     /// <summary>Decodes RetinaFace's per-prior box offsets and (background, face) scores for a
-    /// <paramref name="width"/>×<paramref name="height"/> input into confident face boxes in input pixels.</summary>
-    internal static List<(Rect Box, float Score)> FacesFromOutput(int width, int height, ReadOnlySpan<float> boxes, ReadOnlySpan<float> scores)
+    /// <paramref name="width"/>×<paramref name="height"/> input into face boxes in input pixels.</summary>
+    internal static List<(Rect Box, float Score)> FacesFromOutput(int width, int height, ReadOnlySpan<float> boxes,
+        ReadOnlySpan<float> scores, float threshold)
     {
         int priors = Anchors.Sum(anchor => anchor.Sizes.Length * ((width + anchor.Stride - 1) / anchor.Stride) *
             ((height + anchor.Stride - 1) / anchor.Stride));
@@ -145,7 +320,7 @@ public static class FaceDetection
             {
                 int prior = index++;
                 float score = scores[prior * 2 + 1];
-                if (!(score >= ScoreThreshold)) continue;
+                if (!(score >= threshold)) continue;
                 double centerX = (column + 0.5) * stride + boxes[prior * 4] * CenterVariance * size;
                 double centerY = (row + 0.5) * stride + boxes[prior * 4 + 1] * CenterVariance * size;
                 double boxWidth = size * Math.Exp(boxes[prior * 4 + 2] * SizeVariance);
@@ -157,6 +332,12 @@ public static class FaceDetection
         }
         return faces;
     }
+
+    /// <summary>The faces among <paramref name="candidates"/>: boxes under <see cref="SmallFace"/> pixels need
+    /// <see cref="SmallFaceThreshold"/>, and each face keeps its most confident box.</summary>
+    internal static IReadOnlyList<Rect> Faces(IEnumerable<(Rect Box, float Score)> candidates) =>
+        Suppress(candidates.Where(candidate =>
+            Math.Max(candidate.Box.Width, candidate.Box.Height) >= SmallFace || candidate.Score >= SmallFaceThreshold));
 
     /// <summary>
     /// Keeps the most confident box of each face: one found again at another size, by a neighbouring prior, or

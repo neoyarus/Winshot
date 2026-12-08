@@ -21,8 +21,8 @@ public sealed class FaceDetectionTests
             Scores[prior * 2 + 1] = score;
         }
 
-        public List<(Rect Box, float Score)> Decode(int width = Width, int height = Height) =>
-            FaceDetection.FacesFromOutput(width, height, Boxes, Scores);
+        public List<(Rect Box, float Score)> Decode(int width = Width, int height = Height, float threshold = 0.85f) =>
+            FaceDetection.FacesFromOutput(width, height, Boxes, Scores, threshold);
     }
 
     [Fact]
@@ -71,6 +71,18 @@ public sealed class FaceDetectionTests
     }
 
     [Fact]
+    public void SmallFacesNeedMoreConfidence()
+    {
+        var faces = FaceDetection.Faces([
+            (new Rect(10, 10, 12, 16), 0.88f),  // an ear in a crowd
+            (new Rect(100, 10, 10, 14), 0.99f), // a face in a chat avatar
+            (new Rect(200, 10, 40, 50), 0.86f),
+        ]);
+
+        Assert.Equal(new[] { new Rect(100, 10, 10, 14), new Rect(200, 10, 40, 50) }, faces);
+    }
+
+    [Fact]
     public void EachFaceKeepsItsMostConfidentBox()
     {
         var faces = FaceDetection.Suppress([
@@ -92,13 +104,51 @@ public sealed class FaceDetectionTests
     [InlineData(14774)]
     public void TilesCoverTheImageAndOverlapByTheLargestFaceLeftToFind(int length)
     {
-        var spans = FaceDetection.TileSpans(length);
+        var spans = FaceDetection.TileSpans(length, FaceDetection.MaxTile, FaceDetection.TileOverlap);
 
         Assert.Equal(0, spans[0].Start);
         Assert.Equal(length, spans[^1].Start + spans[^1].Length);
         Assert.All(spans, span => Assert.InRange(span.Length, 1, FaceDetection.MaxTile));
         for (int k = 1; k < spans.Count; k++)
             Assert.True(spans[k - 1].Start + spans[k - 1].Length - spans[k].Start >= FaceDetection.TileOverlap);
+    }
+
+    // A 2×2 BGRA image: blue 0/100 on the top row, 200/40 on the bottom; green and red stay at their means.
+    private static FaceDetection.Region TwoByTwo(int left = 0, int top = 0) => FaceDetection.Region.FromBgra(
+        [0, 117, 123, 255, 100, 117, 123, 255, 200, 117, 123, 255, 40, 117, 123, 255], left, top, 2, 2, 2, 2);
+
+    [Fact]
+    public void AViewAtItsOwnSizeCopiesThePixelsMinusTheMeans()
+    {
+        var planes = new float[3 * 4];
+
+        TwoByTwo().Sample(0, 0, 1, 2, 2, planes);
+
+        Assert.Equal(new float[] { -104, -4, 96, -64, 0, 0, 0, 0, 0, 0, 0, 0 }, planes);
+    }
+
+    [Fact]
+    public void AnEnlargedViewInterpolatesAndShowsTheMeanOutsideTheImage()
+    {
+        var planes = new float[3 * 16];
+
+        TwoByTwo().Sample(0, 0, 2, 4, 4, planes);
+
+        // Output (1, 1) shows image point (0.25, 0.25); output (0, 0) shows (-0.25, -0.25), a quarter outside.
+        Assert.Equal(0.75 * 0.75 * -104 + 0.75 * 0.25 * -4 + 0.25 * 0.75 * 96 + 0.25 * 0.25 * -64, planes[5], 3);
+        Assert.Equal(0.75 * 0.75 * -104, planes[0], 3);
+        Assert.Equal(0, planes[16 + 5], 3);
+    }
+
+    [Fact]
+    public void TransparentPixelsShowTheWhiteCanvas()
+    {
+        var region = FaceDetection.Region.FromBgra([0, 0, 0, 0], 0, 0, 1, 1, 1, 1);
+        var planes = new float[3];
+
+        region.Sample(0, 0, 1, 1, 1, planes);
+
+        Assert.Equal(new float[] { 255 - 104, 255 - 117, 255 - 123 }, planes);
     }
 
     private static Rect Round(Rect rect) =>
