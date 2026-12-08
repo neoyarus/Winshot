@@ -135,7 +135,7 @@ public static class FaceDetection
         _ = Task.Run(async () =>
         {
             await InferenceGate.WaitAsync().ConfigureAwait(false);
-            try { ModelsOn(InferenceDevices.Preferred).Warm(); }
+            try { ModelsOn(InferenceDevices.For(InferenceWork.Faces)).Warm(); }
             catch (Exception error) { Log.Debug($"Preparing face detection failed: {error.GetType().Name}"); }
             finally { InferenceGate.Release(); }
         });
@@ -160,7 +160,7 @@ public static class FaceDetection
 
     private static IReadOnlyList<Rect> Detect(BitmapSource image, CancellationToken token)
     {
-        var device = InferenceDevices.Preferred;
+        var device = InferenceDevices.For(InferenceWork.Faces);
         try { return Find(image, ModelsOn(device), token); }
         catch (Exception error) when (device.IsGpu && error is not OperationCanceledException)
         {

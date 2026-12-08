@@ -5,9 +5,9 @@ namespace Winshot;
 
 public static class BackgroundRemover
 {
-    private const int InputSize = 1024;
-    private static readonly string ModelPath = Path.Combine(AppPaths.InstallDirectory, "Resources", "Models", "isnet-general-use.onnx");
-    private static readonly DeviceSession Session = new(ModelPath);
+    internal const int InputSize = 1024;
+    internal static readonly string ModelPath = Path.Combine(AppPaths.InstallDirectory, "Resources", "Models", "isnet-general-use.onnx");
+    private static readonly DeviceSession Session = new(ModelPath, InferenceWork.Background);
     private static readonly SemaphoreSlim InferenceGate = new(1, 1);
 
     public static bool IsAvailable => File.Exists(ModelPath);

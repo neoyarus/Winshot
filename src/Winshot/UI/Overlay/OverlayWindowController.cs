@@ -94,6 +94,9 @@ public sealed class OverlayWindowController : OverlayViewDelegate
         Screen = screen;
         OverlayView = new OverlayView { OverlayDelegate = this, CaptureScreen = screen };
         OverlayWindow = new OverlayWindow(screen, OverlayView);
+        // A closed window can't be shown or styled again. WPF closes every window when Winshot quits, before the
+        // pooled overlays are torn down, so a closed overlay counts as torn down (and the pool builds a new one).
+        OverlayWindow.Closed += (_, _) => tornDown = true;
         OverlayWindow.PreviewKeyDown += (_, e) =>
         {
             if (e.Key == Key.F4 && Keyboard.Modifiers == ModifierKeys.Alt)
