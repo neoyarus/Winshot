@@ -27,7 +27,8 @@ Components
 - Phosphor Icons. MIT. Copyright (c) 2023 Phosphor Icons. Phosphor Icons (https://phosphoricons.com/)
 - ISNet background-removal model (isnet-general-use.onnx). Apache 2.0. Copyright attribution to Xuebin Qin and the DIS authors. rembg distributes the ONNX conversion. Winshot's build can store the model weights in FP16 while retaining FP32 inference. DIS project (https://github.com/xuebinqin/DIS) · rembg model release (https://github.com/danielgatis/rembg/releases/tag/v0.0.0)
 - YOLOX-S object-detection model (yolox_s.onnx), used to find people for Auto-Redact. Apache 2.0. Copyright (c) 2021-2022 Megvii Inc. All rights reserved. Winshot's build can store the model weights in FP16 while retaining FP32 inference. YOLOX (https://github.com/Megvii-BaseDetection/YOLOX) · Model release (https://github.com/Megvii-BaseDetection/YOLOX/releases/tag/0.1.1rc0)
-- RetinaFace face-detection models with MobileNetV2 and MobileNet 0.25 backbones (retinaface_mv2.onnx, retinaface_mv1_0.25.onnx), used to find faces for Auto-Redact. MIT. Copyright (c) 2024 Yakhyokhuja Valikhujaev. Winshot's build can store the model weights in FP16 while retaining FP32 inference. retinaface-pytorch (https://github.com/yakhyo/retinaface-pytorch) · Model release (https://github.com/yakhyo/retinaface-pytorch/releases/tag/v0.0.1)
+- RetinaFace face-detection model with a MobileNetV2 backbone (retinaface_mv2.onnx), used to find faces for Auto-Redact. MIT. Copyright (c) 2024 Yakhyokhuja Valikhujaev. Winshot's build can store the model weights in FP16 while retaining FP32 inference. retinaface-pytorch (https://github.com/yakhyo/retinaface-pytorch) · Model release (https://github.com/yakhyo/retinaface-pytorch/releases/tag/v0.0.1)
+- YuNet face-detection model (yunet_n_dynamic.onnx), used to find small faces for Auto-Redact. BSD 3-Clause; see below. Copyright (c) 2022-2026, Shiqi Yu. Winshot's build can store the model weights in FP16 while retaining FP32 inference. libfacedetection.train (https://github.com/ShiqiYu/libfacedetection.train/tree/dca340aa082c71081a68d17db8e58b33a58a914b)
 
 The following upstream packages also provide notices for third-party code they incorporate. The notice files are in the corresponding NuGet packages.
 
@@ -349,6 +350,36 @@ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
 CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
+
+YuNet BSD 3-Clause License
+
+Copyright (c) 2022-2026, Shiqi Yu <shiqi.yu@gmail.com>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 OCR-B redistribution terms
 

@@ -25,10 +25,11 @@ $catalog = @(
         Uri = 'https://github.com/yakhyo/retinaface-pytorch/releases/download/v0.0.1/retinaface_mv2.onnx'
     },
     @{
-        # Auto-Redact faces: proposes faces too small for the main model, which then confirms them.
-        Name = 'RetinaFace-MobileNet0.25'; File = 'retinaface_mv1_0.25.onnx'; Algorithm = 'SHA256'
-        Hash = 'B7A7ACAB55E104DCE6F32CDFFF929BD83946DA5CD869B9E2E9BDFFAFD1B7E4A5'
-        Uri = 'https://github.com/yakhyo/retinaface-pytorch/releases/download/v0.0.1/retinaface_mv1_0.25.onnx'
+        # Auto-Redact faces: proposes faces too small for RetinaFace, which then confirms them. The file's SHA-256
+        # at a pinned libfacedetection.train commit.
+        Name = 'YuNet-N'; File = 'yunet_n_dynamic.onnx'; Algorithm = 'SHA256'
+        Hash = '104EE26C71D5C270CE79A6B3DCED91C91013260D29A6BF18F9296C5B8C4C2B12'
+        Uri = 'https://raw.githubusercontent.com/ShiqiYu/libfacedetection.train/dca340aa082c71081a68d17db8e58b33a58a914b/onnx/yunet_n_dynamic.onnx'
     }
 )
 

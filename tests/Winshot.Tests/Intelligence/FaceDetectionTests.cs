@@ -141,6 +141,34 @@ public sealed class FaceDetectionTests
     }
 
     [Fact]
+    public void AViewCanFillTheCornerOfPaddedPlanesWithRawValues()
+    {
+        var planes = new float[3 * 3 * 3];
+
+        TwoByTwo().Sample(0, 0, 1, 2, 2, planes, 3, 3, subtractMean: false);
+
+        Assert.Equal(new float[] { 0, 100, 0, 200, 40, 0, 0, 0, 0 }, planes[..9]);
+        Assert.Equal(117, planes[9]);
+    }
+
+    [Fact]
+    public void YuNetProposalsAreDecodedFromItsGrid()
+    {
+        float[] classes = new float[16], objectness = new float[16], boxes = new float[64];
+        // Stride 16, 4×4 cells: row 2, column 1 holds a 32×40 face centred at (24, 40).
+        int index = 2 * 4 + 1;
+        (classes[index], objectness[index]) = (0.9f, 0.9f);
+        (boxes[index * 4], boxes[index * 4 + 1]) = (0.5f, 0.5f);
+        (boxes[index * 4 + 2], boxes[index * 4 + 3]) = ((float)Math.Log(32 / 16.0), (float)Math.Log(40 / 16.0));
+        (classes[0], objectness[0]) = (0.1f, 0.3f); // √0.03 ≈ 0.17, under the floor
+
+        var (box, score) = Assert.Single(FaceDetection.YuNetFaces(16, 4, 4, classes, objectness, boxes, 0.2f));
+
+        Assert.Equal(new Rect(8, 20, 32, 40), Round(box));
+        Assert.Equal(0.9f, score, 3);
+    }
+
+    [Fact]
     public void TransparentPixelsShowTheWhiteCanvas()
     {
         var region = FaceDetection.Region.FromBgra([0, 0, 0, 0], 0, 0, 1, 1, 1, 1);

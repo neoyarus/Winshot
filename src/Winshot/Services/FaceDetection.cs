@@ -22,13 +22,14 @@ public static class FaceDetection
     // the dataset leaves unlabelled), and they cover 81% of its faces 20 pixels or taller. Hands, the backs of heads
     // and faces in patterns score lower.
     private const float ScoreThreshold = 0.85f;
-    // Faces below the smallest anchor, like those in chat avatars (6 to 16 pixels), are proposed by the small
-    // RetinaFace (MobileNet 0.25) in a copy at twice the size, and each proposal is confirmed by the main model on a
-    // crop three times its size, enlarged until the face is about 48 pixels. Clear avatars score 0.99 there. Small
-    // boxes need 0.9: most small boxes between 0.85 and 0.9 on WIDER FACE were ears, hands or crowd textures.
+    // Faces below the smallest anchor, like those in chat avatars (4 to 16 pixels), are proposed by YuNet, which is
+    // built for small faces, in a copy at twice the size, and each proposal is confirmed by RetinaFace on a crop
+    // three times its size, enlarged until the face is about 48 pixels. Clear avatars score 0.99 there; YuNet found
+    // every 20 px avatar of a test sheet where RetinaFace's own small model missed 40%. Small boxes need 0.9: most
+    // small boxes between 0.85 and 0.9 on WIDER FACE were ears, hands or crowd textures.
     internal const int SmallFace = 32;
     private const float SmallFaceThreshold = 0.9f;
-    private const float ProposalThreshold = 0.05f;
+    private const float ProposalThreshold = 0.2f;
     private const int ProposalTile = 960, ProposalOverlap = 64, ProposalLimit = 300;
     internal const int CropSize = 144;
     private const int CropBatch = 64;
@@ -37,10 +38,11 @@ public static class FaceDetection
     // RetinaFace's priors (stride, anchor sizes), box variances and BGR channel means.
     private static readonly (int Stride, int[] Sizes)[] Anchors = [(8, [16, 32]), (16, [64, 128]), (32, [256, 512])];
     private const double CenterVariance = 0.1, SizeVariance = 0.2;
-    private static readonly float[] Mean = [104, 117, 123];
+    private static readonly float[] Mean = [104, 117, 123], NoMean = [0, 0, 0];
     private static readonly string ModelDirectory = Path.Combine(AppPaths.InstallDirectory, "Resources", "Models");
     private static readonly string ModelPath = Path.Combine(ModelDirectory, "retinaface_mv2.onnx");
-    private static readonly string ProposalModelPath = Path.Combine(ModelDirectory, "retinaface_mv1_0.25.onnx");
+    private static readonly string ProposalModelPath = Path.Combine(ModelDirectory, "yunet_n_dynamic.onnx");
+    private static readonly int[] YuNetStrides = [8, 16, 32];
     private static readonly Lazy<InferenceSession> Session = new(() => CreateSession(ModelPath));
     private static readonly Lazy<InferenceSession?> ProposalSession =
         new(() => File.Exists(ProposalModelPath) ? CreateSession(ProposalModelPath) : null);
@@ -113,11 +115,13 @@ public static class FaceDetection
         foreach (var (left, tileWidth) in TileSpans(source.PixelWidth, ProposalTile, ProposalOverlap))
         {
             token.ThrowIfCancellationRequested();
+            // YuNet's input: BGR planes with 0–255 values, zero-padded right and down to a multiple of 32.
             int width = tileWidth * 2, height = tileHeight * 2;
-            var input = new DenseTensor<float>([1, 3, height, width]);
+            int paddedWidth = (width + 31) / 32 * 32, paddedHeight = (height + 31) / 32 * 32;
+            var input = new DenseTensor<float>([1, 3, paddedHeight, paddedWidth]);
             Region.Read(source, new Int32Rect(left - 1, top - 1, tileWidth + 2, tileHeight + 2))
-                .Sample(left, top, 2, width, height, input.Buffer.Span);
-            foreach (var (box, score) in Run(proposer, input, 1, width, height, ProposalThreshold)[0])
+                .Sample(left, top, 2, width, height, input.Buffer.Span, paddedWidth, paddedHeight, subtractMean: false);
+            foreach (var (box, score) in RunYuNet(proposer, input, paddedWidth, paddedHeight))
                 if (Math.Max(box.Width, box.Height) / 2 < SmallFace)
                     proposals.Add((new Rect(left + box.X / 2, top + box.Y / 2, box.Width / 2, box.Height / 2), score));
         }
@@ -168,6 +172,38 @@ public static class FaceDetection
         var faces = new List<(Rect Box, float Score)>[count];
         for (int i = 0; i < count; i++)
             faces[i] = FacesFromOutput(width, height, boxes.Slice(i * boxesEach, boxesEach), scores.Slice(i * scoresEach, scoresEach), threshold);
+        return faces;
+    }
+
+    private static List<(Rect Box, float Score)> RunYuNet(InferenceSession session, DenseTensor<float> input, int width, int height)
+    {
+        using var outputs = session.Run([NamedOnnxValue.CreateFromTensor(session.InputMetadata.Keys.First(), input)]);
+        var faces = new List<(Rect Box, float Score)>();
+        foreach (int stride in YuNetStrides)
+            faces.AddRange(YuNetFaces(stride, width / stride, height / stride, Values(outputs, $"cls_{stride}"),
+                Values(outputs, $"obj_{stride}"), Values(outputs, $"bbox_{stride}"), ProposalThreshold));
+        return faces;
+    }
+
+    /// <summary>Decodes one YuNet stride's grid into face boxes in input pixels, scored like OpenCV's
+    /// FaceDetectorYN.</summary>
+    internal static List<(Rect Box, float Score)> YuNetFaces(int stride, int columns, int rows,
+        ReadOnlySpan<float> classScores, ReadOnlySpan<float> objectness, ReadOnlySpan<float> boxes, float threshold)
+    {
+        var faces = new List<(Rect Box, float Score)>();
+        int cells = columns * rows;
+        if (classScores.Length < cells || objectness.Length < cells || boxes.Length < cells * 4) return faces;
+        for (int row = 0; row < rows; row++)
+        for (int column = 0; column < columns; column++)
+        {
+            int index = row * columns + column;
+            float score = MathF.Sqrt(Math.Clamp(classScores[index], 0, 1) * Math.Clamp(objectness[index], 0, 1));
+            if (!(score >= threshold)) continue;
+            double centerX = (column + boxes[index * 4]) * stride, centerY = (row + boxes[index * 4 + 1]) * stride;
+            double width = Math.Exp(boxes[index * 4 + 2]) * stride, height = Math.Exp(boxes[index * 4 + 3]) * stride;
+            if (!double.IsFinite(width) || !double.IsFinite(height) || width < 1 || height < 1) continue;
+            faces.Add((new Rect(centerX - width / 2, centerY - height / 2, width, height), score));
+        }
         return faces;
     }
 
@@ -227,36 +263,38 @@ public static class FaceDetection
         }
 
         /// <summary>
-        /// Fills RetinaFace's input planes (BGR minus the channel means) with an <paramref name="outputWidth"/>×
-        /// <paramref name="outputHeight"/> view: output pixel (u, v) shows image point (<paramref name="x0"/> +
-        /// (u + 0.5) / <paramref name="scale"/> − 0.5, …), interpolated bilinearly, and the mean colour outside the
-        /// image. The region must hold every pixel inside the image that the view touches.
+        /// Fills BGR input planes of <paramref name="planeWidth"/>×<paramref name="planeHeight"/> (the output size
+        /// when 0) with an <paramref name="outputWidth"/>×<paramref name="outputHeight"/> view at their top left:
+        /// output pixel (u, v) shows image point (<paramref name="x0"/> + (u + 0.5) / <paramref name="scale"/> − 0.5,
+        /// …), interpolated bilinearly. RetinaFace's input subtracts the channel means, which also shows the mean
+        /// colour outside the image; YuNet's keeps 0–255 values and shows black there. The region must hold every
+        /// pixel inside the image that the view touches.
         /// </summary>
-        public void Sample(double x0, double y0, double scale, int outputWidth, int outputHeight, Span<float> planes)
+        public void Sample(double x0, double y0, double scale, int outputWidth, int outputHeight, Span<float> planes,
+            int planeWidth = 0, int planeHeight = 0, bool subtractMean = true)
         {
-            int area = outputWidth * outputHeight;
+            if (planeWidth <= 0) planeWidth = outputWidth;
+            if (planeHeight <= 0) planeHeight = outputHeight;
+            int area = planeWidth * planeHeight;
+            ReadOnlySpan<float> mean = subtractMean ? Mean : NoMean;
             if (scale == 1 && x0 == left && y0 == top && outputWidth == width && outputHeight == height)
             {
-                for (int i = 0, p = 0; i < area; i++, p += 4)
+                for (int v = 0, p = 0; v < outputHeight; v++)
+                for (int u = 0; u < outputWidth; u++, p += 4)
                 for (int channel = 0; channel < 3; channel++)
-                    planes[channel * area + i] = pixels[p + channel] - Mean[channel];
+                    planes[channel * area + v * planeWidth + u] = pixels[p + channel] - mean[channel];
                 return;
             }
-            if (width == 0 || height == 0)
-            {
-                planes[..(3 * area)].Clear();
-                return;
-            }
+            if (width == 0 || height == 0) return;
             // Each output column's two source columns and weights, and likewise for rows. A source pixel outside the
-            // image (or the region) gets no weight, which is the mean colour: zero once the mean is subtracted.
+            // image (or the region) gets no weight: zero, once any mean is subtracted.
             var (columns, columnWeights) = Taps(x0, scale, outputWidth, left, width, imageWidth);
             var (rows, rowWeights) = Taps(y0, scale, outputHeight, top, height, imageHeight);
-            Span<float> mean = [Mean[0], Mean[1], Mean[2]];
             for (int v = 0; v < outputHeight; v++)
             {
                 int rowA = rows[2 * v] * width, rowB = rows[2 * v + 1] * width;
                 float weightA = rowWeights[2 * v], weightB = rowWeights[2 * v + 1];
-                int target = v * outputWidth;
+                int target = v * planeWidth;
                 for (int u = 0; u < outputWidth; u++, target++)
                 {
                     int left0 = columns[2 * u], left1 = columns[2 * u + 1];
