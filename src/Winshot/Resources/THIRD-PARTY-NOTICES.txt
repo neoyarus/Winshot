@@ -27,7 +27,7 @@ Components
 - Phosphor Icons. MIT. Copyright (c) 2023 Phosphor Icons. Phosphor Icons (https://phosphoricons.com/)
 - ISNet background-removal model (isnet-general-use.onnx). Apache 2.0. Copyright attribution to Xuebin Qin and the DIS authors. rembg distributes the ONNX conversion. Winshot's build can store the model weights in FP16 while retaining FP32 inference. DIS project (https://github.com/xuebinqin/DIS) · rembg model release (https://github.com/danielgatis/rembg/releases/tag/v0.0.0)
 - YOLOX-S object-detection model (yolox_s.onnx), used to find people for Auto-Redact. Apache 2.0. Copyright (c) 2021-2022 Megvii Inc. All rights reserved. Winshot's build can store the model weights in FP16 while retaining FP32 inference. YOLOX (https://github.com/Megvii-BaseDetection/YOLOX) · Model release (https://github.com/Megvii-BaseDetection/YOLOX/releases/tag/0.1.1rc0)
-- YuNet face-detection model (face_detection_yunet_2026may.onnx), used to find faces for Auto-Redact. MIT. Copyright (c) 2020 Shiqi Yu <shiqi.yu@gmail.com>. YuNet (https://github.com/ShiqiYu/libfacedetection.train) · OpenCV Zoo model (https://github.com/opencv/opencv_zoo/tree/eb9f4f2d4b79b58e5513b5d25d5f0243a8357bf4/models/face_detection_yunet)
+- RetinaFace face-detection model with a MobileNetV2 backbone (retinaface_mv2.onnx), used to find faces for Auto-Redact. MIT. Copyright (c) 2024 Yakhyokhuja Valikhujaev. Winshot's build can store the model weights in FP16 while retaining FP32 inference. retinaface-pytorch (https://github.com/yakhyo/retinaface-pytorch) · Model release (https://github.com/yakhyo/retinaface-pytorch/releases/tag/v0.0.1)
 
 The following upstream packages also provide notices for third-party code they incorporate. The notice files are in the corresponding NuGet packages.
 

@@ -19,10 +19,10 @@ $catalog = @(
         Uri = 'https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx'
     },
     @{
-        # Auto-Redact faces. The Git LFS object's SHA-256 at a pinned opencv_zoo commit. At 230 KB it stays float32.
-        Name = 'YuNet'; File = 'face_detection_yunet_2026may.onnx'; Algorithm = 'SHA256'; Compress = $false
-        Hash = 'EBAFCE4E3C118D6554634BE5C27AB333B4C047A9A8C3FAF1D7CF93101C22F0F0'
-        Uri = 'https://media.githubusercontent.com/media/opencv/opencv_zoo/eb9f4f2d4b79b58e5513b5d25d5f0243a8357bf4/models/face_detection_yunet/face_detection_yunet_2026may.onnx'
+        # Auto-Redact faces. The release asset's SHA-256; the project publishes no checksums.
+        Name = 'RetinaFace-MobileNetV2'; File = 'retinaface_mv2.onnx'; Algorithm = 'SHA256'
+        Hash = '3CA44C045651CABEED1193A1FAE8946AD1F3A55DA8FA74B341FEAB5A8319F757'
+        Uri = 'https://github.com/yakhyo/retinaface-pytorch/releases/download/v0.0.1/retinaface_mv2.onnx'
     }
 )
 
@@ -78,7 +78,7 @@ foreach ($entry in $catalog) {
         }
 
         # Only the original download is converted; a model that matches no checksum is already FP16.
-        if ($canConvert -and $entry.Compress -ne $false -and (Get-FileHash -LiteralPath $source -Algorithm $entry.Algorithm).Hash -eq $entry.Hash) {
+        if ($canConvert -and (Get-FileHash -LiteralPath $source -Algorithm $entry.Algorithm).Hash -eq $entry.Hash) {
             $conversion | & $python.Source - $source $converted
             if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $converted)) {
                 Move-Item -LiteralPath $converted -Destination $model -Force

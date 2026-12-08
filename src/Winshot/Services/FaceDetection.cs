@@ -7,27 +7,34 @@ namespace Winshot;
 
 /// <summary>
 /// Faces in an image, for Auto-Redact (macshot uses Vision's VNDetectFaceRectanglesRequest). Windows' FaceDetector
-/// misses small and turned faces, so this runs YuNet, a small face detector, and uses FaceDetector only when the
-/// model is absent.
+/// misses small and turned faces, so this runs RetinaFace with a MobileNetV2 backbone, and uses FaceDetector only
+/// when the model is absent.
 /// </summary>
 public static class FaceDetection
 {
-    // YuNet finds faces of about 10 to 300 pixels. Larger faces are found in halved copies of the image, down to a
-    // copy no larger than a face it finds well. Large images are searched in tiles that overlap by more than the
-    // largest face, so memory stays bounded and every face lies whole in one tile.
-    internal const int TileSize = 1024;
-    internal const int TileOverlap = 320;
-    private const int SmallestLevel = 160;
-    private const int Divisor = 32;
-    // Clear faces score above 0.85. Small and partly hidden faces in crowds score from about 0.7, where hands and the
-    // backs of heads begin; redaction would rather cover a few of those than miss a face.
-    private const float ScoreThreshold = 0.7f;
-    private const float OverlapThreshold = 0.3f;
+    // RetinaFace's anchors span 16 to 512 pixels. Larger faces are found in halved copies of the image, down to a
+    // copy of at most 640 pixels. Larger images are searched in tiles that overlap by more than the faces a copy is
+    // left to find, so memory stays bounded and every face lies whole in one tile.
+    internal const int MaxTile = 1920;
+    internal const int TileOverlap = 400;
+    private const int SmallestLevel = 640;
+    // On WIDER FACE, 96% of the boxes scoring 0.85 or more are faces (most of the rest are blurry or hidden faces
+    // the dataset leaves unlabelled), and they cover 81% of its faces 20 pixels or taller. Hands, the backs of heads
+    // and faces in patterns score lower.
+    private const float ScoreThreshold = 0.85f;
+    private const float OverlapThreshold = 0.4f;
     private const float ContainedThreshold = 0.6f;
-    private static readonly int[] Strides = [8, 16, 32];
-    private static readonly string ModelPath =
-        Path.Combine(AppPaths.InstallDirectory, "Resources", "Models", "face_detection_yunet_2026may.onnx");
-    private static readonly Lazy<InferenceSession> Session = new(() => new InferenceSession(ModelPath));
+    // RetinaFace's priors (stride, anchor sizes), box variances and BGR channel means.
+    private static readonly (int Stride, int[] Sizes)[] Anchors = [(8, [16, 32]), (16, [64, 128]), (32, [256, 512])];
+    private const double CenterVariance = 0.1, SizeVariance = 0.2;
+    private static readonly float[] Mean = [104, 117, 123];
+    private static readonly string ModelPath = Path.Combine(AppPaths.InstallDirectory, "Resources", "Models", "retinaface_mv2.onnx");
+    private static readonly Lazy<InferenceSession> Session = new(() =>
+    {
+        // Every image has its own size; without the arena each run's memory is returned rather than kept.
+        using var options = new SessionOptions { EnableCpuMemArena = false };
+        return new InferenceSession(ModelPath, options);
+    });
     private static readonly SemaphoreSlim InferenceGate = new(1, 1);
 
     public static bool IsAvailable => File.Exists(ModelPath);
@@ -56,11 +63,11 @@ public static class FaceDetection
                 int height = Math.Max(1, (int)Math.Round(image.PixelHeight * scale));
                 BitmapSource level = scale == 1 ? image : BitmapUtil.Resize(image, width, height);
                 if (level.Format != PixelFormats.Bgra32) level = new FormatConvertedBitmap(level, PixelFormats.Bgra32, null, 0);
-                foreach (int top in TileStarts(height))
-                foreach (int left in TileStarts(width))
+                foreach (var (top, tileHeight) in TileSpans(height))
+                foreach (var (left, tileWidth) in TileSpans(width))
                 {
                     token.ThrowIfCancellationRequested();
-                    var tile = new Int32Rect(left, top, Math.Min(TileSize, width - left), Math.Min(TileSize, height - top));
+                    var tile = new Int32Rect(left, top, tileWidth, tileHeight);
                     foreach (var (box, score) in DetectTile(session, inputName, level, tile))
                         candidates.Add((new Rect((box.X + left) / scale, (box.Y + top) / scale, box.Width / scale, box.Height / scale), score));
                 }
@@ -76,30 +83,27 @@ public static class FaceDetection
         }
     }
 
-    /// <summary>Where tiles of <see cref="TileSize"/> start along one side, overlapping by <see cref="TileOverlap"/>.</summary>
-    internal static IEnumerable<int> TileStarts(int length)
+    /// <summary>Evenly spaced tiles of at most <see cref="MaxTile"/> along one side, overlapping by at least
+    /// <see cref="TileOverlap"/>.</summary>
+    internal static IReadOnlyList<(int Start, int Length)> TileSpans(int length)
     {
-        if (length <= TileSize) { yield return 0; yield break; }
-        int step = TileSize - TileOverlap;
-        for (int start = 0; ; start += step)
-        {
-            if (start + TileSize >= length) { yield return length - TileSize; yield break; }
-            yield return start;
-        }
+        if (length <= MaxTile) return [(0, length)];
+        int count = (length - TileOverlap + MaxTile - TileOverlap - 1) / (MaxTile - TileOverlap);
+        int size = (length + (count - 1) * TileOverlap + count - 1) / count;
+        return Enumerable.Range(0, count).Select(k => (k * (length - size) / (count - 1), size)).ToArray();
     }
 
     private static List<(Rect Box, float Score)> DetectTile(InferenceSession session, string inputName, BitmapSource level, Int32Rect tile)
     {
-        // OpenCV's FaceDetectorYN input: BGR planes with 0–255 values, zero-padded right and down to a multiple of 32.
-        int width = (tile.Width + Divisor - 1) / Divisor * Divisor, height = (tile.Height + Divisor - 1) / Divisor * Divisor;
-        int stride = tile.Width * 4, area = width * height;
-        var pixels = new byte[stride * tile.Height];
+        // RetinaFace's input: BGR planes minus the channel means, at any size.
+        int width = tile.Width, height = tile.Height, stride = width * 4, area = width * height;
+        var pixels = new byte[stride * height];
         level.CopyPixels(tile, pixels, stride, 0);
         var input = new DenseTensor<float>([1, 3, height, width]);
         var values = input.Buffer.Span;
-        for (int y = 0; y < tile.Height; y++)
+        for (int y = 0; y < height; y++)
         {
-            for (int x = 0; x < tile.Width; x++)
+            for (int x = 0; x < width; x++)
             {
                 int source = y * stride + x * 4, target = y * width + x;
                 int alpha = pixels[source + 3];
@@ -108,40 +112,54 @@ public static class FaceDetection
                     int value = pixels[source + channel];
                     // Transparent pixels show the editor's white canvas, as for OCR.
                     if (alpha != 255) value = 255 - ((255 - value) * alpha + 127) / 255;
-                    values[channel * area + target] = value;
+                    values[channel * area + target] = value - Mean[channel];
                 }
             }
         }
         using var outputs = session.Run([NamedOnnxValue.CreateFromTensor(inputName, input)]);
-        float[] Output(string name) => outputs.First(output => output.Name == name).AsTensor<float>().ToArray();
+        static ReadOnlySpan<float> Values(DisposableNamedOnnxValue output) =>
+            output.AsTensor<float>() is DenseTensor<float> dense ? dense.Buffer.Span : output.AsTensor<float>().ToArray();
+        return FacesFromOutput(width, height, Values(outputs.First(output => output.Name == "loc")),
+            Values(outputs.First(output => output.Name == "conf")));
+    }
+
+    /// <summary>Decodes RetinaFace's per-prior box offsets and (background, face) scores for a
+    /// <paramref name="width"/>×<paramref name="height"/> input into confident face boxes in input pixels.</summary>
+    internal static List<(Rect Box, float Score)> FacesFromOutput(int width, int height, ReadOnlySpan<float> boxes, ReadOnlySpan<float> scores)
+    {
+        int priors = Anchors.Sum(anchor => anchor.Sizes.Length * ((width + anchor.Stride - 1) / anchor.Stride) *
+            ((height + anchor.Stride - 1) / anchor.Stride));
+        if (boxes.Length != priors * 4 || scores.Length != priors * 2)
+        {
+            Log.Debug($"Face detection: {scores.Length / 2} predictions for a {width}×{height} input, expected {priors}");
+            return [];
+        }
         var faces = new List<(Rect Box, float Score)>();
-        foreach (int scale in Strides)
-            faces.AddRange(FacesFromOutput(scale, width / scale, height / scale,
-                Output($"cls_{scale}"), Output($"obj_{scale}"), Output($"bbox_{scale}")));
+        int index = 0;
+        foreach (var (stride, sizes) in Anchors)
+        {
+            int rows = (height + stride - 1) / stride, columns = (width + stride - 1) / stride;
+            for (int row = 0; row < rows; row++)
+            for (int column = 0; column < columns; column++)
+            foreach (int size in sizes)
+            {
+                int prior = index++;
+                float score = scores[prior * 2 + 1];
+                if (!(score >= ScoreThreshold)) continue;
+                double centerX = (column + 0.5) * stride + boxes[prior * 4] * CenterVariance * size;
+                double centerY = (row + 0.5) * stride + boxes[prior * 4 + 1] * CenterVariance * size;
+                double boxWidth = size * Math.Exp(boxes[prior * 4 + 2] * SizeVariance);
+                double boxHeight = size * Math.Exp(boxes[prior * 4 + 3] * SizeVariance);
+                if (!double.IsFinite(centerX) || !double.IsFinite(centerY) || !double.IsFinite(boxWidth) ||
+                    !double.IsFinite(boxHeight) || boxWidth < 1 || boxHeight < 1) continue;
+                faces.Add((new Rect(centerX - boxWidth / 2, centerY - boxHeight / 2, boxWidth, boxHeight), score));
+            }
+        }
         return faces;
     }
 
-    /// <summary>Decodes one YuNet stride's grid into confident face boxes in input pixels (OpenCV's FaceDetectorYN).</summary>
-    internal static IEnumerable<(Rect Box, float Score)> FacesFromOutput(int stride, int columns, int rows,
-        float[] classScores, float[] objectness, float[] boxes)
-    {
-        int cells = columns * rows;
-        if (classScores.Length < cells || objectness.Length < cells || boxes.Length < cells * 4) yield break;
-        for (int row = 0; row < rows; row++)
-        for (int column = 0; column < columns; column++)
-        {
-            int index = row * columns + column;
-            float score = MathF.Sqrt(Math.Clamp(classScores[index], 0, 1) * Math.Clamp(objectness[index], 0, 1));
-            if (!(score >= ScoreThreshold)) continue;
-            double centerX = (column + boxes[index * 4]) * stride, centerY = (row + boxes[index * 4 + 1]) * stride;
-            double width = Math.Exp(boxes[index * 4 + 2]) * stride, height = Math.Exp(boxes[index * 4 + 3]) * stride;
-            if (!double.IsFinite(width) || !double.IsFinite(height) || width < 1 || height < 1) continue;
-            yield return (new Rect(centerX - width / 2, centerY - height / 2, width, height), score);
-        }
-    }
-
     /// <summary>
-    /// Keeps the most confident box of each face: one found again at another size, by a neighbouring grid cell, or
+    /// Keeps the most confident box of each face: one found again at another size, by a neighbouring prior, or
     /// cut off at a tile's edge overlaps it or lies mostly inside it.
     /// </summary>
     internal static IReadOnlyList<Rect> Suppress(IEnumerable<(Rect Box, float Score)> candidates)

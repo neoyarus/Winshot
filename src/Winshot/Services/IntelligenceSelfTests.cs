@@ -117,7 +117,7 @@ internal static class IntelligenceSelfTests
     [SelfTestCheck("intelligence.faces")]
     public static string FaceDetectionCheck(string outDir)
     {
-        if (!FaceDetection.IsAvailable) return "Skipped (YuNet model absent)";
+        if (!FaceDetection.IsAvailable) return "Skipped (RetinaFace model absent)";
         var image = BitmapUtil.Render(new Size(960, 540), 1, dc =>
         {
             dc.DrawRectangle(Brushes.WhiteSmoke, null, new Rect(0, 0, 960, 540));
@@ -129,7 +129,7 @@ internal static class IntelligenceSelfTests
         SelfTest.SavePng(image, Path.Combine(outDir, "faces-input.png"));
         var watch = Stopwatch.StartNew();
         var faces = FaceDetection.DetectFacesAsync(image).GetAwaiter().GetResult();
-        if (faces.Count != 0) throw new InvalidOperationException($"YuNet found {faces.Count} faces in a window with none.");
+        if (faces.Count != 0) throw new InvalidOperationException($"RetinaFace found {faces.Count} faces in a window with none.");
         return $"No faces in a plain window ({watch.ElapsedMilliseconds} ms including model load)";
     }
 

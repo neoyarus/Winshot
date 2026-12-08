@@ -2,74 +2,82 @@ namespace Winshot.Tests.Intelligence;
 
 public sealed class FaceDetectionTests
 {
-    private const int Columns = 4, Rows = 4;
+    // A 32×16 input: stride 8 has 4×2 cells, stride 16 has 2×1 and stride 32 one, each with two anchor sizes.
+    private const int Width = 32, Height = 16, Priors = (4 * 2 + 2 * 1 + 1) * 2;
 
-    private sealed class Grid
+    private sealed class Output
     {
-        public float[] Classes { get; } = new float[Columns * Rows];
-        public float[] Objectness { get; } = new float[Columns * Rows];
-        public float[] Boxes { get; } = new float[Columns * Rows * 4];
+        public float[] Boxes { get; } = new float[Priors * 4];
+        public float[] Scores { get; } = new float[Priors * 2];
 
-        // Writes one raw YuNet prediction: offsets within the grid cell, log-scale size, class and objectness scores.
-        public void Set(int stride, int column, int row, float offsetX, float offsetY, double width, double height,
-            float classScore, float objectness)
+        // Writes one raw RetinaFace prediction: centre offsets and log sizes in variance units, then the face score.
+        public void Set(int prior, float offsetX, float offsetY, double widthRatio, double heightRatio, float score)
         {
-            int index = row * Columns + column;
-            Classes[index] = classScore;
-            Objectness[index] = objectness;
-            Boxes[index * 4] = offsetX;
-            Boxes[index * 4 + 1] = offsetY;
-            Boxes[index * 4 + 2] = (float)Math.Log(width / stride);
-            Boxes[index * 4 + 3] = (float)Math.Log(height / stride);
+            Boxes[prior * 4] = offsetX / 0.1f;
+            Boxes[prior * 4 + 1] = offsetY / 0.1f;
+            Boxes[prior * 4 + 2] = (float)(Math.Log(widthRatio) / 0.2);
+            Boxes[prior * 4 + 3] = (float)(Math.Log(heightRatio) / 0.2);
+            Scores[prior * 2] = 1 - score;
+            Scores[prior * 2 + 1] = score;
         }
 
-        public List<(Rect Box, float Score)> Decode(int stride) =>
-            FaceDetection.FacesFromOutput(stride, Columns, Rows, Classes, Objectness, Boxes).ToList();
+        public List<(Rect Box, float Score)> Decode(int width = Width, int height = Height) =>
+            FaceDetection.FacesFromOutput(width, height, Boxes, Scores);
     }
 
     [Fact]
-    public void BoxesAreDecodedFromTheGrid()
+    public void BoxesAreDecodedFromTheirAnchors()
     {
-        var grid = new Grid();
-        // Centre (1.5, 2.5) × 16 = (24, 40); 32×40.
-        grid.Set(16, 1, 2, 0.5f, 0.5f, 32, 40, 0.9f, 0.9f);
+        var output = new Output();
+        // Stride 8, row 1, column 2, the 32-pixel anchor: centre (20, 12), moved by half an anchor right and up.
+        output.Set((1 * 4 + 2) * 2 + 1, 0.5f, -0.5f, 1.5, 1, 0.95f);
 
-        var (box, score) = Assert.Single(grid.Decode(16));
+        var (box, score) = Assert.Single(output.Decode());
 
-        Assert.Equal(new Rect(8, 20, 32, 40), Round(box));
-        Assert.Equal(0.9f, score, 3);
+        Assert.Equal(new Rect(12, -20, 48, 32), Round(box));
+        Assert.Equal(0.95f, score, 3);
+    }
+
+    [Fact]
+    public void TheLargestAnchorsComeLast()
+    {
+        var output = new Output();
+        output.Set(Priors - 1, 0, 0, 1, 1, 0.99f); // stride 32, 512-pixel anchor, centred at (16, 16)
+
+        var (box, _) = Assert.Single(output.Decode());
+
+        Assert.Equal(new Rect(-240, -240, 512, 512), Round(box));
     }
 
     [Fact]
     public void OnlyConfidentFacesAreKept()
     {
-        var grid = new Grid();
-        grid.Set(8, 0, 0, 0, 0, 20, 24, classScore: 0.9f, objectness: 0.5f);  // √0.45 ≈ 0.67, too unsure
-        grid.Set(8, 2, 0, 0, 0, 20, 24, classScore: 1.4f, objectness: -0.2f); // clamped to 0
-        grid.Set(8, 3, 3, 0, 0, 20, 24, classScore: 0.8f, objectness: 0.7f);  // √0.56 ≈ 0.75, a small face in a crowd
+        var output = new Output();
+        output.Set(0, 0, 0, 1, 1, 0.84f); // a hand
+        output.Set(4, 0, 0, 1, 1, 0.86f);
 
-        var (box, _) = Assert.Single(grid.Decode(8));
+        var (box, _) = Assert.Single(output.Decode());
 
-        Assert.Equal(new Rect(14, 12, 20, 24), Round(box));
+        Assert.Equal(new Rect(12, -4, 16, 16), Round(box));
     }
 
     [Fact]
-    public void ATruncatedOutputFindsNoOne()
+    public void AnOutputForAnotherSizeFindsNoOne()
     {
-        var grid = new Grid();
-        grid.Set(8, 3, 3, 0, 0, 20, 24, 1, 1);
+        var output = new Output();
+        output.Set(0, 0, 0, 1, 1, 1);
 
-        Assert.Empty(FaceDetection.FacesFromOutput(8, Columns, Rows + 1, grid.Classes, grid.Objectness, grid.Boxes));
+        Assert.Empty(output.Decode(Width + 8, Height));
     }
 
     [Fact]
     public void EachFaceKeepsItsMostConfidentBox()
     {
         var faces = FaceDetection.Suppress([
-            (new Rect(100, 100, 40, 50), 0.8f),
-            (new Rect(102, 98, 42, 52), 0.93f), // the same face from a neighbouring cell or another size
-            (new Rect(106, 124, 24, 22), 0.75f), // its mouth and chin, cut off at a tile's edge
-            (new Rect(300, 100, 40, 50), 0.72f), // someone else
+            (new Rect(100, 100, 40, 50), 0.9f),
+            (new Rect(102, 98, 42, 52), 0.99f), // the same face from a neighbouring prior or another size
+            (new Rect(106, 124, 24, 22), 0.88f), // its mouth and chin, cut off at a tile's edge
+            (new Rect(300, 100, 40, 50), 0.86f), // someone else
         ]);
 
         Assert.Equal(new[] { new Rect(102, 98, 42, 52), new Rect(300, 100, 40, 50) }, faces);
@@ -77,21 +85,20 @@ public sealed class FaceDetectionTests
 
     [Theory]
     [InlineData(1)]
-    [InlineData(FaceDetection.TileSize)]
-    [InlineData(FaceDetection.TileSize + 1)]
-    [InlineData(2000)]
+    [InlineData(FaceDetection.MaxTile)]
+    [InlineData(FaceDetection.MaxTile + 1)]
+    [InlineData(2160)]
+    [InlineData(3840)]
     [InlineData(14774)]
-    public void TilesCoverTheImageAndEveryFaceLiesWholeInOne(int length)
+    public void TilesCoverTheImageAndOverlapByTheLargestFaceLeftToFind(int length)
     {
-        var starts = FaceDetection.TileStarts(length).ToList();
-        var tiles = starts.Select(start => (Start: start, End: Math.Min(length, start + FaceDetection.TileSize))).ToList();
+        var spans = FaceDetection.TileSpans(length);
 
-        Assert.Equal(0, starts[0]);
-        Assert.Equal(length, tiles[^1].End);
-        Assert.All(starts, start => Assert.InRange(start, 0, Math.Max(0, length - FaceDetection.TileSize)));
-        int face = Math.Min(length, FaceDetection.TileOverlap);
-        for (int top = 0; top + face <= length; top++)
-            Assert.Contains(tiles, tile => tile.Start <= top && top + face <= tile.End);
+        Assert.Equal(0, spans[0].Start);
+        Assert.Equal(length, spans[^1].Start + spans[^1].Length);
+        Assert.All(spans, span => Assert.InRange(span.Length, 1, FaceDetection.MaxTile));
+        for (int k = 1; k < spans.Count; k++)
+            Assert.True(spans[k - 1].Start + spans[k - 1].Length - spans[k].Start >= FaceDetection.TileOverlap);
     }
 
     private static Rect Round(Rect rect) =>
