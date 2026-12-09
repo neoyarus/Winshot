@@ -84,7 +84,7 @@ public static class AutoRedactor
         Redact(screenshot, selectionRect, captureDrawRect, redactTool, color, sourceImage, sourceImageBounds, completion, 2,
             async (image, region) =>
             {
-                var observations = await VisionOCR.PerformTextRecognitionAsync(image).ConfigureAwait(false);
+                var observations = (await TextFinder.FindAsync(image).ConfigureAwait(false)).Lines;
                 var lines = observations.Select(line => new PIIRedactionPlanner.Line(line.Text,
                     VisionOCR.MapBox(line.BoundingBox, image, region))).ToArray();
                 return PIIRedactionPlanner.Matches(lines, types).Select(match =>
@@ -99,8 +99,7 @@ public static class AutoRedactor
         AnnotationTool redactTool, Color color, BitmapSource? sourceImage, Rect sourceImageBounds,
         Action<List<Annotation>> completion) =>
         Redact(screenshot, selectionRect, captureDrawRect, redactTool, color, sourceImage, sourceImageBounds, completion, 2,
-            async (image, _) => (await VisionOCR.PerformTextRecognitionAsync(image).ConfigureAwait(false))
-                .Select(line => line.BoundingBox).ToArray());
+            async (image, _) => (await TextFinder.FindAsync(image).ConfigureAwait(false)).Boxes);
 
     public static void RedactFaces(BitmapSource screenshot, Rect selectionRect, Rect captureDrawRect,
         AnnotationTool redactTool, Color color, BitmapSource? sourceImage, Rect sourceImageBounds,

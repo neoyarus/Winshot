@@ -13,7 +13,7 @@ public sealed record InferenceDevice(string Name, int? Adapter, string Key)
 }
 
 /// <summary>The features that run models; each gets the device that runs it fastest.</summary>
-public enum InferenceWork { Faces, People, Background }
+public enum InferenceWork { Faces, People, Background, Text }
 
 /// <summary>
 /// Where Winshot's models run. A GPU is not assumed to be faster: an old discrete card can lose to the CPU, an
@@ -27,9 +27,9 @@ public static class InferenceDevices
     public static readonly InferenceDevice Cpu = new("CPU", null, "cpu");
     // A GPU must beat the CPU by this much: it costs more memory and power, and drivers can misbehave.
     internal const double GpuAdvantage = 0.9;
-    private const int TimingVersion = 2;
+    private const int TimingVersion = 3;
     private static readonly string CachePath = Path.Combine(AppPaths.DataDirectory, "inference-device.json");
-    private static readonly InferenceDevice[] preferred = [Cpu, Cpu, Cpu];
+    private static readonly InferenceDevice[] preferred = Enum.GetValues<InferenceWork>().Select(_ => Cpu).ToArray();
     private static volatile bool gpuFailed;
     private static int started;
 
@@ -128,7 +128,7 @@ public static class InferenceDevices
                 if (devices.TryGetValue(work.ToString(), out var key))
                     Volatile.Write(ref preferred[(int)work], gpus.FirstOrDefault(gpu => gpu.Key == key) ?? Cpu);
             Log.Info($"Models run on: {Summary()} ({remembered.Timings})");
-            if (For(InferenceWork.Faces).IsGpu) FaceDetection.DeviceChanged();
+            DevicesChanged();
             return;
         }
 
@@ -145,7 +145,14 @@ public static class InferenceDevices
         }
         Write(new Choice(signature, chosen, string.Join("; ", timings)));
         Log.Info($"Models run on: {Summary()} ({string.Join("; ", timings)})");
+        DevicesChanged();
+    }
+
+    /// <summary>Models prepared on the CPU before the choice are prepared again on a chosen GPU.</summary>
+    private static void DevicesChanged()
+    {
         if (For(InferenceWork.Faces).IsGpu) FaceDetection.DeviceChanged();
+        if (For(InferenceWork.Text).IsGpu) TextDetection.DeviceChanged();
     }
 
     private static string Summary() =>
@@ -155,6 +162,7 @@ public static class InferenceDevices
     {
         InferenceWork.Faces => "face search",
         InferenceWork.People => "people",
+        InferenceWork.Text => "text",
         _ => "background removal",
     };
 
@@ -178,18 +186,20 @@ public static class InferenceDevices
     }
 
     /// <summary>Milliseconds for <paramref name="work"/> on <paramref name="device"/>: a face search of a 1920×1080
-    /// image, or one run of the people or background model at its input size. Null when the model is absent.</summary>
+    /// image, or one run of the people, background or text model at its input size (for text, a screen-sized tile).
+    /// Null when the model is absent.</summary>
     internal static double? Benchmark(InferenceWork work, InferenceDevice device) => work switch
     {
         InferenceWork.Faces => FaceDetection.IsAvailable ? FaceDetection.Benchmark(device) : null,
         InferenceWork.People => TimeModel(PersonDetector.ModelPath, device, [1, 3, PersonDetector.InputSize, PersonDetector.InputSize]),
+        InferenceWork.Text => TimeModel(TextDetection.ModelPath, device, [1, 3, FaceDetection.GpuTileHeight, FaceDetection.GpuTileWidth], varyingSizes: true),
         _ => TimeModel(BackgroundRemover.ModelPath, device, [1, 3, BackgroundRemover.InputSize, BackgroundRemover.InputSize]),
     };
 
-    private static double? TimeModel(string path, InferenceDevice device, int[] shape)
+    private static double? TimeModel(string path, InferenceDevice device, int[] shape, bool varyingSizes = false)
     {
         if (!File.Exists(path)) return null;
-        using var session = CreateSession(path, device, varyingSizes: false);
+        using var session = CreateSession(path, device, varyingSizes);
         var input = new DenseTensor<float>(shape);
         var name = session.InputMetadata.Keys.First();
         return Timed(() =>
@@ -237,7 +247,7 @@ public static class InferenceDevices
 
 /// <summary>One model's session on the device its feature runs on: created again when that changes, and on the CPU
 /// after the GPU fails. Callers serialize their runs.</summary>
-internal sealed class DeviceSession(string path, InferenceWork work)
+internal sealed class DeviceSession(string path, InferenceWork work, bool varyingSizes = false)
 {
     private InferenceDevice? device;
     private InferenceSession? session;
@@ -259,7 +269,7 @@ internal sealed class DeviceSession(string path, InferenceWork work)
         if (session != null && device == target) return session;
         session?.Dispose();
         session = null;
-        session = InferenceDevices.CreateSession(path, target, varyingSizes: false);
+        session = InferenceDevices.CreateSession(path, target, varyingSizes);
         device = target;
         return session;
     }

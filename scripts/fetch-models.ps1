@@ -30,6 +30,13 @@ $catalog = @(
         Name = 'YuNet-N'; File = 'yunet_n_dynamic.onnx'; Algorithm = 'SHA256'
         Hash = '104EE26C71D5C270CE79A6B3DCED91C91013260D29A6BF18F9296C5B8C4C2B12'
         Uri = 'https://raw.githubusercontent.com/ShiqiYu/libfacedetection.train/dca340aa082c71081a68d17db8e58b33a58a914b/onnx/yunet_n_dynamic.onnx'
+    },
+    @{
+        # Auto-Redact All Text: PaddleOCR's PP-OCRv5 mobile text detector, as converted to ONNX by RapidOCR. The
+        # file's SHA-256 at RapidOCR's pinned v3.4.0 model release.
+        Name = 'PP-OCRv5 mobile detector'; File = 'ppocr_v5_mobile_det.onnx'; Algorithm = 'SHA256'
+        Hash = '4D97C44A20D30A81AAD087D6A396B08F786C4635742AFC391F6621F5C6AE78AE'
+        Uri = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.4.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_mobile_det.onnx'
     }
 )
 

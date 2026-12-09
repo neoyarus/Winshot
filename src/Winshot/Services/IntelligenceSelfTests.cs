@@ -133,6 +133,69 @@ internal static class IntelligenceSelfTests
         return $"No faces in a plain window ({watch.ElapsedMilliseconds} ms including model load)";
     }
 
+    [SelfTestCheck("intelligence.text")]
+    public static string TextDetectionCheck(string outDir)
+    {
+        if (!TextDetection.IsAvailable) return "Skipped (PP-OCRv5 text detector absent)";
+        // Text Windows OCR tends to miss: a short label, a lone digit, and light text on a coloured button.
+        var items = new (string Text, Point At, Color Foreground, double Size)[]
+        {
+            ("Winshot finds this sentence", new Point(24, 28), Colors.Black, 20),
+            ("EN", new Point(24, 92), Colors.DimGray, 13),
+            ("3", new Point(120, 92), Colors.Black, 13),
+            ("GET STARTED", new Point(340, 96), Colors.White, 14),
+        };
+        var image = BitmapUtil.Render(new Size(640, 200), 1, dc =>
+        {
+            dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, 640, 200));
+            dc.DrawRoundedRectangle(Brushes.DodgerBlue, null, new Rect(320, 84, 150, 40), 6, 6);
+            foreach (var (text, at, foreground, size) in items) dc.DrawText(UIFonts.Text(text, size, foreground), at);
+        });
+        SelfTest.SavePng(image, Path.Combine(outDir, "text-input.png"));
+        var watch = Stopwatch.StartNew();
+        var boxes = TextDetection.DetectTextAsync(image).GetAwaiter().GetResult() ??
+            throw new InvalidOperationException("The text detector produced no result.");
+        long elapsed = watch.ElapsedMilliseconds;
+        foreach (var (text, at, foreground, size) in items)
+        {
+            var label = UIFonts.Text(text, size, foreground);
+            var center = new Point(at.X + label.Width / 2, at.Y + label.Height / 2);
+            if (!boxes.Any(box => box.Contains(center)))
+                throw new InvalidOperationException($"No text box covers \"{text}\".");
+        }
+        var blank = BitmapUtil.Render(new Size(320, 200), 1, dc =>
+            dc.DrawRectangle(new LinearGradientBrush(Colors.WhiteSmoke, Colors.SteelBlue, 90), null, new Rect(0, 0, 320, 200)));
+        var none = TextDetection.DetectTextAsync(blank).GetAwaiter().GetResult();
+        if (none is not { Count: 0 }) throw new InvalidOperationException($"Found {none?.Count} text boxes in a blank gradient.");
+
+        // All Text keeps only what Windows OCR confirms: labels yes, icons (alone or beside a label) no.
+        var ring = new Pen(Brushes.DimGray, 3);
+        var labels = new (string Text, Point At)[] { ("Settings", new Point(76, 38)), ("Order 4815 shipped", new Point(76, 108)) };
+        var icons = new Point[] { new(42, 50), new(360, 50) };
+        var ui = BitmapUtil.Render(new Size(480, 160), 1, dc =>
+        {
+            dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, 480, 160));
+            foreach (var center in icons)
+            {
+                dc.DrawEllipse(null, ring, center, 10, 10);
+                dc.DrawEllipse(Brushes.DimGray, null, center, 3, 3);
+            }
+            foreach (var (text, at) in labels) dc.DrawText(UIFonts.Text(text, 18, Colors.Black), at);
+        });
+        SelfTest.SavePng(ui, Path.Combine(outDir, "text-icons-input.png"));
+        var found = TextFinder.FindAsync(ui).GetAwaiter().GetResult().Boxes;
+        foreach (var (text, at) in labels)
+        {
+            var label = UIFonts.Text(text, 18, Colors.Black);
+            if (!found.Any(box => box.Contains(new Point(at.X + label.Width / 2, at.Y + label.Height / 2))))
+                throw new InvalidOperationException($"All Text did not cover \"{text}\".");
+        }
+        if (icons.FirstOrDefault(icon => found.Any(box => box.Contains(icon))) is { X: > 0 } covered)
+            throw new InvalidOperationException($"All Text covered the icon at {covered}.");
+        return $"{boxes.Count} text box(es) covering all {items.Length} labels ({elapsed} ms including model load); none in a blank image; " +
+               $"All Text covered {labels.Length} labels and no icons";
+    }
+
     /// <summary>Times each feature's models on the CPU and on each GPU, as Winshot does once to choose where each
     /// runs. <c>Winshot.exe --selftest &lt;dir&gt; intelligence.devices</c> shows the numbers on any PC.</summary>
     [SelfTestCheck("intelligence.devices")]

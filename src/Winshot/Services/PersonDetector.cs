@@ -28,11 +28,42 @@ public static class PersonDetector
     public static async Task<IReadOnlyList<Rect>> DetectPeopleAsync(BitmapSource image,
         CancellationToken cancellationToken = default)
     {
-        if (!IsAvailable || image.PixelWidth < 1 || image.PixelHeight < 1) return [];
+        if (image.PixelWidth < 1 || image.PixelHeight < 1) return [];
         if (!image.IsFrozen) image = (BitmapSource)image.GetCurrentValueAsFrozen();
-        await InferenceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try { return await Task.Run(() => Detect(image, cancellationToken), cancellationToken).ConfigureAwait(false); }
-        finally { InferenceGate.Release(); }
+        IReadOnlyList<Rect> people = [];
+        if (IsAvailable)
+        {
+            await InferenceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try { people = await Task.Run(() => Detect(image, cancellationToken), cancellationToken).ConfigureAwait(false); }
+            finally { InferenceGate.Release(); }
+        }
+        if (!FaceDetection.IsAvailable) return people;
+        var faces = await FaceDetection.DetectFacesAsync(image, cancellationToken).ConfigureAwait(false);
+        return WithFaces(people, faces, image.PixelWidth, image.PixelHeight);
+    }
+
+    /// <summary>
+    /// <paramref name="people"/> plus the head and shoulders of each face outside them. YOLOX sees the whole image at
+    /// 640 pixels, where avatars and people in small photos are too small for it, but the face search looks closer.
+    /// </summary>
+    internal static IReadOnlyList<Rect> WithFaces(IReadOnlyList<Rect> people, IReadOnlyList<Rect> faces, int imageWidth, int imageHeight)
+    {
+        var result = people.ToList();
+        var image = new Rect(0, 0, imageWidth, imageHeight);
+        foreach (var face in faces)
+        {
+            if (face.IsEmpty || people.Any(person => Covered(face, person) >= 0.6)) continue;
+            // A face is about a third of the shoulders' width; the shoulders end about two face heights below it.
+            var person = Rect.Intersect(new Rect(face.X - face.Width, face.Y - 0.5 * face.Height, 3 * face.Width, 3.5 * face.Height), image);
+            if (!person.IsEmpty) result.Add(person);
+        }
+        return result;
+    }
+
+    private static double Covered(Rect inner, Rect outer)
+    {
+        var shared = Rect.Intersect(inner, outer);
+        return shared.IsEmpty ? 0 : shared.Width * shared.Height / (inner.Width * inner.Height);
     }
 
     private static IReadOnlyList<Rect> Detect(BitmapSource image, CancellationToken token)

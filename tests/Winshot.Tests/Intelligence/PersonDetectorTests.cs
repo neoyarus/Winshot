@@ -89,4 +89,31 @@ public sealed class PersonDetectorTests
 
     private static Rect Round(Rect rect) =>
         new(Math.Round(rect.X), Math.Round(rect.Y), Math.Round(rect.Width), Math.Round(rect.Height));
+
+    [Fact]
+    public void AFaceOutsideEveryPersonAddsItsHeadAndShoulders()
+    {
+        // An avatar YOLOX missed: its face, 30×32 at (878, 228).
+        var people = PersonDetector.WithFaces([], [new Rect(878, 228, 30, 32)], 1920, 1080);
+
+        Assert.Equal(new Rect(848, 212, 90, 112), Assert.Single(people));
+    }
+
+    [Fact]
+    public void AFaceInsideAPersonAddsNothing()
+    {
+        var person = new Rect(1245, 268, 170, 474);
+
+        var people = PersonDetector.WithFaces([person], [new Rect(1299, 279, 42, 52)], 1920, 1080);
+
+        Assert.Equal([person], people);
+    }
+
+    [Fact]
+    public void AHeadAndShouldersBoxStaysInsideTheImage()
+    {
+        var people = PersonDetector.WithFaces([], [new Rect(4, 2, 20, 20)], 200, 50);
+
+        Assert.Equal(new Rect(0, 0, 44, 50), Assert.Single(people));
+    }
 }
