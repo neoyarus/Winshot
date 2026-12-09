@@ -84,7 +84,7 @@ public static class AutoRedactor
         Redact(screenshot, selectionRect, captureDrawRect, redactTool, color, sourceImage, sourceImageBounds, completion, 2,
             async (image, region) =>
             {
-                var observations = (await TextFinder.FindAsync(image).ConfigureAwait(false)).Lines;
+                var observations = (await TextFinder.FindAsync(image, complete: true).ConfigureAwait(false)).Lines;
                 var lines = observations.Select(line => new PIIRedactionPlanner.Line(line.Text,
                     VisionOCR.MapBox(line.BoundingBox, image, region))).ToArray();
                 return PIIRedactionPlanner.Matches(lines, types).Select(match =>

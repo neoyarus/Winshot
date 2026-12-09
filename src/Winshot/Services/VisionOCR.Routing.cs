@@ -26,13 +26,8 @@ public static partial class VisionOCR
         if (!cgImage.IsFrozen) cgImage = (BitmapSource)cgImage.GetCurrentValueAsFrozen();
         var image = cgImage;
         var codes = Task.Run(() => DetectQRCodes(image), cancellationToken);
-        IReadOnlyList<OCRTextObservation> lines;
-        try { lines = await PerformTextRecognitionAsync(image, cancellationToken: cancellationToken).ConfigureAwait(false); }
-        catch (Exception error) when (!cancellationToken.IsCancellationRequested)
-        {
-            Log.Debug($"OCR failed: {error.GetType().Name}");
-            lines = [];
-        }
+        // Windows OCR plus the text it dropped, in reading order (TextFinder falls back to OCR alone).
+        var lines = (await TextFinder.FindAsync(image, complete: true, cancellationToken).ConfigureAwait(false)).Lines;
         return new OCRScanResult(string.Join("\n", lines.Select(line => line.Text)), await codes.ConfigureAwait(false));
     }
 }

@@ -37,7 +37,7 @@ public static class TranslateOverlay
         var (image, region) = crop;
         if (image == null) { Dispatch(() => onError(L("Failed to process image"))); return; }
         IReadOnlyList<OCRTextObservation> lines;
-        try { lines = await VisionOCR.PerformTextRecognitionAsync(image).ConfigureAwait(false); }
+        try { lines = (await TextFinder.FindAsync(image, complete: true).ConfigureAwait(false)).Lines; }
         catch (Exception error) { Dispatch(() => onError(LF("OCR failed: %@", error.Message))); return; }
         var blocks = lines.Where(line => !line.BoundingBox.IsEmpty && !string.IsNullOrWhiteSpace(line.Text)).ToArray();
         if (blocks.Length == 0) { Dispatch(() => onError(L("No text found in selection."))); return; }
