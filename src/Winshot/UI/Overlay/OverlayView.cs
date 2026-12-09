@@ -194,6 +194,7 @@ public partial class OverlayView : Canvas, TextEditingCanvas
         AutoQuickSaveMode = AutoScrollCaptureMode = AutoConfirmMode = false;
         AutoTranslateOverlayLang = null;
         IsRecording = TranslateEnabled = IsTranslating = IsRecognizingText = false;
+        runningWork.Clear();
         SessionRecordingFPS = SessionRecordingDelay = null;
         SessionRecordingOnStop = null;
         SessionHideRecordingHUD = null;

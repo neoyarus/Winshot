@@ -19,6 +19,7 @@ public partial class OverlayView
     private bool isRecording;
     private bool isRecognizingText;
     private bool isTranslating;
+    private readonly HashSet<object> runningWork = [];
     private Rect optionsRowRect;
     private Rect resolutionBoxRect;
     private FrameworkElement? lastToolbarAnchor;
@@ -79,6 +80,25 @@ public partial class OverlayView
             DrawStatus();
         }
     }
+
+    /// <summary>Shows the activity indicator over the selection until <see cref="EndWork"/> gets the returned token,
+    /// so a model that takes a moment on the CPU doesn't look like an ignored click.</summary>
+    public object BeginWork()
+    {
+        var token = new object();
+        runningWork.Add(token);
+        DrawStatus();
+        return token;
+    }
+
+    /// <summary>Ends work begun with <see cref="BeginWork"/>; nothing happens when the overlay was reset since.</summary>
+    public void EndWork(object token)
+    {
+        if (runningWork.Remove(token))
+            DrawStatus();
+    }
+
+    internal bool IsWorking => runningWork.Count > 0;
 
     private void InitializeToolbar()
     {
@@ -517,36 +537,65 @@ public partial class OverlayView
         }
     }
 
-    private sealed class OverlayRecognitionSpinner : FrameworkElement
+    /// <summary>macshot's activity indicator: a 32 pt spinner on a dark rounded 56 pt square, readable over any
+    /// screenshot.</summary>
+    private sealed class OverlayRecognitionSpinner : Border
     {
-        private readonly RotateTransform rotation = new(0, 10, 10);
-        private static readonly Pen[] Segments = Enumerable.Range(0, 12)
-            .Select(index => MakePen(Colors.White.WithAlpha(.15 + .85 * index / 11), 1.6)).ToArray();
+        public const double Side = 56;
+        private static readonly Brush Fill = Frozen(new SolidColorBrush(Color.FromArgb(217, 26, 26, 26)));
 
         public OverlayRecognitionSpinner()
         {
-            Width = Height = 20;
+            Width = Height = Side;
+            CornerRadius = new CornerRadius(12);
+            Background = Fill;
+            Padding = new Thickness(12);
             Visibility = Visibility.Collapsed;
             IsHitTestVisible = false;
-            RenderTransform = rotation;
+            var spokes = new Spokes();
+            Child = spokes;
             IsVisibleChanged += (_, _) =>
             {
                 var animation = IsVisible ? new System.Windows.Media.Animation.DoubleAnimation(0, 360, TimeSpan.FromSeconds(.8))
                 {
                     RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever
                 } : null;
-                rotation.BeginAnimation(RotateTransform.AngleProperty, animation);
+                spokes.Rotation.BeginAnimation(RotateTransform.AngleProperty, animation);
             };
         }
 
-        protected override void OnRender(DrawingContext context)
+        private static T Frozen<T>(T freezable) where T : Freezable
         {
-            for (int i = 0; i < Segments.Length; i++)
+            freezable.Freeze();
+            return freezable;
+        }
+
+        private sealed class Spokes : FrameworkElement
+        {
+            private const double Size = 32;
+            private static readonly Pen[] Segments = Enumerable.Range(0, 12)
+                .Select(index => Frozen(new Pen(Colors.White.WithAlpha(.15 + .85 * index / 11).ToBrush(), 2.8)
+                {
+                    StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round,
+                })).ToArray();
+            public readonly RotateTransform Rotation = new(0, Size / 2, Size / 2);
+
+            public Spokes()
             {
-                double angle = i * Math.Tau / Segments.Length;
-                var unit = new Vector(Math.Cos(angle), Math.Sin(angle));
-                var center = new Point(10, 10);
-                context.DrawLine(Segments[i], center + unit * 5, center + unit * 9);
+                Width = Height = Size;
+                IsHitTestVisible = false;
+                RenderTransform = Rotation;
+            }
+
+            protected override void OnRender(DrawingContext context)
+            {
+                var center = new Point(Size / 2, Size / 2);
+                for (int i = 0; i < Segments.Length; i++)
+                {
+                    double angle = i * Math.Tau / Segments.Length;
+                    var unit = new Vector(Math.Cos(angle), Math.Sin(angle));
+                    context.DrawLine(Segments[i], center + unit * 8, center + unit * 13.5);
+                }
             }
         }
     }

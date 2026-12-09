@@ -439,16 +439,22 @@ public partial class OverlayView
         var tool = CurrentTool is AnnotationTool.Pixelate or AnnotationTool.Blur ? CurrentTool : AnnotationTool.Pixelate;
         var source = CompositedImage();
         int generation = ++intelligenceGeneration;
+        var work = BeginWork();
         _ = Task.Run(() =>
         {
             try
             {
                 redact(image, selection, drawRect, tool, color, source, drawRect, items =>
-                    Dispatcher.InvokeAsync(() => CommitIntelligenceBatch(generation, items, translation: false)));
+                    Dispatcher.InvokeAsync(() =>
+                    {
+                        EndWork(work);
+                        CommitIntelligenceBatch(generation, items, translation: false);
+                    }));
             }
             catch (Exception ex)
             {
                 Log.Warn(ex.Message);
+                Dispatcher.InvokeAsync(() => EndWork(work));
             }
         });
     }

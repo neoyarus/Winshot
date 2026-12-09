@@ -360,15 +360,20 @@ public partial class OverlayView
             dc.DrawText(text, new Point(rect.Left + 12, rect.Top + 6));
         }
 
-        if (IsRecognizingText || IsTranslating)
+        if (IsRecognizingText || IsTranslating || IsWorking)
             recognitionSpinner.Visibility = Visibility.Visible;
         else
             recognitionSpinner.Visibility = Visibility.Collapsed;
-        if (HasArea(SelectionRect))
+        // Centered on the selection, or on the view when the selection is smaller than the indicator (as in macshot).
+        // The editor's chrome sits in the window around the scrolling image, so there it centers in that window.
+        const double side = OverlayRecognitionSpinner.Side;
+        var area = IsEditorMode && ChromeParentView is { } parent ? new Rect(parent.RenderSize)
+            : SelectionRect.Width >= side && SelectionRect.Height >= side ? SelectionRect : Bounds;
+        if (HasArea(area))
         {
-            var center = Center(SelectionRect);
-            Canvas.SetLeft(recognitionSpinner, center.X - 10);
-            Canvas.SetTop(recognitionSpinner, center.Y - 10);
+            var center = Center(area);
+            Canvas.SetLeft(recognitionSpinner, Math.Round(center.X - side / 2));
+            Canvas.SetTop(recognitionSpinner, Math.Round(center.Y - side / 2));
         }
     }
 }

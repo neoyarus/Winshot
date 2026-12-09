@@ -214,6 +214,7 @@ Winshot keeps macshot's UI, UX and feature set. Every difference is deliberate a
 
 - Shortcuts: each action can have up to four global shortcuts (Settings → Shortcuts adds +, × and reset controls), and Capture Area also defaults to PrtScn and Win+Shift+S, the keys Windows users already press for screenshots. Shortcuts that Windows or another app already uses are taken over while Winshot runs.
 - Winshot launches at login by default, so its capture shortcuts work after every sign-in.
+- Auto-Redact and Remove Background show macshot's OCR activity indicator while they run: without a fast GPU, the bundled models can take a second or more, where Apple's are near-instant.
 - Settings → General → Run as administrator (administrator accounts only): a small helper, installed with one UAC prompt, makes shortcuts, the keystroke and click overlays, Studio's click effects and scroll capture work while an app running as administrator is in front. Winshot itself keeps running with normal rights.
 
 ---

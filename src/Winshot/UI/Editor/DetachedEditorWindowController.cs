@@ -563,14 +563,18 @@ public class DetachedEditorWindowController : OverlayViewDelegate
     public async void OverlayViewDidRequestRemoveBackground()
     {
         if (view.CaptureSelectedRegion() is not { } image) return;
+        var work = view.BeginWork();
         try
         {
-            if (await BackgroundRemover.RemoveBackgroundAsync(image) is not { } output) return;
+            var output = await BackgroundRemover.RemoveBackgroundAsync(image);
+            view.EndWork(work);
+            if (output == null) return;
             ImageEncoder.CopyToClipboard(output);
             PlayCopySound();
             AppController.Shared.ShowFloatingThumbnail(output);
         }
         catch (Exception ex) { Log.Error("Editor background removal failed", ex); }
+        finally { view.EndWork(work); }
     }
 
     public async void OverlayViewDidRequestAddCapture()

@@ -1,5 +1,6 @@
 namespace Winshot.Tests.Overlay;
 
+[Collection("Overlay")]
 public sealed class OverlayTeardownTests
 {
     [Fact]

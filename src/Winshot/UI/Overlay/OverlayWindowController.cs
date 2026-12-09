@@ -433,15 +433,24 @@ public sealed class OverlayWindowController : OverlayViewDelegate
             if (!effects.IsIdentity || useBeautify || action == OutputAction.RemoveBackground)
             {
                 var source = image;
-                image = await Task.Run(async () =>
+                var work = action == OutputAction.RemoveBackground ? OverlayView.BeginWork() : null;
+                try
                 {
-                    var edited = !effects.IsIdentity ? ImageEffects.Apply(source, effects) : source;
-                    if (useBeautify)
-                        edited = BeautifyRenderer.Render(edited, beautify);
-                    if (action == OutputAction.RemoveBackground)
-                        edited = await BackgroundRemover.RemoveBackgroundAsync(edited);
-                    return edited;
-                });
+                    image = await Task.Run(async () =>
+                    {
+                        var edited = !effects.IsIdentity ? ImageEffects.Apply(source, effects) : source;
+                        if (useBeautify)
+                            edited = BeautifyRenderer.Render(edited, beautify);
+                        if (action == OutputAction.RemoveBackground)
+                            edited = await BackgroundRemover.RemoveBackgroundAsync(edited);
+                        return edited;
+                    });
+                }
+                finally
+                {
+                    if (work != null)
+                        OverlayView.EndWork(work);
+                }
             }
 
             if (generation != sessionGeneration)
