@@ -99,4 +99,58 @@ public sealed class OcrAndTranslationTests
         var result = await TranslationService.TranslateBatchAsync(["   ", "\tHello & goodbye "], "fr", session: session);
         Assert.Equal(new[] { "   ", "Bonjour et au revoir" }, result);
     }
+
+    private static string Reply(params string[] segments) =>
+        "[[" + string.Join(",", segments.Select(s => $"[{System.Text.Json.JsonSerializer.Serialize(s)},\"x\"]")) + "],null,\"en\"]";
+
+    [Fact]
+    public async Task GoogleTranslationSendsTheLinesInOneRequestAndSplitsThemBack()
+    {
+        var asked = new List<string>();
+        using var session = new HttpClient(new LocalHttpFixture((request, _, _) =>
+        {
+            asked.Add(System.Web.HttpUtility.ParseQueryString(request.RequestUri!.Query)["q"]!);
+            return Task.FromResult(LocalHttpFixture.Reply(HttpStatusCode.OK, Reply("Hola\n", "Buenos días\n", "¿Cómo estás?")));
+        }));
+
+        var result = await TranslationService.TranslateBatchAsync(["Hello", "", "Good morning", "How are you"], "es", session: session);
+
+        Assert.Equal(["Hello\nGood morning\nHow are you"], asked);
+        Assert.Equal(new[] { "Hola", "", "Buenos días", "¿Cómo estás?" }, result);
+    }
+
+    [Fact]
+    public async Task GoogleTranslationGoesLineByLineWhenTheLinesDontComeBackApart()
+    {
+        using var session = new HttpClient(new LocalHttpFixture((request, _, _) =>
+        {
+            var q = System.Web.HttpUtility.ParseQueryString(request.RequestUri!.Query)["q"]!;
+            var reply = q.Contains('\n') ? Reply("Hola, buenos días") : Reply(q == "Hello" ? "Hola" : "Buenos días");
+            return Task.FromResult(LocalHttpFixture.Reply(HttpStatusCode.OK, reply));
+        }));
+
+        var result = await TranslationService.TranslateBatchAsync(["Hello", "Good morning"], "es", session: session);
+
+        Assert.Equal(new[] { "Hola", "Buenos días" }, result);
+    }
+
+    [Fact]
+    public async Task GoogleTranslationWaitsAndRetriesWhenRateLimited()
+    {
+        int requests = 0;
+        var delay = TranslationService.RetryDelay;
+        TranslationService.RetryDelay = TimeSpan.Zero;
+        try
+        {
+            using var session = new HttpClient(new LocalHttpFixture((_, _, _) => Task.FromResult(++requests == 1
+                ? LocalHttpFixture.Reply(HttpStatusCode.TooManyRequests)
+                : LocalHttpFixture.Reply(HttpStatusCode.OK, Reply("Hola")))));
+
+            var result = await TranslationService.TranslateBatchAsync(["Hello"], "es", session: session);
+
+            Assert.Equal(new[] { "Hola" }, result);
+            Assert.Equal(2, requests);
+        }
+        finally { TranslationService.RetryDelay = delay; }
+    }
 }
