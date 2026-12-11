@@ -13,6 +13,7 @@ public sealed partial class AppController
 {
     private const string AutomaticChecksKey = "SUEnableAutomaticChecks";
     private const string LastUpdateCheckKey = "SULastCheckTime";
+    private const string SkippedVersionKey = "SUSkippedVersion";
     private const string ReleaseApi = "https://api.github.com/repos/neoyarus/Winshot/releases";
     private static readonly TimeSpan UpdateCheckInterval = TimeSpan.FromDays(1);
     private static readonly HttpClient UpdateClient = new()
@@ -32,7 +33,8 @@ public sealed partial class AppController
         [property: JsonPropertyName("prerelease")] bool Prerelease,
         [property: JsonPropertyName("draft")] bool Draft,
         [property: JsonPropertyName("published_at")] DateTimeOffset? PublishedAt,
-        [property: JsonPropertyName("assets")] List<ReleaseAsset>? Assets = null);
+        [property: JsonPropertyName("assets")] List<ReleaseAsset>? Assets = null,
+        [property: JsonPropertyName("body")] string? Notes = null);
 
     internal sealed record ReleaseAsset(
         [property: JsonPropertyName("name")] string Name,
@@ -69,7 +71,7 @@ public sealed partial class AppController
         {
             Release? release = await FindReleaseAsync(Defaults.Bool("betaUpdatesEnabled"));
             if (_quitRequested || !_showUpdateCheckOutcome && !Defaults.Bool(AutomaticChecksKey, true)) return;
-            if (release is not null && CompareReleaseVersions(release.Tag, AppInfo.Version) > 0)
+            if (release is not null && ShouldOffer(release.Tag, AppInfo.Version, Defaults.String(SkippedVersionKey, ""), _showUpdateCheckOutcome))
             {
                 OfferUpdate(release);
             }
@@ -102,17 +104,14 @@ public sealed partial class AppController
         string version = release.Tag.TrimStart('v', 'V');
         var (installer, signature) = SignedInstaller(release);
         bool installable = installer is not null && signature is not null;
-        var alert = new Alert
+        switch (UpdateAlertController.Run(version, AppInfo.Version, release.Notes, installable))
         {
-            AlertStyle = Alert.Style.Informational,
-            MessageText = L("A new version of macshot is available!"),
-            InformativeText = installable
-                ? LF("macshot %@ is now available — you have %@. Would you like to install it now?", version, AppInfo.Version)
-                : LF("macshot %@ is now available — you have %@. Would you like to download it now?", version, AppInfo.Version),
-        };
-        alert.AddButton(installable ? L("Install Update") : L("Download"));
-        alert.AddButton(L("Later"));
-        if (alert.RunModal() != 0) return;
+            case UpdateAlertChoice.Skip:
+                Defaults.Set(SkippedVersionKey, version);
+                return;
+            case UpdateAlertChoice.RemindLater:
+                return;
+        }
         if (!installable)
         {
             Shell.Open(release.Url);
@@ -329,6 +328,14 @@ public sealed partial class AppController
         core = new Version();
         return false;
     }
+
+    /// <summary>
+    /// Whether a check offers <paramref name="release"/>: when it's newer than this copy, and, for a scheduled check,
+    /// isn't the version the person chose to skip. Checking by hand shows a skipped version again, as Sparkle does.
+    /// </summary>
+    internal static bool ShouldOffer(string release, string installed, string skipped, bool checkedByHand) =>
+        CompareReleaseVersions(release, installed) > 0 &&
+        (checkedByHand || skipped.Length == 0 || CompareReleaseVersions(release, skipped) != 0);
 
     internal static int CompareReleaseVersions(string left, string right)
     {

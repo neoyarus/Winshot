@@ -87,6 +87,16 @@ public class UpdaterTests
     public void ReleaseVersionsCompareLikeSemver(string release, string installed, int expected) =>
         Assert.Equal(expected, Math.Sign(AppController.CompareReleaseVersions(release, installed)));
 
+    [Theory]
+    [InlineData("v1.0.12", "1.0.11", "", false, true)]
+    [InlineData("v1.0.12", "1.0.11", "1.0.12", false, false)]   // skipped
+    [InlineData("v1.0.12", "1.0.11", "1.0.12", true, true)]     // checking by hand shows it again
+    [InlineData("v1.0.13", "1.0.11", "1.0.12", false, true)]    // a newer version than the skipped one
+    [InlineData("v1.0.11", "1.0.11", "", true, false)]
+    public void ASkippedVersionIsOfferedOnlyWhenCheckingByHand(string release, string installed, string skipped,
+        bool checkedByHand, bool offered) =>
+        Assert.Equal(offered, AppController.ShouldOffer(release, installed, skipped, checkedByHand));
+
     [Fact]
     public void UpdateInstallerShowsProgressLogsAndRelaunches()
     {

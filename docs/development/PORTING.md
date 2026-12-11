@@ -191,7 +191,7 @@ tests in `tests/Winshot.Tests/<Area>/` (port the matching `reference/macshot/mac
 | SMAppService login item | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value |
 | macshot:// URL scheme | `winshot://` (installer registers it; arguments arrive in `AppController.HandleExternalCommand`) |
 | `.macshot` project files | `.winshot` (single-file container, lenient decoding, same logical fields as `MacshotProjectArchive`) |
-| Sparkle | GitHub Releases check; signed component updates (`UpdateComponents`, `Winshot-Apply.exe`), the signed installer before 1.0.6 or as fallback |
+| Sparkle | GitHub Releases check; Sparkle's update window (`UpdateAlertController`: release notes from the release's Markdown, Skip This Version, Remind Me Later, Install Update); signed component updates (`UpdateComponents`, `Winshot-Apply.exe`), the signed installer before 1.0.6 or as fallback |
 | NSSound / capture sound | bundled short WAV played via `System.Media.SoundPlayer` / `MediaPlayer`, never blocking |
 | Keychain (upload secrets) | DPAPI (`ProtectedData`, CurrentUser) stored in `Defaults` as base64 |
 

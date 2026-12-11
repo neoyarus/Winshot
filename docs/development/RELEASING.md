@@ -25,6 +25,12 @@ It then:
 Installed copies check `api.github.com/repos/neoyarus/Winshot/releases` once a day (Settings → General → "Check for
 updates automatically"). Pre-releases are offered only with "Check for beta updates" on.
 
+The update window shows the release's notes (the `-NotesFile` Markdown), so write them for people deciding whether
+to update, in macshot's shape: `### New`, `### Improved` and `### Fixed` sections of `- ` items, each led by a
+**bold** phrase where that helps. The window reads headings, list items, paragraphs, `**bold**`, `*italic*`,
+`` `code` `` and http(s) links; anything else shows as written. Skip This Version hides that version from the daily
+check; Check for Updates still offers it.
+
 ## Component updates
 
 The app is split into parts:
