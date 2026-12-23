@@ -35,7 +35,10 @@ public sealed partial class AppController
         SyncLaunchAtLogin();
         ElevatedHelper.StartIfEnabled();
         VideoMemoryTrim.Busy = () => _captureCancellation is not null || IsRecordingActive || _recordingStartPending ||
-                                     _scrollCaptureController is not null;
+                                     _scrollCaptureController is not null ||
+                                     // The editor's Add Capture shows overlays of its own.
+                                     Application.Current.Windows.OfType<OverlayWindow>().Any(overlay => overlay.IsVisible);
+        VideoMemoryTrim.WatchWindows();
         PrewarmCapturePath();
         ScheduleOverlayWarmup();
         ScheduleInferenceDeviceChoice();

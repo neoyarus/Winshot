@@ -81,8 +81,11 @@ public static class InferenceDevices
     public static InferenceSession CreateSession(string path, InferenceDevice device, bool varyingSizes)
     {
         using var options = new SessionOptions();
-        if (device.Adapter is int adapter)
+        if (device.IsGpu)
         {
+            // Adding or removing a GPU can renumber the others since this one was chosen.
+            int adapter = Gpus().FirstOrDefault(gpu => gpu.Key == device.Key)?.Adapter
+                ?? throw new InvalidOperationException("The GPU is no longer there.");
             // DirectML needs these: it plans memory itself and runs one operator at a time.
             options.EnableMemoryPattern = false;
             options.ExecutionMode = ExecutionMode.ORT_SEQUENTIAL;
@@ -95,44 +98,53 @@ public static class InferenceDevices
         return new InferenceSession(path, options);
     }
 
-    /// <summary>Unloads every model held on a GPU, which keeps its weights and working memory in video memory while
-    /// loaded (about 3 GB for all four after a 4K screenshot on an RX 9070 XT). With <paramref name="ifIdle"/>, only
-    /// models still unused for <see cref="GpuIdleRelease"/> when their turn comes. True when any was unloaded.</summary>
-    public static async Task<bool> ReleaseGpuModelsAsync(bool ifIdle = false)
+    /// <summary>Unloads every model. A loaded model keeps its weights and working memory: about 3 GB of video memory
+    /// for all four after a 4K screenshot on an RX 9070 XT. With <paramref name="ifIdle"/>, only
+    /// models still unused for <see cref="IdleRelease"/> when their turn comes. True when any was unloaded.</summary>
+    public static async Task<bool> ReleaseModelsAsync(bool ifIdle = false)
     {
-        var released = await Task.WhenAll(FaceDetection.ReleaseGpuAsync(ifIdle), TextDetection.ReleaseGpuAsync(ifIdle),
-            PersonDetector.ReleaseGpuAsync(ifIdle), BackgroundRemover.ReleaseGpuAsync(ifIdle)).ConfigureAwait(false);
+        var released = await Task.WhenAll(FaceDetection.ReleaseAsync(ifIdle), TextDetection.ReleaseAsync(ifIdle),
+            PersonDetector.ReleaseAsync(ifIdle), BackgroundRemover.ReleaseAsync(ifIdle)).ConfigureAwait(false);
         return released.Any(any => any);
     }
 
-    /// <summary>How long models on a GPU stay loaded unused. Loading them again takes about a second each, the same as
+    /// <summary>How long models stay loaded unused. Loading them again takes about a second each, the same as
     /// the first use after Winshot starts, and the censor tool loads the face and text models as its options appear.</summary>
-    internal static readonly TimeSpan GpuIdleRelease = TimeSpan.FromSeconds(60);
+    internal static readonly TimeSpan IdleRelease = TimeSpan.FromSeconds(60);
     private static readonly Timer idleRelease = new(_ => _ = ReleaseIdleModelsAsync());
     private static long lastUse;
 
-    /// <summary>Notes that a model is being used or was just used; see <see cref="GpuIdleRelease"/>.</summary>
+    /// <summary>Notes that a model is being used or was just used; see <see cref="IdleRelease"/>.</summary>
     internal static void ModelsUsed()
     {
         Volatile.Write(ref lastUse, Stopwatch.GetTimestamp());
-        idleRelease.Change(GpuIdleRelease, Timeout.InfiniteTimeSpan);
+        idleRelease.Change(IdleRelease, Timeout.InfiniteTimeSpan);
     }
 
-    /// <summary>Whether no model has been used for <see cref="GpuIdleRelease"/>.</summary>
-    internal static bool ModelsIdle => Stopwatch.GetElapsedTime(Volatile.Read(ref lastUse)) >= GpuIdleRelease;
+    /// <summary>Whether no model has been used for <see cref="IdleRelease"/>.</summary>
+    internal static bool ModelsIdle => Stopwatch.GetElapsedTime(Volatile.Read(ref lastUse)) >= IdleRelease;
 
     private static async Task ReleaseIdleModelsAsync()
     {
         var idle = Stopwatch.GetElapsedTime(Volatile.Read(ref lastUse));
-        if (idle < GpuIdleRelease)
+        if (idle < IdleRelease)
         {
-            idleRelease.Change(GpuIdleRelease - idle, Timeout.InfiniteTimeSpan);
+            idleRelease.Change(IdleRelease - idle, Timeout.InfiniteTimeSpan);
             return;
         }
         try
         {
-            if (await ReleaseGpuModelsAsync(ifIdle: true).ConfigureAwait(false))
-                Log.Info($"Unloaded the models from the GPU after {GpuIdleRelease.TotalSeconds:0} s unused");
+            // The censor tool's options may be open, waiting for a click.
+            if (Application.Current?.Dispatcher is { } dispatcher &&
+                await dispatcher.InvokeAsync(() => VideoMemoryTrim.Busy?.Invoke() == true))
+            {
+                idleRelease.Change(IdleRelease, Timeout.InfiniteTimeSpan);
+                return;
+            }
+            if (!await ReleaseModelsAsync(ifIdle: true).ConfigureAwait(false)) return;
+            Log.Info($"Unloaded the models after {IdleRelease.TotalSeconds:0} s unused");
+            // Their input tensors are managed arrays of up to hundreds of MB.
+            VideoMemoryTrim.Schedule();
         }
         catch (Exception error) { Log.Debug($"Unloading the models failed: {error.GetType().Name}: {error.Message}"); }
     }
@@ -318,11 +330,11 @@ internal sealed class DeviceSession(string path, InferenceWork work, bool varyin
         return session;
     }
 
-    /// <summary>Unloads the session if it is on a GPU (with <paramref name="ifIdle"/>, only if no model has been used
-    /// for a while); the next run loads it again. Callers serialize this with their runs.</summary>
-    public bool ReleaseGpu(bool ifIdle = false)
+    /// <summary>Unloads the session (with <paramref name="ifIdle"/>, only if no model has been used for a while); the
+    /// next run loads it again. Callers serialize this with their runs.</summary>
+    public bool Release(bool ifIdle = false)
     {
-        if (session == null || device?.IsGpu != true || ifIdle && !InferenceDevices.ModelsIdle) return false;
+        if (session == null || ifIdle && !InferenceDevices.ModelsIdle) return false;
         session.Dispose();
         session = null;
         device = null;

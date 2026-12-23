@@ -5,11 +5,21 @@ namespace Winshot.Tests.Recording;
 public class HardwareEncoderPolicyTests
 {
     [Fact]
-    public void KnownFaultingAmdDriverIsBlocked()
+    public void AmdDriversAreBlockedFromTheFirstFaultingOneOn()
     {
+        Assert.False(HardwareEncoderPolicy.IsBlocked("1002:32.0.32029.2009"));
+        Assert.False(HardwareEncoderPolicy.IsBlocked("1002:31.0.40000.1"));
         Assert.True(HardwareEncoderPolicy.IsBlocked("1002:32.0.32029.2010"));
-        Assert.False(HardwareEncoderPolicy.IsBlocked("1002:32.0.32029.2011"));
+        Assert.True(HardwareEncoderPolicy.IsBlocked("1002:32.0.32031.5009"));
+        Assert.True(HardwareEncoderPolicy.IsBlocked("1002:33.0.1.1"));
+    }
+
+    [Fact]
+    public void OtherVendorsKeepTheirHardwareEncoder()
+    {
         Assert.False(HardwareEncoderPolicy.IsBlocked("10de:32.0.15.6094"));
+        Assert.False(HardwareEncoderPolicy.IsBlocked("8086:32.0.101.6078"));
+        Assert.False(HardwareEncoderPolicy.IsBlocked("10de:33.0.1.1"));
     }
 
     [Fact]

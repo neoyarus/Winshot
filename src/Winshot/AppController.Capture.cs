@@ -78,7 +78,10 @@ public sealed partial class AppController
     {
         if (_refreshCapturePathPending && _captureCancellation is null &&
             !IsRecordingActive && !_recordingStartPending && !_quitRequested)
+        {
             PrewarmCapturePath();
+            VideoMemoryTrim.Schedule();
+        }
     }
 
     private void StartCapture(CaptureMode mode, string? targetLanguage = null)

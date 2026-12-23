@@ -7,16 +7,19 @@ using Vortice.DXGI;
 namespace Winshot;
 
 /// <summary>
-/// <c>--devtest vram &lt;outDir&gt; [overlay [captures] [off]|models]</c>: Winshot's own GPU memory at each step, as DXGI reports
+/// <c>--devtest vram &lt;outDir&gt; [overlay [captures] [copy] [idle] [off]|models [now] [cpu]|windows [off]|floor]</c>: Winshot's own GPU memory at each step, as DXGI reports
 /// it for this process (the per-process usage Task Manager shows).
 /// <list type="bullet">
 /// <item><c>overlay</c>: the overlay pool idle as after launch, then captures of new synthetic screenshots on every
 /// display, each shown and dismissed as a real capture is, with the GPU memory after each dismissal and the time
-/// to show. Shown overlays are cloaked: DWM doesn't draw them and hit-testing skips them (checked first with a tiny
+/// to show; with <c>copy</c>, each is also encoded as for the clipboard; with <c>idle</c>, each follows 12 s of rest. Shown overlays are cloaked: DWM doesn't draw them and hit-testing skips them (checked first with a tiny
 /// window; if that window could be hit, the overlays also get an empty window region), so nothing appears on screen
 /// and no click reaches them. Nothing reads the screen.</item>
 /// <item><c>models</c>: the face and text models prepared as the censor tool does, then each model run once on a
-/// 4K image, then the wait for the idle unload, then a run after it.</item>
+/// 4K image, then the wait for the idle unload, then a run after it (<c>now</c>: unloaded at once instead).</item>
+/// <item><c>windows</c>: windows like the thumbnail, pins and editor opened (cloaked) and closed.</item>
+/// <item><c>floor</c>: captures after idling on the GPU, and after idling with the whole process in software, which
+/// frees the last 25 MiB but makes the next show some 75 ms slower.</item>
 /// </list>
 /// </summary>
 internal static class VramDevTest
@@ -27,13 +30,17 @@ internal static class VramDevTest
     {
         try
         {
-            if (extra.FirstOrDefault() == "models") await ModelsAsync(report);
+            Sample(report, "entry");
+            if (extra.FirstOrDefault() == "models") await ModelsAsync(report, wait: !extra.Contains("now"), cpu: extra.Contains("cpu"));
+            else if (extra.FirstOrDefault() == "windows") await WindowsAsync(report, watch: !extra.Contains("off"));
+            else if (extra.FirstOrDefault() == "floor") await FloorAsync(report);
             else
             {
                 // "off": as 1.0.12, which let hidden overlays keep their GPU memory.
                 VideoMemoryTrim.Enabled = !extra.Contains("off");
                 report.Add($"releasing hidden overlays' GPU memory: {VideoMemoryTrim.Enabled}");
-                await OverlayAsync(report, extra.Length > 1 && int.TryParse(extra[1], out int captures) ? captures : 10);
+                await OverlayAsync(report, extra.Length > 1 && int.TryParse(extra[1], out int captures) ? captures : 10,
+                    copy: extra.Contains("copy"), idle: extra.Contains("idle"));
                 // "hold N": stay idle N seconds after the last dismissal, with the PID in holding.txt, so a tool outside
                 // can sample this process.
                 int hold = Array.IndexOf(extra, "hold");
@@ -55,7 +62,7 @@ internal static class VramDevTest
 
     // MARK: - Overlay
 
-    private static async Task OverlayAsync(List<string> report, int captures)
+    private static async Task OverlayAsync(List<string> report, int captures, bool copy, bool idle)
     {
         report.Add($"pid {Environment.ProcessId}");
         await Task.Delay(1000);
@@ -80,13 +87,23 @@ internal static class VramDevTest
             await Task.Delay(1000);
             Sample(report, $"capture {capture}{(capture == 0 ? " (warm-up)" : "")} shown: show {sync:0.0} ms, first frame {frame:0.0} ms");
             foreach (var controller in controllers) controller.Dismiss();
-            await Task.Delay(2500);
+            if (copy) await EncodeForClipboard(screens[0]);
+            await Task.Delay(idle ? 12000 : 2500);
             Sample(report, $"  dismissed (collection {VideoMemoryTrim.LastCollection.Total.TotalMilliseconds:0.0} ms, paused {VideoMemoryTrim.LastCollection.Paused.TotalMilliseconds:0.0} ms; managed heap {GC.GetTotalMemory(false) / 1048576.0:0} MiB)");
         }
 
+        await Task.Delay(9000);
+        Sample(report, $"settled (collection {VideoMemoryTrim.LastCollection.Total.TotalMilliseconds:0.0} ms, paused {VideoMemoryTrim.LastCollection.Paused.TotalMilliseconds:0.0} ms)");
         var watch = Stopwatch.StartNew();
         await VideoMemoryTrim.FlushAsync(screens);
         report.Add($"one more flush took {watch.Elapsed.TotalMilliseconds:0.0} ms");
+    }
+
+    /// <summary>What copying a whole-screen capture encodes, without touching the clipboard.</summary>
+    private static Task EncodeForClipboard(ScreenInfo screen)
+    {
+        var prepared = new ImageEncoder.PreparedImage(Synthetic(screen));
+        return Task.Run(() => ImageEncoder.ClipboardRepresentations(prepared, false).Count);
     }
 
     /// <summary>Shows each overlay over its screenshot as <see cref="OverlayWindowController.ShowOverlay"/> does, but
@@ -121,10 +138,92 @@ internal static class VramDevTest
         var rendered = new TaskCompletionSource();
         EventHandler onRendering = (_, _) => rendered.TrySetResult();
         CompositionTarget.Rendering += onRendering;
-        await rendered.Task;
+        await Task.WhenAny(rendered.Task, Task.Delay(2000));
         CompositionTarget.Rendering -= onRendering;
         await Task.Run(() => Native.DwmFlush());
         return (sync, watch.Elapsed.TotalMilliseconds);
+    }
+
+    // MARK: - Other windows
+
+    /// <summary>Windows like the thumbnail and pins (see-through) and the editor (opaque), each with its own 4K image,
+    /// opened cloaked and closed one after another.</summary>
+    private static async Task WindowsAsync(List<string> report, bool watch)
+    {
+        report.Add($"flushing after windows close: {watch}");
+        if (watch) VideoMemoryTrim.WatchWindows();
+        if (await CloakedWindowIsHitTestable()) throw new InvalidOperationException("Cloaked windows take clicks here.");
+        // As after a capture that leaves a thumbnail.
+        var screens = ScreenInfo.All;
+        OverlayWindowController.RebuildOverlayPool(screens);
+        var controllers = screens.Select(OverlayWindowController.PooledController).ToList();
+        await ShowAll(controllers, screens.Select(Synthetic).ToList(), false);
+        await Task.Delay(500);
+        foreach (var controller in controllers) controller.Dismiss();
+        await Task.Delay(1500);
+        Sample(report, "a capture dismissed");
+        for (int i = 0; i < 6; i++)
+        {
+            var closed = await OpenAndClose(i);
+            await Task.Delay(2000);
+            Sample(report, $"  closed (still referenced: {closed.TryGetTarget(out _)}; paused {VideoMemoryTrim.LastCollection.Paused.TotalMilliseconds:0.0} ms)");
+        }
+
+        await Task.Delay(10000);
+        Sample(report, "settled");
+
+        // Apart, so that this test holds neither the window nor its image once it returns.
+        async Task<WeakReference<BitmapSource>> OpenAndClose(int i)
+        {
+            var area = ScreenInfo.Primary.PixelBounds;
+            bool panel = i % 2 == 0;
+            var picture = new System.Windows.Controls.Image { Source = Synthetic(ScreenInfo.Primary), Stretch = Stretch.Uniform };
+            var window = panel ? EditorWindowChrome.Panel(picture)
+                : new Window { Content = picture, ShowInTaskbar = false, ShowActivated = false, Background = Brushes.Black };
+            var handle = new WindowInteropHelper(window).EnsureHandle();
+            window.MakeToolWindow();
+            window.SetExStyle(Native.WS_EX_NOACTIVATE, true);
+            int cloak = 1;
+            Native.DwmSetWindowAttribute(handle, DWMWA_CLOAK, ref cloak, sizeof(int));
+            window.SetPixelBounds(new Int32Rect(area.X, area.Y, area.Width * 3 / 4, area.Height * 3 / 4));
+            window.Show();
+            await Task.Delay(700);
+            Sample(report, $"{(panel ? "see-through" : "opaque")} window {i} open");
+            var image = new WeakReference<BitmapSource>((BitmapSource)picture.Source);
+            window.Close();
+            return image;
+        }
+    }
+
+    // MARK: - Floor
+
+    /// <summary>What the memory left after a flush belongs to: whether rendering the whole process in software lets it
+    /// go too, and what the next show then costs.</summary>
+    private static async Task FloorAsync(List<string> report)
+    {
+        await Task.Delay(1000);
+        Sample(report, "1 s after start, no window");
+        bool hitTestable = await CloakedWindowIsHitTestable();
+        var screens = ScreenInfo.All;
+        OverlayWindowController.RebuildOverlayPool(screens);
+        var controllers = screens.Select(OverlayWindowController.PooledController).ToList();
+        for (int round = 0; round < 8; round++)
+        {
+            bool software = round % 2 == 1;
+            var (sync, frame) = await ShowAll(controllers, screens.Select(Synthetic).ToList(), hitTestable);
+            await Task.Delay(500);
+            foreach (var controller in controllers) controller.Dismiss();
+            await Task.Delay(1500);
+            Sample(report, $"round {round}: show {sync:0.0} ms, first frame {frame:0.0} ms{(round > 0 ? software ? " (after GPU idle)" : " (after software idle)" : "")}; dismissed");
+            if (software)
+            {
+                RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+                await VideoMemoryTrim.FlushAsync(screens);
+                await Task.Delay(1500);
+                Sample(report, "  whole process in software");
+                RenderOptions.ProcessRenderMode = RenderMode.Default;
+            }
+        }
     }
 
     private static async Task<bool> CloakedWindowIsHitTestable()
@@ -157,28 +256,39 @@ internal static class VramDevTest
     private static BitmapSource Synthetic(ScreenInfo screen)
     {
         int width = screen.PixelBounds.Width, height = screen.PixelBounds.Height;
-        var pixels = new byte[width * height * 4];
-        for (int y = 0, i = 0; y < height; y++)
-        for (int x = 0; x < width; x++, i += 4)
+        // Native memory, as ScreenGrabber's: a managed array this size would show up in the memory measured.
+        nint pixels = Marshal.AllocHGlobal(width * height * 4);
+        try
         {
-            pixels[i] = (byte)(x * 255 / width);
-            pixels[i + 1] = (byte)(y * 255 / height);
-            pixels[i + 2] = (byte)((x ^ y) & 0xFF);
+            unsafe
+            {
+                byte* pixel = (byte*)pixels;
+                for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++, pixel += 4)
+                {
+                    pixel[0] = (byte)(x * 255 / width);
+                    pixel[1] = (byte)(y * 255 / height);
+                    pixel[2] = (byte)((x ^ y) & 0xFF);
+                    pixel[3] = 0;
+                }
+            }
+            var image = BitmapSource.Create(width, height, 96 * screen.Scale, 96 * screen.Scale, PixelFormats.Bgr32, null,
+                pixels, width * height * 4, width * 4);
+            image.Freeze();
+            return image;
         }
-        var image = BitmapSource.Create(width, height, 96 * screen.Scale, 96 * screen.Scale, PixelFormats.Bgr32, null, pixels, width * 4);
-        image.Freeze();
-        return image;
+        finally { Marshal.FreeHGlobal(pixels); }
     }
 
     // MARK: - Models
 
-    private static async Task ModelsAsync(List<string> report)
+    private static async Task ModelsAsync(List<string> report, bool wait, bool cpu)
     {
         report.Add($"pid {Environment.ProcessId}");
-        var gpu = InferenceDevices.Gpus().FirstOrDefault();
+        var gpu = cpu ? InferenceDevices.Cpu : InferenceDevices.Gpus().FirstOrDefault();
         if (gpu == null) { report.Add("no GPU"); return; }
         InferenceDevices.Use(gpu);
-        report.Add($"models on {gpu.Name}; unloaded after {InferenceDevices.GpuIdleRelease.TotalSeconds:0} s unused");
+        report.Add($"models on {gpu.Name}; unloaded after {InferenceDevices.IdleRelease.TotalSeconds:0} s unused");
         await Task.Delay(1000);
         Sample(report, "start");
         var image = Synthetic(ScreenInfo.Primary);
@@ -200,13 +310,26 @@ internal static class VramDevTest
         await Step("background removal", () => BackgroundRemover.RemoveBackgroundAsync(image));
         await Step("face search again (loaded)", () => FaceDetection.DetectFacesAsync(image));
 
+        if (!wait)
+        {
+            await InferenceDevices.ReleaseModelsAsync();
+            await Task.Delay(1500);
+            Sample(report, "unloaded");
+            await VideoMemoryTrim.CollectAsync(returnMemory: true);
+            await VideoMemoryTrim.FlushAsync(ScreenInfo.All);
+            await Task.Delay(1000);
+            Sample(report, $"flushed (paused {VideoMemoryTrim.LastCollection.Paused.TotalMilliseconds:0.0} ms)");
+            await Step("face search after the unload", () => FaceDetection.DetectFacesAsync(image));
+            await Step("background removal after the unload", () => BackgroundRemover.RemoveBackgroundAsync(image));
+            return;
+        }
         var idle = Stopwatch.StartNew();
-        while (idle.Elapsed < InferenceDevices.GpuIdleRelease + TimeSpan.FromSeconds(30) && LocalMib() > 100)
+        while (idle.Elapsed < InferenceDevices.IdleRelease + TimeSpan.FromSeconds(30) && LocalMib() > 100)
             await Task.Delay(2000);
         Sample(report, $"{idle.Elapsed.TotalSeconds:0} s after the last use");
 
         await Step("face search after the unload", () => FaceDetection.DetectFacesAsync(image));
-        await InferenceDevices.ReleaseGpuModelsAsync();
+        await InferenceDevices.ReleaseModelsAsync();
         await Task.Delay(1500);
         Sample(report, "unloaded");
 
@@ -269,7 +392,8 @@ internal static class VramDevTest
         catch (Exception error) { gpu = $"query failed: {error.Message}"; }
         using var process = Process.GetCurrentProcess();
         report.Add($"{DateTime.Now:HH:mm:ss} {step}");
-        report.Add($"    {gpu}; private {Mib((ulong)process.PrivateMemorySize64):0} MiB");
+        report.Add($"    {gpu}; private {Mib((ulong)process.PrivateMemorySize64):0} MiB, working set {Mib((ulong)process.WorkingSet64):0} MiB, " +
+                   $".NET committed {Mib((ulong)GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes):0} MiB");
     }
 
     private static double Mib(ulong bytes) => bytes / 1048576.0;

@@ -131,7 +131,9 @@ public static class FaceDetection
     /// doesn't wait for that. Called when the censor tool's options appear.</summary>
     public static void Prepare()
     {
-        if (!IsAvailable || Interlocked.Exchange(ref prepared, 1) == 1) return;
+        if (!IsAvailable) return;
+        InferenceDevices.ModelsUsed();
+        if (Interlocked.Exchange(ref prepared, 1) == 1) return;
         _ = Task.Run(async () =>
         {
             await InferenceGate.WaitAsync().ConfigureAwait(false);
@@ -151,13 +153,13 @@ public static class FaceDetection
         if (Interlocked.Exchange(ref prepared, 0) == 1) Prepare();
     }
 
-    /// <summary>Unloads the models from the GPU; the next search or <see cref="Prepare"/> loads them again.</summary>
-    internal static async Task<bool> ReleaseGpuAsync(bool ifIdle = false)
+    /// <summary>Unloads the models; the next search or <see cref="Prepare"/> loads them again.</summary>
+    internal static async Task<bool> ReleaseAsync(bool ifIdle = false)
     {
         await InferenceGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (models is not { Device.IsGpu: true } || ifIdle && !InferenceDevices.ModelsIdle) return false;
+            if (models == null || ifIdle && !InferenceDevices.ModelsIdle) return false;
             models.Dispose();
             models = null;
             Volatile.Write(ref prepared, 0);

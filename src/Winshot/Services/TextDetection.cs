@@ -45,7 +45,9 @@ public static class TextDetection
     /// <summary>Loads the model on its device and runs it once at the sizes it will meet, in the background.</summary>
     public static void Prepare()
     {
-        if (!IsAvailable || Interlocked.Exchange(ref prepared, 1) == 1) return;
+        if (!IsAvailable) return;
+        InferenceDevices.ModelsUsed();
+        if (Interlocked.Exchange(ref prepared, 1) == 1) return;
         _ = Task.Run(async () =>
         {
             await InferenceGate.WaitAsync().ConfigureAwait(false);
@@ -72,13 +74,13 @@ public static class TextDetection
         if (Interlocked.Exchange(ref prepared, 0) == 1) Prepare();
     }
 
-    /// <summary>Unloads the model from the GPU; the next search or <see cref="Prepare"/> loads it again.</summary>
-    internal static async Task<bool> ReleaseGpuAsync(bool ifIdle = false)
+    /// <summary>Unloads the model; the next search or <see cref="Prepare"/> loads it again.</summary>
+    internal static async Task<bool> ReleaseAsync(bool ifIdle = false)
     {
         await InferenceGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (!Session.ReleaseGpu(ifIdle)) return false;
+            if (!Session.Release(ifIdle)) return false;
             Volatile.Write(ref prepared, 0);
             return true;
         }

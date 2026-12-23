@@ -12,11 +12,11 @@ public static class BackgroundRemover
 
     public static bool IsAvailable => File.Exists(ModelPath);
 
-    /// <summary>Unloads the model from the GPU; the next removal loads it again.</summary>
-    internal static async Task<bool> ReleaseGpuAsync(bool ifIdle = false)
+    /// <summary>Unloads the model; the next removal loads it again.</summary>
+    internal static async Task<bool> ReleaseAsync(bool ifIdle = false)
     {
         await InferenceGate.WaitAsync().ConfigureAwait(false);
-        try { return Session.ReleaseGpu(ifIdle); }
+        try { return Session.Release(ifIdle); }
         finally { InferenceGate.Release(); }
     }
 

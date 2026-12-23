@@ -7,10 +7,11 @@ namespace Winshot;
 
 /// <summary>
 /// Decides whether recordings and exports may use the GPU vendor's hardware H.264/HEVC Media Foundation
-/// encoder. Some driver builds ship an encoder that crashes the host process: AMD Adrenalin
-/// 32.0.32029.2010's <c>amdh264enc64.dll</c> faults (access violation at a fixed offset) in roughly 3% of encode
-/// sessions, independent of frame size, memory type or settings (see tools/EncoderProbe). On such drivers the
-/// Microsoft software encoder is used instead; frames are still converted on the GPU.
+/// encoder. Some driver builds ship an encoder that crashes the host process: since AMD Adrenalin
+/// 32.0.32029.2010, <c>amdh264enc64.dll</c> faults (access violation at a fixed offset) in roughly 3% of encode
+/// sessions, independent of frame size, memory type or settings (see tools/EncoderProbe). It happens as the encoder
+/// starts, while it formats a log message of its own. On such drivers the Microsoft software encoder is used instead;
+/// frames are still converted on the GPU.
 ///
 /// Besides the built-in list, Windows' own crash log is checked at launch: if Winshot ever crashed inside a
 /// vendor video-encoder DLL, that driver version is blocked from then on. No UI is involved.
@@ -20,11 +21,12 @@ public static partial class HardwareEncoderPolicy
     private const string BlocklistKey = "hardwareVideoEncoderBlocklist";
     private const string LastScanKey = "hardwareVideoEncoderCrashScan";
 
-    /// <summary>"vendorId:driverVersion" entries known to crash in their Media Foundation encoder.</summary>
-    private static readonly HashSet<string> KnownFaulting = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "1002:32.0.32029.2010", // AMD Radeon RX 9000 series, Adrenalin (Nov 2026): amdh264enc64.dll AV at +0x16dc48
-    };
+    /// <summary>The first AMD driver whose amdh264enc64.dll crashes (Nov 2026, access violation at +0x16dc48). The next
+    /// one, 32.0.32031.5009 (Dec 2026), crashes at the same place as often, so every later driver counts as faulting
+    /// too: one crash loses a recording, while the software encoder keeps up with 4K at 60 fps. When AMD fixes it,
+    /// end the range at that version, once tools/EncoderProbe runs a few hundred encodes on it without a crash.</summary>
+    private static readonly Version FirstFaultingAmdDriver = new(32, 0, 32029, 2010);
+    private const string Amd = "1002";
 
     /// <summary>True when the device's adapter may use its hardware video encoder.</summary>
     public static bool AllowsHardwareEncoding(ID3D11Device device)
@@ -60,8 +62,9 @@ public static partial class HardwareEncoderPolicy
 
     internal static bool IsBlocked(string identity)
     {
-        if (KnownFaulting.Contains(identity)) return true;
         var version = identity.Contains(':') ? identity[(identity.IndexOf(':') + 1)..] : identity;
+        if (identity.StartsWith(Amd + ":", StringComparison.Ordinal) &&
+            Version.TryParse(version, out var driver) && driver >= FirstFaultingAmdDriver) return true;
         var list = Defaults.StringArray(BlocklistKey) ?? [];
         return list.Any(e => string.Equals(e, identity, StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(e, "*:" + version, StringComparison.OrdinalIgnoreCase));

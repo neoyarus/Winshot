@@ -39,15 +39,32 @@ public sealed class OverlayVideoMemoryTests
     }
 }
 
-public sealed class GpuModelIdleTests
+[Collection("Overlay")]
+public sealed class VideoMemoryFlushTests
 {
     [Fact]
-    public async Task ModelsInUseAreNotIdleAndNothingUnloadsWhenNoneIsOnTheGpu()
+    public async Task AFlushStopsWhileACaptureIsUnderWay()
+    {
+        var busy = VideoMemoryTrim.Busy;
+        try
+        {
+            VideoMemoryTrim.Busy = () => true;
+            Assert.False(await VideoMemoryTrim.FlushAsync([]));
+            VideoMemoryTrim.Busy = () => false;
+            Assert.True(await VideoMemoryTrim.FlushAsync([]));
+        }
+        finally { VideoMemoryTrim.Busy = busy; }
+    }
+}
+
+public sealed class ModelIdleTests
+{
+    [Fact]
+    public async Task ModelsUsedJustNowStayLoaded()
     {
         InferenceDevices.ModelsUsed();
         Assert.False(InferenceDevices.ModelsIdle);
-        Assert.True(InferenceDevices.GpuIdleRelease >= TimeSpan.FromSeconds(30));
-        // No model has been loaded on a GPU in the tests, so there is nothing to unload.
-        Assert.False(await InferenceDevices.ReleaseGpuModelsAsync());
+        Assert.True(InferenceDevices.IdleRelease >= TimeSpan.FromSeconds(30));
+        Assert.False(await InferenceDevices.ReleaseModelsAsync(ifIdle: true));
     }
 }
