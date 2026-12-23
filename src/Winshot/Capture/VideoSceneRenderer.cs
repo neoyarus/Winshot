@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using SharpGen.Runtime;
@@ -39,6 +38,8 @@ public sealed class VideoSceneRenderer : IDisposable
     private readonly Dictionary<BitmapSource, ID2D1Bitmap1> sprites = [];
     private readonly Dictionary<VideoTextRasterizer.Spec, ID2D1Bitmap1> textCache = [];
     private readonly Dictionary<(string Text, bool Caption), ID2D1Bitmap1> labelCache = [];
+    // Goes with the renderer; ArrayPool.Shared would keep a buffer the size of a frame long after the editor closes.
+    private byte[] uploadBuffer = [];
     private readonly int width;
     private readonly int height;
     private readonly Rect canvas;
@@ -548,15 +549,11 @@ public sealed class VideoSceneRenderer : IDisposable
         if (bitmap.Format != pixelFormat) bitmap = new FormatConvertedBitmap(bitmap, pixelFormat, null, 0);
         int pitch = bitmap.PixelWidth * 4;
         int length = checked(pitch * bitmap.PixelHeight);
-        byte[] bytes = ArrayPool<byte>.Shared.Rent(length);
-        try
-        {
-            bitmap.CopyPixels(bytes, pitch, 0);
-            fixed (byte* buffer = bytes)
-                return context.CreateBitmap(new SizeI(bitmap.PixelWidth, bitmap.PixelHeight), (IntPtr)buffer, (uint)pitch,
-                    new BitmapProperties1(opaque ? Opaque : Premultiplied, 96, 96));
-        }
-        finally { ArrayPool<byte>.Shared.Return(bytes); }
+        if (uploadBuffer.Length < length) uploadBuffer = GC.AllocateUninitializedArray<byte>(length);
+        bitmap.CopyPixels(uploadBuffer, pitch, 0);
+        fixed (byte* buffer = uploadBuffer)
+            return context.CreateBitmap(new SizeI(bitmap.PixelWidth, bitmap.PixelHeight), (IntPtr)buffer, (uint)pitch,
+                new BitmapProperties1(opaque ? Opaque : Premultiplied, 96, 96));
     }
 
     private BitmapSource Read()

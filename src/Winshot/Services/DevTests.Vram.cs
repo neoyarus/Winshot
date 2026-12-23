@@ -7,7 +7,7 @@ using Vortice.DXGI;
 namespace Winshot;
 
 /// <summary>
-/// <c>--devtest vram &lt;outDir&gt; [overlay [captures] [copy] [idle] [off]|models [now] [cpu]|windows [off]|floor]</c>: Winshot's own GPU memory at each step, as DXGI reports
+/// <c>--devtest vram &lt;outDir&gt; [overlay [captures] [copy] [idle] [off]|models [now] [cpu]|windows [off]|editor &lt;video&gt;|floor]</c>: Winshot's own GPU memory at each step, as DXGI reports
 /// it for this process (the per-process usage Task Manager shows).
 /// <list type="bullet">
 /// <item><c>overlay</c>: the overlay pool idle as after launch, then captures of new synthetic screenshots on every
@@ -18,6 +18,7 @@ namespace Winshot;
 /// <item><c>models</c>: the face and text models prepared as the censor tool does, then each model run once on a
 /// 4K image, then the wait for the idle unload, then a run after it (<c>now</c>: unloaded at once instead).</item>
 /// <item><c>windows</c>: windows like the thumbnail, pins and editor opened (cloaked) and closed.</item>
+/// <item><c>editor</c>: the video editor opened (cloaked) on a video and closed.</item>
 /// <item><c>floor</c>: captures after idling on the GPU, and after idling with the whole process in software, which
 /// frees the last 25 MiB but makes the next show some 75 ms slower.</item>
 /// </list>
@@ -34,6 +35,7 @@ internal static class VramDevTest
             if (extra.FirstOrDefault() == "models") await ModelsAsync(report, wait: !extra.Contains("now"), cpu: extra.Contains("cpu"));
             else if (extra.FirstOrDefault() == "windows") await WindowsAsync(report, watch: !extra.Contains("off"));
             else if (extra.FirstOrDefault() == "floor") await FloorAsync(report);
+            else if (extra.FirstOrDefault() == "editor") await EditorAsync(report, extra[1]);
             else
             {
                 // "off": as 1.0.12, which let hidden overlays keep their GPU memory.
@@ -192,6 +194,28 @@ internal static class VramDevTest
             var image = new WeakReference<BitmapSource>((BitmapSource)picture.Source);
             window.Close();
             return image;
+        }
+    }
+
+    // MARK: - Video editor
+
+    /// <summary>The video editor opened (cloaked) on a recording and closed, twice, as after a recording.</summary>
+    private static async Task EditorAsync(List<string> report, string video)
+    {
+        VideoMemoryTrim.WatchWindows();
+        if (await CloakedWindowIsHitTestable()) throw new InvalidOperationException("Cloaked windows take clicks here.");
+        var screens = ScreenInfo.All;
+        OverlayWindowController.RebuildOverlayPool(screens);
+        await Settle();
+        Sample(report, "before");
+        for (int i = 0; i < 2; i++)
+        {
+            var parts = await VideoEditorWindowController.OpenCloakedAndClose(video, () => Sample(report, $"editor {i} open"));
+            await Task.Delay(2000);
+            Sample(report, "  closed");
+            await Task.Delay(10500);
+            Sample(report, $"  settled (managed heap {GC.GetTotalMemory(false) / 1048576.0:0} MiB; still referenced: " +
+                           $"{string.Join(", ", parts.Where(part => part.Part.IsAlive).Select(part => part.Name).DefaultIfEmpty("nothing"))})");
         }
     }
 
@@ -400,5 +424,37 @@ internal static class VramDevTest
 
     [DllImport("gdi32.dll")] private static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
     [DllImport("user32.dll")] private static extern int SetWindowRgn(IntPtr hwnd, IntPtr region, bool redraw);
+}
+
+public sealed partial class VideoEditorWindowController
+{
+    /// <summary>The editor as <see cref="Show"/> opens it, but cloaked and without taking the focus, then closed.
+    /// Returns weak references to its parts, to see what stays alive.</summary>
+    internal static async Task<List<(string Name, WeakReference Part)>> OpenCloakedAndClose(string path, Action opened)
+    {
+        var controller = new VideoEditorWindowController();
+        var source = await Task.Run(() => VideoSourceSnapshot.Prepare(path, false));
+        controller.EditorDocument = new VideoEditorDocument(await PreparedVideoSource.Load(source, default));
+        var window = controller.Window = controller.NewWindow("devtest", 1210, 2200);
+        window.Content = controller.BuildInterface(null);
+        window.ShowInTaskbar = window.ShowActivated = false;
+        window.WindowStartupLocation = WindowStartupLocation.Manual;
+        window.Closed += (_, _) => controller.TearDown();
+        var handle = new System.Windows.Interop.WindowInteropHelper(window).EnsureHandle();
+        window.MakeToolWindow();
+        window.SetExStyle(Native.WS_EX_NOACTIVATE, true);
+        int cloak = 1;
+        if (Native.DwmSetWindowAttribute(handle, 13, ref cloak, sizeof(int)) != 0) throw new InvalidOperationException("Can't cloak.");
+        var area = ScreenInfo.All[^1].PixelBounds;
+        window.SetPixelBounds(new Int32Rect(area.X + 100, area.Y + 100, 1814, 3302));
+        window.Show();
+        await Task.Delay(3500);
+        opened();
+        List<(string, WeakReference)> parts = [("controller", new(controller)), ("window", new(window)), ("document", new(controller.EditorDocument)),
+            ("playback", new(controller.Playback)), ("stage", new(controller.Stage)), ("timeline", new(controller.TimelineView)),
+            ("inspector", new(controller.Inspector)), ("top bar", new(controller.TopBar))];
+        window.Close();
+        return parts;
+    }
 }
 #endif

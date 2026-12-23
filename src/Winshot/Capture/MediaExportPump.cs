@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Runtime.InteropServices;
 using SharpGen.Runtime;
 using Vortice.Direct3D;
@@ -30,52 +29,49 @@ public static class MediaExportPump
         long count = (long)Math.Ceiling(duration / period - 1e-9);
         int lastPercent = -1;
         int bytesPerFrame = checked(plan.Width * plan.Height * 4);
-        byte[] rgb = ArrayPool<byte>.Shared.Rent(bytesPerFrame);
+        // Frame-sized buffers are this export's own: ArrayPool.Shared would keep them long after it.
+        var rgb = new byte[bytesPerFrame];
         var pcm = new short[AudioSampleRate / 20 * AudioChannels];
-        try
+        using (var writer = new StudioMp4Writer(outputURL, plan, reader?.TrackCount ?? 0, instruction.FrameDuration))
         {
-            using (var writer = new StudioMp4Writer(outputURL, plan, reader?.TrackCount ?? 0, instruction.FrameDuration))
+            for (long i = 0; i < count; i++)
             {
-                for (long i = 0; i < count; i++)
+                cancellationToken.ThrowIfCancellationRequested();
+                long start = StudioMedia.Ticks(i * period);
+                long next = Math.Min(end, StudioMedia.Ticks((i + 1) * period));
+                if (next <= start) break;
+                var frame = compositor.Render(i * period, cancellationToken);
+                frame.CopyPixels(rgb, plan.Width * 4, 0);
+                writer.WriteVideo(rgb.AsSpan(0, bytesPerFrame), start, next - start);
+                if (reader is not null)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    long start = StudioMedia.Ticks(i * period);
-                    long next = Math.Min(end, StudioMedia.Ticks((i + 1) * period));
-                    if (next <= start) break;
-                    var frame = compositor.Render(i * period, cancellationToken);
-                    frame.CopyPixels(rgb, plan.Width * 4, 0);
-                    writer.WriteVideo(rgb.AsSpan(0, bytesPerFrame), start, next - start);
-                    if (reader is not null)
+                    long scheduled = Math.Min(totalAudioFrames, next * AudioSampleRate / StudioMedia.TicksPerSecond);
+                    if (i + 1 == count) scheduled = totalAudioFrames;
+                    while (audioFrame < scheduled)
                     {
-                        long scheduled = Math.Min(totalAudioFrames, next * AudioSampleRate / StudioMedia.TicksPerSecond);
-                        if (i + 1 == count) scheduled = totalAudioFrames;
-                        while (audioFrame < scheduled)
+                        int frames = (int)Math.Min(pcm.Length / AudioChannels, scheduled - audioFrame);
+                        var output = pcm.AsSpan(0, frames * AudioChannels);
+                        for (int track = 0; track < reader.TrackCount; track++)
                         {
-                            int frames = (int)Math.Min(pcm.Length / AudioChannels, scheduled - audioFrame);
-                            var output = pcm.AsSpan(0, frames * AudioChannels);
-                            for (int track = 0; track < reader.TrackCount; track++)
-                            {
-                                reader.Read(track, audioFrame, output, cancellationToken);
-                                writer.WriteAudio(track, MemoryMarshal.AsBytes(output), audioFrame, frames);
-                            }
-                            audioFrame += frames;
+                            reader.Read(track, audioFrame, output, cancellationToken);
+                            writer.WriteAudio(track, MemoryMarshal.AsBytes(output), audioFrame, frames);
                         }
-                    }
-                    int percent = (int)((i + 1d) / count * 99);
-                    if (percent != lastPercent)
-                    {
-                        lastPercent = percent;
-                        progress?.Report(percent / 100d);
+                        audioFrame += frames;
                     }
                 }
-                cancellationToken.ThrowIfCancellationRequested();
-                writer.Complete();
+                int percent = (int)((i + 1d) / count * 99);
+                if (percent != lastPercent)
+                {
+                    lastPercent = percent;
+                    progress?.Report(percent / 100d);
+                }
             }
-            VideoFrameCadence.WriteDeclaredDuration(outputURL, StudioMp4Writer.RecordingDuration(period, plan.Fps));
-            StudioMp4FastStart.Optimize(outputURL, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
+            writer.Complete();
         }
-        finally { ArrayPool<byte>.Shared.Return(rgb); }
+        VideoFrameCadence.WriteDeclaredDuration(outputURL, StudioMp4Writer.RecordingDuration(period, plan.Fps));
+        StudioMp4FastStart.Optimize(outputURL, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
     }
 }
 
@@ -88,6 +84,7 @@ internal sealed class StudioMp4Writer : IDisposable
     private readonly int height;
     private readonly IMFDXGIDeviceManager? manager;
     private readonly ID3D11Device? graphics;
+    private byte[]? nv12;
 
     public StudioMp4Writer(string path, VideoExportEncodingPlan plan, int audioTrackCount, double frameDuration = double.NaN)
     {
@@ -185,16 +182,10 @@ internal sealed class StudioMp4Writer : IDisposable
 
     public void WriteVideo(ReadOnlySpan<byte> bytes, long time, long duration)
     {
-        int length = checked(width * height * 3 / 2);
-        byte[] rented = ArrayPool<byte>.Shared.Rent(length);
-        try
-        {
-            var nv12 = rented.AsSpan(0, length);
-            ConvertToNv12(bytes, nv12, width, height);
-            using var sample = StudioMedia.Sample(nv12, time, duration);
-            writer.WriteSample(video, sample);
-        }
-        finally { ArrayPool<byte>.Shared.Return(rented); }
+        nv12 ??= new byte[checked(width * height * 3 / 2)];
+        ConvertToNv12(bytes, nv12, width, height);
+        using var sample = StudioMedia.Sample(nv12, time, duration);
+        writer.WriteSample(video, sample);
     }
 
     // Average each 2×2 chroma group while using the luma plane at full size.

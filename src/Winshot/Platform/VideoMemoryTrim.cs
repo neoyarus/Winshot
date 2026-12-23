@@ -100,8 +100,9 @@ internal static class VideoMemoryTrim
             releases.Clear();
             foreach (var release in run)
                 release();
-            await CollectAsync(returnMemory: settled && !Application.Current.Windows.OfType<Window>().Any(window => window.IsVisible));
-            finished = await FlushAsync(ScreenInfo.All);
+            bool alone = settled && !Application.Current.Windows.OfType<Window>().Any(window => window.IsVisible);
+            await CollectAsync(returnMemory: alone);
+            finished = (!alone || await DropDeviceAsync()) && await FlushAsync(ScreenInfo.All);
         }
         catch (Exception error) { Log.Debug($"Releasing video memory failed: {error.GetType().Name}: {error.Message}"); }
         finally { flushing = false; }
@@ -110,6 +111,20 @@ internal static class VideoMemoryTrim
             return;
         settling = finished;
         FlushAfter(finished ? Settled : Soon, pending.Dispatcher);
+    }
+
+    /// <summary>
+    /// Has WPF delete its GPU device, which the flush that follows creates again, ready for the next capture. The device
+    /// keeps what it used for uploads, text and effects for as long as it lives: some 70 MiB of shared memory after a few
+    /// 4K captures, and 37 MiB of video memory after the video editor. Both together take about 0.2 s. A capture that
+    /// starts in the middle creates the device itself, which delays its overlay by some 75 ms.
+    /// </summary>
+    private static async Task<bool> DropDeviceAsync()
+    {
+        if (RenderOptions.ProcessRenderMode != RenderMode.Default) return true;
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+        try { return await FlushAsync(ScreenInfo.All); }
+        finally { RenderOptions.ProcessRenderMode = RenderMode.Default; }
     }
 
     /// <summary>
