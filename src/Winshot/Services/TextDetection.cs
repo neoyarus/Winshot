@@ -58,7 +58,11 @@ public static class TextDetection
                     Probability(new DenseTensor<float>([1, 3, height, width]), width, height);
             }
             catch (Exception error) { Log.Debug($"Preparing text detection failed: {error.GetType().Name}"); }
-            finally { InferenceGate.Release(); }
+            finally
+            {
+                InferenceDevices.ModelsUsed();
+                InferenceGate.Release();
+            }
         });
     }
 
@@ -66,6 +70,19 @@ public static class TextDetection
     internal static void DeviceChanged()
     {
         if (Interlocked.Exchange(ref prepared, 0) == 1) Prepare();
+    }
+
+    /// <summary>Unloads the model from the GPU; the next search or <see cref="Prepare"/> loads it again.</summary>
+    internal static async Task<bool> ReleaseGpuAsync(bool ifIdle = false)
+    {
+        await InferenceGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!Session.ReleaseGpu(ifIdle)) return false;
+            Volatile.Write(ref prepared, 0);
+            return true;
+        }
+        finally { InferenceGate.Release(); }
     }
 
     private static IReadOnlyList<Rect> Detect(BitmapSource image, CancellationToken token)

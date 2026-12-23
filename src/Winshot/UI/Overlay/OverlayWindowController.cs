@@ -50,6 +50,18 @@ public sealed class OverlayWindow : Window
             this.SetPixelBounds(screen.PixelBounds);
         };
     }
+
+    /// <summary>
+    /// Renders on the GPU while shown, and in software while hidden. WPF keeps a hidden window's GPU back buffer, the
+    /// size of the display, and the software renderer draws nothing while the window is hidden, so a hidden overlay
+    /// holds no video memory. Switching costs nothing measurable on the next show.
+    /// </summary>
+    public void RenderOnGpu(bool gpu)
+    {
+        var handle = new WindowInteropHelper(this).Handle;
+        if (handle != IntPtr.Zero && HwndSource.FromHwnd(handle)?.CompositionTarget is { } target)
+            target.RenderMode = gpu ? RenderMode.Default : RenderMode.SoftwareOnly;
+    }
 }
 
 /// <summary>Owns the reusable capture window for one monitor. Public controller geometry is in local DIPs;
@@ -197,7 +209,10 @@ public sealed class OverlayWindowController : OverlayViewDelegate
             SetWindowSnapshot(WindowList.Snapshot());
         OverlayWindow.SetClickThrough(false);
         if (!OverlayWindow.IsVisible)
+        {
+            OverlayWindow.RenderOnGpu(true);
             OverlayWindow.Show();
+        }
         OverlayWindow.SetPixelBounds(Screen.PixelBounds);
         OverlayView.UpdateLayout();
         OverlayView.RefreshSnapMode();
@@ -259,7 +274,7 @@ public sealed class OverlayWindowController : OverlayViewDelegate
         if (isActive)
         {
             OverlayWindow.SetClickThrough(true);
-            OverlayWindow.Hide();
+            HideWindow();
             OverlayView.ScrollCaptureMaxHeight = maxHeight;
             OverlayView.StartScrollCaptureMode();
             UpdateScrollCaptureProgress(stripCount, pixelSize, maxHeight, autoScrolling);
@@ -293,10 +308,28 @@ public sealed class OverlayWindowController : OverlayViewDelegate
         screenshotInstalled = false;
         finishingCapture = false;
         OverlayWindow.SetClickThrough(true);
-        OverlayWindow.Hide();
+        HideWindow();
         OverlayWindow.Topmost = true;
         OverlayView.Reset();
         windowSnapshot = null;
+    }
+
+    /// <summary>Hides the window and lets the GPU memory its capture used go: shortly after, once its last frame is
+    /// gone, the hidden overlays render in software (see <see cref="OverlayWindow.RenderOnGpu"/>) and WPF destroys
+    /// what they released (see <see cref="VideoMemoryTrim"/>).</summary>
+    private void HideWindow()
+    {
+        bool wasVisible = OverlayWindow.IsVisible;
+        OverlayWindow.Hide();
+        if (wasVisible)
+            VideoMemoryTrim.Schedule(ReleaseHiddenOverlays);
+    }
+
+    private static void ReleaseHiddenOverlays()
+    {
+        foreach (var controller in Pool.Values)
+            if (!controller.tornDown && !controller.OverlayWindow.IsVisible)
+                controller.OverlayWindow.RenderOnGpu(false);
     }
 
     public void TearDown()

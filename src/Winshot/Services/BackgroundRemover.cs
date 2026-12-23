@@ -12,6 +12,14 @@ public static class BackgroundRemover
 
     public static bool IsAvailable => File.Exists(ModelPath);
 
+    /// <summary>Unloads the model from the GPU; the next removal loads it again.</summary>
+    internal static async Task<bool> ReleaseGpuAsync(bool ifIdle = false)
+    {
+        await InferenceGate.WaitAsync().ConfigureAwait(false);
+        try { return Session.ReleaseGpu(ifIdle); }
+        finally { InferenceGate.Release(); }
+    }
+
     /// <summary>The image at its own size with the background made transparent (macshot blends the
     /// Vision mask over a clear canvas of the original extent), or null when nothing is kept.</summary>
     public static async Task<BitmapSource?> RemoveBackgroundAsync(BitmapSource image,

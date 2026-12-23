@@ -31,6 +31,9 @@ public static class DevTests
             case "capturebench":
                 RunCaptureBench(outDir, report);
                 break;
+            case "vram":
+                VramDevTest.Run(outDir, report, extra, () => Finish(outDir, report));
+                break;
             // UI driving helpers (global pixel coordinates):
             //   shot <file>            all monitors → <outDir>/<file>-<n>.png
             //   drag x1 y1 x2 y2       left-button drag

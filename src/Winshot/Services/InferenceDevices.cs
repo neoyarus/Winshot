@@ -95,6 +95,48 @@ public static class InferenceDevices
         return new InferenceSession(path, options);
     }
 
+    /// <summary>Unloads every model held on a GPU, which keeps its weights and working memory in video memory while
+    /// loaded (about 3 GB for all four after a 4K screenshot on an RX 9070 XT). With <paramref name="ifIdle"/>, only
+    /// models still unused for <see cref="GpuIdleRelease"/> when their turn comes. True when any was unloaded.</summary>
+    public static async Task<bool> ReleaseGpuModelsAsync(bool ifIdle = false)
+    {
+        var released = await Task.WhenAll(FaceDetection.ReleaseGpuAsync(ifIdle), TextDetection.ReleaseGpuAsync(ifIdle),
+            PersonDetector.ReleaseGpuAsync(ifIdle), BackgroundRemover.ReleaseGpuAsync(ifIdle)).ConfigureAwait(false);
+        return released.Any(any => any);
+    }
+
+    /// <summary>How long models on a GPU stay loaded unused. Loading them again takes about a second each, the same as
+    /// the first use after Winshot starts, and the censor tool loads the face and text models as its options appear.</summary>
+    internal static readonly TimeSpan GpuIdleRelease = TimeSpan.FromSeconds(60);
+    private static readonly Timer idleRelease = new(_ => _ = ReleaseIdleModelsAsync());
+    private static long lastUse;
+
+    /// <summary>Notes that a model is being used or was just used; see <see cref="GpuIdleRelease"/>.</summary>
+    internal static void ModelsUsed()
+    {
+        Volatile.Write(ref lastUse, Stopwatch.GetTimestamp());
+        idleRelease.Change(GpuIdleRelease, Timeout.InfiniteTimeSpan);
+    }
+
+    /// <summary>Whether no model has been used for <see cref="GpuIdleRelease"/>.</summary>
+    internal static bool ModelsIdle => Stopwatch.GetElapsedTime(Volatile.Read(ref lastUse)) >= GpuIdleRelease;
+
+    private static async Task ReleaseIdleModelsAsync()
+    {
+        var idle = Stopwatch.GetElapsedTime(Volatile.Read(ref lastUse));
+        if (idle < GpuIdleRelease)
+        {
+            idleRelease.Change(GpuIdleRelease - idle, Timeout.InfiniteTimeSpan);
+            return;
+        }
+        try
+        {
+            if (await ReleaseGpuModelsAsync(ifIdle: true).ConfigureAwait(false))
+                Log.Info($"Unloaded the models from the GPU after {GpuIdleRelease.TotalSeconds:0} s unused");
+        }
+        catch (Exception error) { Log.Debug($"Unloading the models failed: {error.GetType().Name}: {error.Message}"); }
+    }
+
     /// <summary>After a GPU error, models run on the CPU until Winshot restarts.</summary>
     public static void GpuFailed(InferenceDevice device, Exception error)
     {
@@ -256,12 +298,14 @@ internal sealed class DeviceSession(string path, InferenceWork work, bool varyin
     public T Run<T>(Func<InferenceSession, T> run)
     {
         var target = InferenceDevices.For(work);
+        InferenceDevices.ModelsUsed();
         try { return run(For(target)); }
         catch (Exception error) when (target.IsGpu && error is not OperationCanceledException)
         {
             InferenceDevices.GpuFailed(target, error);
             return run(For(InferenceDevices.Cpu));
         }
+        finally { InferenceDevices.ModelsUsed(); }
     }
 
     private InferenceSession For(InferenceDevice target)
@@ -272,5 +316,16 @@ internal sealed class DeviceSession(string path, InferenceWork work, bool varyin
         session = InferenceDevices.CreateSession(path, target, varyingSizes);
         device = target;
         return session;
+    }
+
+    /// <summary>Unloads the session if it is on a GPU (with <paramref name="ifIdle"/>, only if no model has been used
+    /// for a while); the next run loads it again. Callers serialize this with their runs.</summary>
+    public bool ReleaseGpu(bool ifIdle = false)
+    {
+        if (session == null || device?.IsGpu != true || ifIdle && !InferenceDevices.ModelsIdle) return false;
+        session.Dispose();
+        session = null;
+        device = null;
+        return true;
     }
 }

@@ -137,7 +137,11 @@ public static class FaceDetection
             await InferenceGate.WaitAsync().ConfigureAwait(false);
             try { ModelsOn(InferenceDevices.For(InferenceWork.Faces)).Warm(); }
             catch (Exception error) { Log.Debug($"Preparing face detection failed: {error.GetType().Name}"); }
-            finally { InferenceGate.Release(); }
+            finally
+            {
+                InferenceDevices.ModelsUsed();
+                InferenceGate.Release();
+            }
         });
     }
 
@@ -147,6 +151,21 @@ public static class FaceDetection
         if (Interlocked.Exchange(ref prepared, 0) == 1) Prepare();
     }
 
+    /// <summary>Unloads the models from the GPU; the next search or <see cref="Prepare"/> loads them again.</summary>
+    internal static async Task<bool> ReleaseGpuAsync(bool ifIdle = false)
+    {
+        await InferenceGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (models is not { Device.IsGpu: true } || ifIdle && !InferenceDevices.ModelsIdle) return false;
+            models.Dispose();
+            models = null;
+            Volatile.Write(ref prepared, 0);
+            return true;
+        }
+        finally { InferenceGate.Release(); }
+    }
+
     /// <summary>Each face's bounding box in top-left source pixel coordinates.</summary>
     public static async Task<IReadOnlyList<Rect>> DetectFacesAsync(BitmapSource image, CancellationToken cancellationToken = default)
     {
@@ -154,8 +173,13 @@ public static class FaceDetection
         if (!image.IsFrozen) image = (BitmapSource)image.GetCurrentValueAsFrozen();
         if (!IsAvailable) return await DetectWithWindowsAsync(image, cancellationToken).ConfigureAwait(false);
         await InferenceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        InferenceDevices.ModelsUsed();
         try { return await Task.Run(() => Detect(image, cancellationToken), cancellationToken).ConfigureAwait(false); }
-        finally { InferenceGate.Release(); }
+        finally
+        {
+            InferenceDevices.ModelsUsed();
+            InferenceGate.Release();
+        }
     }
 
     private static IReadOnlyList<Rect> Detect(BitmapSource image, CancellationToken token)

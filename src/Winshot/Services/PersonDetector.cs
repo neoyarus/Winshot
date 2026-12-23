@@ -24,6 +24,14 @@ public static class PersonDetector
 
     public static bool IsAvailable => File.Exists(ModelPath);
 
+    /// <summary>Unloads the model from the GPU; the next search loads it again.</summary>
+    internal static async Task<bool> ReleaseGpuAsync(bool ifIdle = false)
+    {
+        await InferenceGate.WaitAsync().ConfigureAwait(false);
+        try { return Session.ReleaseGpu(ifIdle); }
+        finally { InferenceGate.Release(); }
+    }
+
     /// <summary>Each person's bounding box in top-left source pixel coordinates.</summary>
     public static async Task<IReadOnlyList<Rect>> DetectPeopleAsync(BitmapSource image,
         CancellationToken cancellationToken = default)

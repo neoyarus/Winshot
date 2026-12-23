@@ -34,6 +34,8 @@ public sealed partial class AppController
         Defaults.Changed += SettingsChanged;
         SyncLaunchAtLogin();
         ElevatedHelper.StartIfEnabled();
+        VideoMemoryTrim.Busy = () => _captureCancellation is not null || IsRecordingActive || _recordingStartPending ||
+                                     _scrollCaptureController is not null;
         PrewarmCapturePath();
         ScheduleOverlayWarmup();
         ScheduleInferenceDeviceChoice();
