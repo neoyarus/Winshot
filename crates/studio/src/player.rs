@@ -5,7 +5,7 @@ use crate::model::Project;
 use crate::render::Options;
 use crate::source::{Quality, Renderer, Source};
 use crate::timing::TimeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,13 +28,6 @@ struct Shared {
     time: AtomicU64,
     /// The number of the last playback that ended by itself.
     ended: AtomicU64,
-    stopped: AtomicBool,
-}
-
-impl Drop for Player {
-    fn drop(&mut self) {
-        self.shared.stopped.store(true, Ordering::Release);
-    }
 }
 
 pub struct Player {
@@ -276,7 +269,7 @@ impl<R: Fn()> Worker<R> {
     fn run(mut self, commands: Receiver<Command>) {
         let tick = Duration::from_secs_f64(1.0 / 60f64.min(self.renderer.rate()));
         let mut next = Instant::now();
-        while !self.shared.stopped.load(Ordering::Acquire) {
+        loop {
             let started = Instant::now();
             self.advance();
             self.draw();
@@ -344,11 +337,10 @@ impl<R: Fn()> Worker<R> {
 
     fn draw(&mut self) {
         match self.renderer.render(self.time) {
-            Ok(image) => {
-                let size = [image.w, image.h];
-                let pixels = bytemuck::allocation::try_cast_vec(image.px)
-                    .unwrap_or_else(|(_, bytes)| bytemuck::cast_slice(&bytes).to_vec());
-                let picture = egui::ColorImage::new(size, pixels);
+            Ok(rgb) => {
+                let layout = &self.renderer.scene.layout;
+                let size = [layout.width as usize, layout.height as usize];
+                let picture = egui::ColorImage::from_rgb(size, &rgb);
                 *self.shared.picture.lock().unwrap() = Some(picture);
             }
             Err(error) => {

@@ -777,18 +777,11 @@ impl Frames {
         }
     }
 
-    /// A scrub far ahead should seek in the file instead of reading every intervening frame.
+    /// After a jump ahead, starting over is quicker than reading more than a few frames.
     pub fn seek(&mut self, time: f64) {
-        let index = self.media.rate.frame(time);
-        let nearby = self.media.rate.fps() * 0.4;
-        if self
-            .stream
-            .as_ref()
-            .is_some_and(|stream| (index - stream.next) as f64 > nearby)
-            && self.cached(index).is_none()
-        {
-            self.stream = None;
-        }
+        let (index, rate) = (self.media.rate.frame(time), self.media.rate.fps());
+        self.stream
+            .take_if(|stream| (index - stream.next) as f64 > rate * 0.4);
     }
 
     /// The frame shown at `time`. Past the end, the last frame stays.

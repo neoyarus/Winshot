@@ -4,7 +4,6 @@ use crate::audio::{Mixer, Track};
 use crate::media::FileStamp;
 use crate::media::{Cancelled, Process, Rate, Temp, YUV_FILTER, check, ffmpeg, file_arg};
 use crate::model::Project;
-use crate::raster::Channels;
 use crate::render::{Options, layout};
 use crate::source::{Quality, Renderer, Source};
 use crate::timing::TimeMap;
@@ -563,7 +562,7 @@ fn encoder_args(encoder: &str, bitrate: u32, rate: Rate, quality: Fidelity) -> V
 /// Draws frames and feeds them to an encoder on another thread, so both work at once.
 fn feed(
     mut encoder: Process,
-    mut frames: impl Iterator<Item = Result<Vec<u8>>>,
+    frames: impl Iterator<Item = Result<Vec<u8>>>,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let mut pipe = encoder.stdin()?;
@@ -571,12 +570,7 @@ fn feed(
     let writer =
         std::thread::spawn(move || images.iter().all(|image| pipe.write_all(&image).is_ok()));
     let mut drawn = Ok(());
-    'frames: loop {
-        if let Err(error) = check(cancel) {
-            drawn = Err(error);
-            break;
-        }
-        let Some(frame) = frames.next() else { break };
+    'frames: for frame in frames {
         match check(cancel).and(frame) {
             Ok(mut image) => loop {
                 match sender.try_send(image) {
@@ -615,16 +609,12 @@ fn feed(
     Ok(())
 }
 
-fn raw_input(width: f64, height: f64, rate: Rate, channels: Channels) -> [String; 10] {
-    let pixels = match channels {
-        Channels::Rgba => "rgba",
-        Channels::Rgb => "rgb24",
-    };
+fn raw_input(width: f64, height: f64, rate: Rate) -> [String; 10] {
     [
         "-f",
         "rawvideo",
         "-pix_fmt",
-        pixels,
+        "rgb24",
         "-s",
         &format!("{width}x{height}"),
         "-r",
@@ -769,12 +759,7 @@ fn mp4(
             Quality::Export,
         );
         let mut command = ffmpeg();
-        command.args(raw_input(
-            f64::from(size.0),
-            f64::from(size.1),
-            rate,
-            Channels::Rgb,
-        ));
+        command.args(raw_input(f64::from(size.0), f64::from(size.1), rate));
         for file in &sound {
             command.arg("-i").arg(file_arg(&file.0));
         }
@@ -828,14 +813,10 @@ fn mp4(
             .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
             .arg(file_arg(to))
             .stdin(Stdio::piped());
-        let times = (0..schedule.count).map(|i| map.source(schedule.time(i)));
-        let frames = renderer
-            .render_sequence(times, Channels::Rgb)
-            .enumerate()
-            .map(|(i, frame)| {
-                progress(i as f64 / schedule.count as f64 * 0.99);
-                frame
-            });
+        let frames = (0..schedule.count).map(|i| {
+            progress(i as f64 / schedule.count as f64 * 0.99);
+            renderer.render(map.source(schedule.time(i)))
+        });
         feed(Process::spawn(command)?, frames, cancel)
     };
     let software = if has_encoder("libx264") == Some(false) {
@@ -871,7 +852,7 @@ fn gif(
     let samples = count.min(40);
     let mut command = ffmpeg();
     command
-        .args(raw_input(size.0, size.1, rate, Channels::Rgba))
+        .args(raw_input(size.0, size.1, rate))
         .args([
             "-vf",
             "palettegen=stats_mode=full",
@@ -883,19 +864,15 @@ fn gif(
         ])
         .arg(file_arg(&palette.0))
         .stdin(Stdio::piped());
-    let times = (0..samples).map(|i| map.source(schedule.time(i * count / samples)));
-    let frames = renderer
-        .render_sequence(times, Channels::Rgba)
-        .enumerate()
-        .map(|(i, frame)| {
-            progress(i as f64 / samples as f64 * 0.2);
-            frame
-        });
+    let frames = (0..samples).map(|i| {
+        progress(i as f64 / samples as f64 * 0.2);
+        renderer.render(map.source(schedule.time(i * count / samples)))
+    });
     feed(Process::spawn(command)?, frames, cancel)?;
 
     let mut command = ffmpeg();
     command
-        .args(raw_input(size.0, size.1, rate, Channels::Rgba))
+        .args(raw_input(size.0, size.1, rate))
         .args(["-f", "image2", "-pattern_type", "none", "-i"])
         .arg(file_arg(&palette.0))
         .args([
@@ -913,14 +890,10 @@ fn gif(
         ])
         .arg(file_arg(to))
         .stdin(Stdio::piped());
-    let times = (0..count).map(|i| map.source(schedule.time(i)));
-    let frames = renderer
-        .render_sequence(times, Channels::Rgba)
-        .enumerate()
-        .map(|(i, frame)| {
-            progress(0.2 + i as f64 / count as f64 * 0.79);
-            frame
-        });
+    let frames = (0..count).map(|i| {
+        progress(0.2 + i as f64 / count as f64 * 0.79);
+        renderer.render(map.source(schedule.time(i)))
+    });
     feed(Process::spawn(command)?, frames, cancel)
 }
 
@@ -937,49 +910,6 @@ mod tests {
     use crate::model::*;
     use crate::raster::Image;
     use crate::telemetry::Telemetry;
-
-    #[test]
-    fn packed_rgb_and_rgba_encode_the_same_yuv_samples() {
-        let (w, h) = (66, 42);
-        let mut image = Image::new(w, h);
-        for (i, p) in image.px.chunks_exact_mut(4).enumerate() {
-            let (x, y) = (i % w, i / w);
-            p.copy_from_slice(&[(x * 19 + y * 43) as u8, (y * 37) as u8, (x * 23) as u8, 255]);
-        }
-        let convert = |channels| {
-            let rate = Rate { num: 30, den: 1 };
-            let mut child = ffmpeg()
-                .args(raw_input(w as f64, h as f64, rate, channels))
-                .args([
-                    "-vf",
-                    YUV_FILTER,
-                    "-threads:v",
-                    "1",
-                    "-f",
-                    "rawvideo",
-                    "pipe:1",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(&channels.bytes(image.clone()))
-                .unwrap();
-            let output = child.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(output.stdout.len(), w * h * 3 / 2);
-            output.stdout
-        };
-        assert_eq!(convert(Channels::Rgba), convert(Channels::Rgb));
-    }
 
     struct Fixture {
         _file: Temp,

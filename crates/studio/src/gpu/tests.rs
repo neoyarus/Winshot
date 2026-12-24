@@ -5,6 +5,28 @@ use crate::telemetry::Telemetry;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::ImageEncoder;
 
+impl Gpu {
+    /// Makes reading the next picture fail, as it does when the card is lost.
+    pub(crate) fn break_readback(&mut self) {
+        let size = self.textures[&Slot::Readback].size;
+        let unreadable = Texture::new(&self.device, size, RGBA, Use::Draw).unwrap();
+        self.textures.insert(Slot::Readback, unreadable);
+    }
+
+    fn picture(
+        &mut self,
+        scene: &Scene,
+        cache: &mut Cache,
+        content: Content<'_>,
+        webcam: Option<&Image>,
+        time: f64,
+    ) -> Image {
+        let (w, h) = (scene.layout.width as usize, scene.layout.height as usize);
+        let rgb = self.render(scene, cache, content, webcam, time).unwrap();
+        Image::from_rgb(w, h, &rgb)
+    }
+}
+
 fn pattern(w: usize, h: usize, period: usize) -> Image {
     let mut image = Image::new(w, h);
     for (i, pixel) in image.px.chunks_exact_mut(4).enumerate() {
@@ -74,7 +96,7 @@ fn telemetry() -> Telemetry {
 #[test]
 fn hardware_and_warp_match_the_cpu_scene() {
     // Compile separately so a bad shader can never turn the device checks into skips.
-    Bytecode::compile().unwrap();
+    compile_all().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("art.png");
     pattern(530, 390, 4).save(&path);
@@ -186,31 +208,16 @@ fn hardware_and_warp_match_the_cpu_scene() {
                     Options::export(scale),
                     directory.path(),
                 );
-                for pair in [[0.0, 0.5], [0.576, 0.61], [0.76, 1.8]] {
-                    for (slot, time) in pair.into_iter().enumerate() {
-                        gpu.submit(
-                            &scene,
-                            &mut cache,
-                            Content::Rgba(input),
-                            Some(&webcam),
-                            time,
-                            (slot, Channels::Rgba),
-                        )
-                        .unwrap();
-                    }
-                    for (slot, time) in pair.into_iter().enumerate() {
-                        let expected = scene.render(&mut cache, input, Some(&webcam), time);
-                        let actual = gpu.read(slot).unwrap();
-                        biggest = biggest.max(compare(
-                            &expected,
-                            &actual,
-                            &format!("{name} {background:?}, scale {scale}, time {time}"),
-                        ));
-                    }
+                for time in [0.0, 0.5, 0.576, 0.61, 0.76, 1.8] {
+                    let rgba = Content::Rgba(input);
+                    let expected = scene.render(&mut cache, input, Some(&webcam), time);
+                    let actual = gpu.picture(&scene, &mut cache, rgba, Some(&webcam), time);
+                    let case = format!("{name} {background:?}, scale {scale}, time {time}");
+                    biggest = biggest.max(compare(&expected, &actual, &case));
                 }
             }
         }
-        // The first frame of a full-opacity mask must be black even when a previous frame is queued.
+        // The first frame of a full-opacity mask must be black.
         let mut project = Project::new(2.0, Look::default());
         project.censors.push(Censor {
             start_time: 1.0,
@@ -226,26 +233,10 @@ fn hardware_and_warp_match_the_cpu_scene() {
             Options::export(1.0),
             directory.path(),
         );
-        gpu.submit(
-            &scene,
-            &mut cache,
-            Content::Rgba(&content),
-            None,
-            0.99,
-            (0, Channels::Rgba),
-        )
-        .unwrap();
-        gpu.submit(
-            &scene,
-            &mut cache,
-            Content::Rgba(&content),
-            None,
-            1.0,
-            (1, Channels::Rgba),
-        )
-        .unwrap();
-        assert_eq!(gpu.read(0).unwrap(), content);
-        for pixel in gpu.read(1).unwrap().px.chunks_exact(4) {
+        let open = gpu.picture(&scene, &mut cache, Content::Rgba(&content), None, 0.99);
+        assert_eq!(open, content);
+        let hidden = gpu.picture(&scene, &mut cache, Content::Rgba(&content), None, 1.0);
+        for pixel in hidden.px.chunks_exact(4) {
             assert_eq!(pixel, [0, 0, 0, 255]);
         }
         let odd_pitch = pattern(318, 178, 2);
@@ -256,36 +247,20 @@ fn hardware_and_warp_match_the_cpu_scene() {
             Options::export(1.0),
             directory.path(),
         );
-        gpu.submit(
-            &scene,
-            &mut cache,
-            Content::Rgba(&odd_pitch),
-            None,
-            0.5,
-            (0, Channels::Rgb),
-        )
-        .unwrap();
-        assert_eq!(
-            gpu.read_bytes(0, odd_pitch.w * 3).unwrap(),
-            Channels::Rgb.bytes(odd_pitch)
-        );
+        let rgba = Content::Rgba(&odd_pitch);
+        let picture = gpu.picture(&scene, &mut cache, rgba, None, 0.5);
+        assert_eq!(picture, odd_pitch);
         eprintln!("{name}: largest channel difference {biggest}");
     }
 }
 
 fn converted(gpu: &mut Gpu, planes: &Image, matrix: Matrix, size: [usize; 2]) -> Image {
     let video = gpu.convert(planes, matrix, size).unwrap();
-    let stage = Texture::fit(
-        &mut gpu.staging[0],
-        &gpu.device,
-        size,
-        RGBA,
-        D3D11_USAGE_STAGING,
-    )
-    .unwrap();
-    // SAFETY: Both unmapped RGBA textures have the same dimensions and neither is bound.
-    unsafe { gpu.context.CopyResource(&stage.raw, &video.raw) };
-    gpu.read(0).unwrap()
+    Image {
+        w: size[0],
+        h: size[1],
+        px: gpu.read(&video, size[0] * 4).unwrap(),
+    }
 }
 
 /// Thin strokes in many colors, as on a screen full of small text.
@@ -412,14 +387,13 @@ fn planes_become_the_colors_ffmpeg_makes() {
                 );
                 let mut cache = Cache::default();
                 let content = Content::Yuv(planes, *matrix, size);
-                for (slot, time) in [0.9, 1.5].into_iter().enumerate() {
-                    let target = (slot, Channels::Rgba);
-                    gpu.submit(&scene, &mut cache, content, None, time, target)
-                        .unwrap();
-                }
-                for (slot, time) in [0.9, 1.5].into_iter().enumerate() {
+                for time in [0.9, 1.5] {
                     let expected = scene.render(&mut cache, &image, None, time);
-                    compare(&expected, &gpu.read(slot).unwrap(), &case);
+                    compare(
+                        &expected,
+                        &gpu.picture(&scene, &mut cache, content, None, time),
+                        &case,
+                    );
                 }
             }
         }

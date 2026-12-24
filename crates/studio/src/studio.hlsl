@@ -6,6 +6,7 @@ cbuffer Draw : register(b0) {
 Texture2D<float4> source : register(t0);
 Texture2D<float4> artwork : register(t1);
 Texture2D<float4> planes[3] : register(t0);
+// Nothing is bound here: Direct3D's default is linear and clamps.
 SamplerState linear_clamp : register(s0);
 
 float4 vertex(uint id : SV_VertexID) : SV_Position {
@@ -167,7 +168,7 @@ float4 mask(float4 pixel : SV_Position) : SV_Target {
         p = (floor(p / args[1].z) + 0.5) * args[1].z;
     }
     p = clamp(p / args[1].x, 0.5, args[0].zw - 0.5);
-    return source.SampleLevel(linear_clamp, p * args[2].xy, 0);
+    return float4(source.SampleLevel(linear_clamp, p * args[2].xy, 0).rgb, 1) * args[1].y;
 }
 
 // A row of four-channel render-target texels holds the encoder's packed RGB bytes.
