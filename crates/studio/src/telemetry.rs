@@ -5,11 +5,16 @@ mod placement;
 mod shapes;
 
 use crate::model::{Point, Project, Rect};
-pub(crate) use mstl::session_directory;
+pub(crate) use mstl::{session_directory, session_take};
 pub(crate) use placement::CameraTrack;
 use serde::Deserialize;
 pub(crate) use shapes::CursorImages;
 use std::path::{Path, PathBuf};
+
+/// Whether the session manifest names this file as its original recording.
+pub fn is_recording_take(video: &Path) -> bool {
+    session_take(video).as_deref() == Some(video)
+}
 
 #[derive(Deserialize)]
 #[serde(default)]
@@ -189,10 +194,23 @@ impl Telemetry {
 
     /// Reads the file beside `video`. A missing or damaged file means no telemetry.
     pub fn load(video: &Path, width: f64, height: f64) -> Self {
-        let mut telemetry = read_bounded(&Self::path(video), 256 * 1024 * 1024)
-            .and_then(|bytes| Self::parse(&bytes, width, height))
-            .or_else(|| Self::recover_cursor(video, width, height))
-            .or_else(|| mstl::load(video, width, height))
+        let take = session_take(video);
+        let primary = take.as_deref().unwrap_or(video);
+        let named = |path: &Path| {
+            read_bounded(&Self::path(path), 256 * 1024 * 1024)
+                .and_then(|bytes| Self::parse(&bytes, width, height))
+                .or_else(|| {
+                    take.as_ref()
+                        .and_then(|_| Self::recover_cursor(path, width, height))
+                })
+        };
+        let mut telemetry = named(video)
+            .or_else(|| (primary != video).then(|| named(primary)).flatten())
+            .or_else(|| {
+                take.as_ref()?
+                    .parent()
+                    .map(|dir| mstl::load(dir, width, height))
+            })
             .unwrap_or_default();
         let camera = match telemetry.camera.take() {
             Some(clip) => CameraClip {
@@ -202,8 +220,8 @@ impl Telemetry {
             // A matching basename alone does not make a second video a
             // webcam track. Only recover an unnamed camera from a validated
             // recording session, e.g. after a crash before the sidecar commit.
-            None if session_directory(video).is_some() => CameraClip {
-                path: video.with_extension("camera.mp4"),
+            None if take.is_some() => CameraClip {
+                path: primary.with_extension("camera.mp4"),
                 frame: None,
                 rounded: false,
                 placement: None,
@@ -223,7 +241,6 @@ impl Telemetry {
     // array. Accept only the recorder's complete cursor samples, scoped to a
     // validated recording session. Leave the interrupted file untouched.
     fn recover_cursor(video: &Path, width: f64, height: f64) -> Option<Self> {
-        session_directory(video)?;
         let path = Self::path(video).with_extension("partial");
         let mut bytes = read_bounded(&path, 256 * 1024 * 1024)?;
         if !bytes.starts_with(br#"{"cursor":["#) {

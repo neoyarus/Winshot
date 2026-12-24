@@ -1,8 +1,8 @@
 //! Read-only import of the WPF recorder's MSTL v1 stream.
 
-use super::{CameraClip, CameraTrack, Click, Key, Point, Telemetry, read_bounded};
+use super::{CameraClip, CameraTrack, Click, Key, Point, Telemetry, read_bounded, valid_file_name};
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 mod tests;
@@ -20,9 +20,13 @@ struct Session {
     filename: String,
 }
 
-/// The generic sidecar names belong only to the main MP4 of a recording
-/// session. A camera track or an exported edit in the same folder is unrelated.
 pub(crate) fn session_directory(video: &Path) -> Option<&Path> {
+    session_take(video)?;
+    video.parent()
+}
+
+/// Find the recording named by the manifest, even when opening its audio mix.
+pub(crate) fn session_take(video: &Path) -> Option<PathBuf> {
     let dir = video.parent()?;
     let id = dir.file_name()?.to_str()?;
     let name = video.file_name()?.to_str()?;
@@ -38,14 +42,48 @@ pub(crate) fn session_directory(video: &Path) -> Option<&Path> {
     let manifest = read_bounded(&dir.join("session.json"), 64 * 1024)?;
     let session: Session =
         serde_json::from_slice(manifest.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&manifest)).ok()?;
-    if session.version != 1 || !name.eq_ignore_ascii_case(&session.filename) {
+    if session.version != 1 || !valid_file_name(&session.filename) {
         return None;
     }
-    Some(dir)
+    if name.eq_ignore_ascii_case(&session.filename) {
+        return Some(video.to_owned());
+    }
+    let take = dir.join(&session.filename);
+    let stem = take.file_stem()?.to_str()?;
+    let mixed_stem = video.file_stem()?.to_str()?;
+    let (base, suffix) = mixed_stem.split_at_checked(stem.len())?;
+    let (tag, id) = suffix.split_at_checked("_mixed_".len())?;
+    if !base.eq_ignore_ascii_case(stem)
+        || !tag.eq_ignore_ascii_case("_mixed_")
+        || id.len() != 36
+        || uuid::Uuid::parse_str(id).is_err()
+        || !take.extension()?.eq_ignore_ascii_case("mp4")
+        || session.filename.eq_ignore_ascii_case("camera.mp4")
+        || !std::fs::symlink_metadata(&take).ok()?.is_file()
+    {
+        return None;
+    }
+    // WPF mixes predate the link file. Their manifest and sibling names
+    // identify the original take.
+    let link = video.with_extension("mix.json");
+    match std::fs::symlink_metadata(&link) {
+        Ok(_) => {
+            let bytes = read_bounded(&link, 64 * 1024)?;
+            let mix: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            if !mix["source"]
+                .as_str()?
+                .eq_ignore_ascii_case(&session.filename)
+            {
+                return None;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(take)
 }
 
-pub(super) fn load(video: &Path, width: f64, height: f64) -> Option<Telemetry> {
-    let dir = session_directory(video)?;
+pub(super) fn load(dir: &Path, width: f64, height: f64) -> Telemetry {
     let mut telemetry = read_bounded(&dir.join("cursor.mstl"), MAX_TRACK)
         .and_then(|bytes| decode(&bytes))
         .unwrap_or_default();
@@ -60,7 +98,7 @@ pub(super) fn load(video: &Path, width: f64, height: f64) -> Option<Telemetry> {
             placement,
         });
     }
-    Some(telemetry)
+    telemetry
 }
 
 enum Event<'a> {

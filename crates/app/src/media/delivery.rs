@@ -257,6 +257,16 @@ fn mixed_recording(source: &Path, volumes: [f32; 2], state: &Progress) -> Result
         windows::core::GUID::new()?
     ));
     mix_audio_with_progress(source, &file, &volumes, |p| state.report(p))?;
+    if winshot_studio::is_recording_take(source) {
+        if let Err(error) = crate::preferences::write_json(
+            &file.with_extension("mix.json"),
+            &serde_json::json!({"source": source.file_name().unwrap_or_default().to_string_lossy()}),
+        ) {
+            let _ = fs::remove_file(&file);
+            return Err(error);
+        }
+        return Ok(file);
+    }
     // The named sidecar stores relative camera paths. Preserve those paths
     // and the editable pointer when Studio opens the new file.
     let sidecar = Sidecar::path_for(source);
@@ -819,7 +829,16 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("Recording.mp4");
+        let session = dir
+            .path()
+            .join(format!("{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&session).unwrap();
+        fs::write(
+            session.join("session.json"),
+            br#"{"version":1,"filename":"Recording.mp4"}"#,
+        )
+        .unwrap();
+        let source = session.join("Recording.mp4");
         let produced = std::process::Command::new(Path::new(&ffmpeg).join("ffmpeg.exe"))
             .args([
                 "-nostdin",
@@ -856,8 +875,10 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&produced.stderr)
         );
-        let sidecar = br#"{"cursor":[],"keys":[],"camera":"Recording.camera.mp4"}"#;
+        let sidecar =
+            br#"{"cursor":[{"ms":0,"x":40,"y":45}],"keys":[],"camera":"Recording.camera.mp4"}"#;
         fs::write(Sidecar::path_for(&source), sidecar).unwrap();
+        fs::write(session.join("Recording.camera.mp4"), []).unwrap();
         let dest = mixed_recording(&source, [0.4, 0.8], &Progress::default()).unwrap();
         assert_eq!(
             winshot_recording::video_info(&source).unwrap().audio_tracks,
@@ -867,7 +888,16 @@ mod tests {
             winshot_recording::video_info(&dest).unwrap().audio_tracks,
             1
         );
-        assert_eq!(fs::read(Sidecar::path_for(&dest)).unwrap(), sidecar);
+        let link: serde_json::Value =
+            serde_json::from_slice(&fs::read(dest.with_extension("mix.json")).unwrap()).unwrap();
+        assert_eq!(link["source"], "Recording.mp4");
+        let track = winshot_studio::Telemetry::load(&dest, 320., 180.);
+        assert!(track.has_pointer());
+        assert_eq!(
+            track.camera.unwrap().path,
+            session.join("Recording.camera.mp4")
+        );
+        assert_eq!(fs::read(Sidecar::path_for(&source)).unwrap(), sidecar);
         assert_ne!(source, dest);
     }
 }
