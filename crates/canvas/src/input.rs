@@ -6,6 +6,7 @@ use egui::{
     Color32, CursorIcon, Event, EventFilter, FontId, Id, ImeEvent, Key, Modifiers, Painter, PointerButton, Pos2,
     Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
+use image::RgbaImage;
 
 use crate::color::Color;
 use crate::controls::{Control, Controls, paint_hover, resized};
@@ -24,6 +25,10 @@ pub(crate) enum Gesture {
     Draw(Box<Drawing>),
     Move(Moving),
     Lasso {
+        start: Pos2,
+        now: Pos2,
+    },
+    Crop {
         start: Pos2,
         now: Pos2,
     },
@@ -62,15 +67,17 @@ pub(crate) struct InputState {
     pressure: Option<f64>,
     /// The pointer over the canvas, in canvas units.
     pub hover: Option<Pt>,
+    /// Final constrained stroke endpoint until the pointer moves again.
+    stroke_cursor: Option<Pt>,
     long_press: Option<(f64, Pt)>,
     /// Space moves what is being drawn; this is where the pointer was last.
     carry: Option<Pt>,
     /// Holding 1 or 2 measures the gap under the pointer, vertically or horizontally.
-    auto_measure: Option<bool>,
+    pub auto_measure: Option<bool>,
     guides: (Option<f64>, Option<f64>),
     wheel: Option<Wheel>,
     toast: Option<(String, f64)>,
-    asked_for_text: Option<usize>,
+    pub asked_for_text: Option<usize>,
     caret_moved: f64,
 }
 
@@ -82,6 +89,16 @@ impl Canvas {
     ///
     /// Handles its shortcuts by taking those key events out of egui's input, so call it before reading the host's.
     pub fn show(&mut self, ui: &mut Ui, rect: egui::Rect) -> Response {
+        self.show_inner(ui, rect, true)
+    }
+
+    /// The host has already painted [Self::shown_base] into its frame. Keep
+    /// annotations, hit testing and controls live without drawing that base twice.
+    pub fn show_with_backdrop(&mut self, ui: &mut Ui, rect: egui::Rect) -> Response {
+        self.show_inner(ui, rect, false)
+    }
+
+    fn show_inner(&mut self, ui: &mut Ui, rect: egui::Rect, paint_base: bool) -> Response {
         let map = Mapping { rect, zoom: (rect.width() as f64 / self.canvas_rect().w.max(1e-6)).max(1e-6) };
         self.input.map = map;
         let id = Id::new("winshot-canvas").with(ui.id());
@@ -91,7 +108,7 @@ impl Canvas {
         if interactive {
             self.handle_input(ui, &mut response, map);
         }
-        self.paint(ui, map);
+        self.paint(ui, map, paint_base);
         response
     }
 
@@ -129,7 +146,7 @@ impl Canvas {
             let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
             ctx.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
         }
-        let keyboard = ctx.memory(|m| mine(m.focused()));
+        let keyboard = ctx.memory(|m| mine(m.focused())) && !egui::Popup::is_any_open(&ctx);
 
         let mut consumed = Vec::new();
         let mut last_move = None;
@@ -140,7 +157,12 @@ impl Canvas {
                 self.pointer_moved(p, modifiers);
             }
             match event {
-                Event::Touch { force, .. } => self.input.pressure = force.map(f64::from),
+                Event::Touch { phase, force, .. } => {
+                    self.input.pressure = match phase {
+                        egui::TouchPhase::End | egui::TouchPhase::Cancel => None,
+                        _ => force.filter(|f| f.is_finite()).map(|f| f64::from(f.clamp(0., 1.))),
+                    };
+                }
                 // A stroke needs every point; for anything else the latest one is enough.
                 Event::PointerMoved(p) if matches!(self.gesture, Gesture::Draw(_)) => self.pointer_moved(*p, modifiers),
                 Event::PointerMoved(p) => last_move = Some(*p),
@@ -170,7 +192,13 @@ impl Canvas {
                 Event::PointerButton { pos, button: PointerButton::Secondary, pressed: false, .. } => {
                     self.right_release(*pos);
                 }
-                Event::PointerGone => self.input.hover = None,
+                Event::PointerGone => {
+                    self.input.hover = None;
+                    self.input.stroke_cursor = None;
+                }
+                // Some hosts send the shortcut and the clipboard event in the
+                // same frame. Leave just the latter to the canvas or host.
+                _ if keyboard && paired_clipboard_key(event, &events) => consumed.push(i),
                 _ if keyboard && self.key_event(&ctx, event, time) => consumed.push(i),
                 _ => {}
             }
@@ -237,6 +265,7 @@ impl Canvas {
     // Pointer
 
     fn press(&mut self, painter: &Painter, at: Pos2, modifiers: Modifiers, clicks: u32, time: f64) {
+        self.input.stroke_cursor = None;
         let map = self.input.map;
         let p = map.to_canvas(at);
         self.input.press_at = at;
@@ -255,6 +284,11 @@ impl Canvas {
             self.commit_text();
         }
 
+        if self.tool == Tool::Crop && self.config.grow_to_fit && map.rect.contains(at) {
+            self.select(&[]);
+            self.gesture = Gesture::Crop { start: at, now: at };
+            return;
+        }
         let sampling = self.tool == Tool::ColorSampler;
         let through = self.tool != Tool::Select && modifiers.alt;
         if !through && !sampling {
@@ -304,7 +338,11 @@ impl Canvas {
         }
         match self.tool {
             Tool::Text => self.gesture = Gesture::TextBox { start: p, now: p },
-            Tool::ColorSampler => self.sample_color(painter.ctx(), p, modifiers.shift, time),
+            Tool::ColorSampler => {
+                if let Some((x, y)) = self.pixel_at(p) {
+                    self.copy_sample(painter.ctx(), self.color_at(x, y), time);
+                }
+            }
             Tool::Stamp => self.place_stamp(p),
             _ => {
                 if let Some(a) = self.new_drawing(p) {
@@ -361,7 +399,8 @@ impl Canvas {
                 (a.arrow_style, a.arrow_reversed) = (s.arrow_style, s.arrow_reversed);
             }
             Tool::Rectangle | Tool::Ellipse => {
-                (a.line_style, a.outline_color, a.fill) = (s.line_style, outline, s.fill);
+                let style = if outline.is_some() { LineStyle::Solid } else { s.line_style };
+                (a.line_style, a.outline_color, a.fill) = (style, outline, s.fill);
                 if tool == Tool::Rectangle {
                     a.corner_radius = s.corner_radius;
                 }
@@ -399,6 +438,7 @@ impl Canvas {
     }
 
     fn pointer_moved(&mut self, at: Pos2, modifiers: Modifiers) {
+        self.input.stroke_cursor = None;
         if let Some(wheel) = &mut self.input.wheel {
             return wheel.point_at(at);
         }
@@ -424,6 +464,7 @@ impl Canvas {
                 self.move_selected(&mut moving, p, modifiers);
                 self.gesture = Gesture::Move(moving);
             }
+            Gesture::Crop { start, .. } => self.gesture = Gesture::Crop { start, now: at },
             Gesture::Lasso { start, .. } => self.gesture = Gesture::Lasso { start, now: at },
             Gesture::TextBox { start, .. } => self.gesture = Gesture::TextBox { start, now: p },
             Gesture::SelectText => {
@@ -493,7 +534,13 @@ impl Canvas {
                     self.snap(p, &[a.id])
                 } else {
                     self.input.guides = (None, None);
-                    if square { snap_square(p, a.start) } else { snap45(p, a.start) }
+                    if square {
+                        snap_square(p, a.start)
+                    } else if a.tool == Tool::Number {
+                        p
+                    } else {
+                        snap45(p, a.start)
+                    }
                 };
                 if a.tool == Tool::Measure && self.settings.measure_clamp {
                     to = if shift { clamp_along_ray(to, a.start, area) } else { area.clamp(to) };
@@ -513,13 +560,21 @@ impl Canvas {
             Gesture::Move(m) => self.finish_moving(m),
             Gesture::Lasso { start, now } => {
                 let area = map.rect_to_canvas(egui::Rect::from_two_pos(start, now));
-                if start.distance(now) > 3.0 {
+                if area.has_area() {
                     let inside = |a: &&Arc<Annotation>| a.is_movable() && area.touches(a.bounds());
                     let mut ids = self.selection.clone();
                     ids.extend(self.doc.annotations.iter().filter(inside).map(|a| a.id));
-                    ids.sort_unstable();
-                    ids.dedup();
                     self.select(&ids);
+                }
+            }
+            Gesture::Crop { start, .. } => {
+                let area = egui::Rect::from_two_pos(start, at);
+                if area.width() > 5.
+                    && area.height() > 5.
+                    && let Some(r) = map.rect_to_canvas(area).intersect(self.canvas_rect())
+                {
+                    let pixel = |x: f64| (x * self.scale).round() as u32;
+                    self.crop(pixel(r.x), pixel(r.y), pixel(r.w), pixel(r.h));
                 }
             }
             Gesture::TextBox { start, .. } => {
@@ -569,6 +624,7 @@ impl Canvas {
                         self.waiting.push(WaitingForText::Marker(a.id));
                     }
                 }
+                self.input.stroke_cursor = a.points.as_ref().and_then(|points| points.last().copied());
                 self.commit(a);
             }
             Tool::Number | Tool::Loupe => self.commit(a),
@@ -614,22 +670,18 @@ impl Canvas {
         let delta = p - m.from;
         self.input.guides = (None, None);
         let Some(control) = m.control else {
-            let bounds =
-                self.selection.iter().filter_map(|id| m.before.get(*id)).map(|a| a.bounds()).reduce(Rect::union);
-            let Some(bounds) = bounds else { return };
-            let delta = if modifiers.alt { delta } else { delta + self.snap_box(bounds.offset(delta)) };
-            for id in self.selection.clone() {
+            let selected = self.selection.clone();
+            let Some(first) = selected.first().and_then(|id| m.before.get(*id)) else { return };
+            // WPF anchors the group at the first selected object's top left.
+            let origin = first.bounds().min();
+            let delta = if modifiers.alt { delta } else { self.snap(origin + delta, &selected) - origin };
+            for id in selected {
                 self.put_moved(m, id, |a| a.translate(delta));
             }
             return;
         };
-        let id = self.selection[0];
-        let Some(before) = m.before.get(id).cloned() else { return };
+        let Some(&id) = self.selection.first() else { return };
         let snapped = match control {
-            Control::Waypoint(_) if modifiers.shift && !before.has_extra_waypoints() => {
-                let fixed = if control == Control::Waypoint(0) { before.end } else { before.start };
-                snap45(p, fixed)
-            }
             Control::Waypoint(_) if !modifiers.alt => self.snap(p, &[id]),
             _ => p,
         };
@@ -640,17 +692,9 @@ impl Canvas {
                 let mut angle = a.rotation + to.y.atan2(to.x) - from.y.atan2(from.x);
                 let step = std::f64::consts::PI / 12.0;
                 if modifiers.shift {
-                    angle = (angle / step).round() * step;
-                } else {
-                    // Upright is easy to find again.
-                    let right = std::f64::consts::FRAC_PI_2;
-                    let nearest = (angle / right).round() * right;
-                    if (angle - nearest).abs() < 0.03 {
-                        angle = nearest;
-                    }
+                    angle = (angle / step).round_ties_even() * step;
                 }
-                let turn = std::f64::consts::TAU;
-                a.rotation = (angle + turn / 2.0).rem_euclid(turn) - turn / 2.0;
+                a.rotation = angle;
             }
             Control::LoupeSource => a.loupe_source = a.loupe_source.map(|r| r.offset(delta)),
             Control::LoupeSourceSize => {
@@ -666,26 +710,16 @@ impl Canvas {
                 a.start = points[0];
                 a.end = points[points.len() - 1];
                 a.anchors = (points.len() > 2).then_some(points);
+                a.control = None;
             }
             Control::Resize(side) => {
                 let r = a.bounds();
                 let handle = |r: Rect| r.center() + pt(side.0 as f64 * r.w / 2.0, side.1 as f64 * r.h / 2.0);
-                let keep = a.tool == Tool::Loupe || (a.tool == Tool::Stamp) != modifiers.shift;
-                // Text wraps to the box instead of being stretched.
-                let keep = if a.tool == Tool::Text { modifiers.shift } else { keep };
                 let target = handle(r) + delta.rotated(-a.rotation);
-                let next = resized(r, side, target, keep.then_some(r.w / r.h.max(1.0)));
+                let next = resized(r, side, target, modifiers.shift.then_some(r.w / r.h.max(1.0)));
                 a.fit_to(next);
                 if a.tool == Tool::Text {
                     a.fit_text();
-                }
-                if a.rotation != 0.0 {
-                    // The box turns about its center, which moved. Put the opposite side back where it was.
-                    let next = a.bounds();
-                    let fixed = |r: Rect| r.center() - pt(side.0 as f64 * r.w / 2.0, side.1 as f64 * r.h / 2.0);
-                    let was = fixed(r).rotated_about(r.center(), a.rotation);
-                    let is = fixed(next).rotated_about(next.center(), a.rotation);
-                    a.translate(was - is);
                 }
             }
             Control::Delete | Control::EditText => {}
@@ -712,6 +746,14 @@ impl Canvas {
             }
             return;
         }
+        if matches!(m.control, Some(Control::Resize(_)))
+            && let Some(&id) = self.selection.first()
+            && let Some(a) = self.doc.get_mut(id)
+            && a.tool == Tool::Text
+            && a.has_text()
+        {
+            a.text_image = crate::draw::text_snapshot(a);
+        }
         self.history.push(m.before, &mut self.doc);
         self.after_move();
     }
@@ -731,6 +773,7 @@ impl Canvas {
 
     pub(crate) fn cancel_gesture(&mut self) {
         self.input.guides = (None, None);
+        self.input.stroke_cursor = None;
         self.input.long_press = None;
         self.input.carry = None;
         self.input.wheel = None;
@@ -755,8 +798,7 @@ impl Canvas {
         if !self.settings.snap_guides {
             return (xs, ys);
         }
-        let others =
-            self.doc.annotations.iter().filter(|a| !except.contains(&a.id) && a.is_movable()).map(|a| a.bounds());
+        let others = self.doc.annotations.iter().filter(|a| !except.contains(&a.id)).map(|a| a.bounds());
         for r in std::iter::once(self.canvas_rect()).chain(others) {
             xs.extend([r.x, r.right(), r.center().x]);
             ys.extend([r.y, r.bottom(), r.center().y]);
@@ -767,19 +809,9 @@ impl Canvas {
     fn snap(&mut self, p: Pt, except: &[u64]) -> Pt {
         let (xs, ys) = self.snap_lines(except);
         let reach = 5.0 / self.input.map.zoom;
-        let (x, y) = (nearest(&xs, &[p.x], reach), nearest(&ys, &[p.y], reach));
-        self.input.guides = (x.map(|v| v.0), y.map(|v| v.0));
-        p + pt(x.map_or(0.0, |v| v.1), y.map_or(0.0, |v| v.1))
-    }
-
-    /// How far to shift a moving box so one of its edges or its middle lines up.
-    fn snap_box(&mut self, r: Rect) -> Pt {
-        let (xs, ys) = self.snap_lines(&self.selection);
-        let reach = 5.0 / self.input.map.zoom;
-        let x = nearest(&xs, &[r.x, r.center().x, r.right()], reach);
-        let y = nearest(&ys, &[r.y, r.center().y, r.bottom()], reach);
-        self.input.guides = (x.map(|v| v.0), y.map(|v| v.0));
-        pt(x.map_or(0.0, |v| v.1), y.map_or(0.0, |v| v.1))
+        let (x, y) = (nearest(&xs, p.x, reach), nearest(&ys, p.y, reach));
+        self.input.guides = (x, y);
+        pt(x.unwrap_or(p.x), y.unwrap_or(p.y))
     }
 
     fn long_press(&mut self, ctx: &egui::Context, time: f64) {
@@ -837,23 +869,40 @@ impl Canvas {
         (q.x >= 0.0 && q.y >= 0.0 && q.x < w as f64 && q.y < h as f64).then_some((q.x as u32, q.y as u32))
     }
 
-    fn shown_base(&self) -> &Picture {
+    /// The current source or host-adjusted preview, without annotations.
+    pub fn shown_base(&self) -> &Picture {
         self.display_base.as_ref().unwrap_or(&self.doc.base)
     }
 
     fn color_at(&self, x: u32, y: u32) -> Color {
-        let [r, g, b, _] = self.shown_base().image().get_pixel(x, y).0;
-        Color::rgb(r, g, b)
+        sample_pixel(self.shown_base().image(), x, y)
     }
 
-    fn sample_color(&mut self, ctx: &egui::Context, p: Pt, use_it: bool, time: f64) {
-        let Some((x, y)) = self.pixel_at(p) else { return };
-        let color = self.color_at(x, y);
+    fn copy_sample(&mut self, ctx: &egui::Context, color: Color, time: f64) {
         ctx.copy_text(color.hex());
         self.input.toast = Some((self.translate("Copied %@").replace("%@", &color.hex()), time + 2.0));
         self.events.push(CanvasEvent::ColorPicked(color));
-        if use_it {
-            self.apply_color(color, None);
+        ctx.request_repaint();
+    }
+
+    /// Allow the eyedropper to sample the frozen display outside the capture.
+    /// The canvas itself handles points inside the selected area.
+    pub fn show_external_sampler(&mut self, ui: &mut Ui, image: &RgbaImage, screen: egui::Rect, selected: egui::Rect) {
+        if self.tool != Tool::ColorSampler
+            || !self.config.interactive
+            || self.input.wheel.is_some()
+            || egui::Popup::is_any_open(ui.ctx())
+            || !ui.rect_contains_pointer(screen)
+        {
+            return;
+        }
+        let Some(at) = ui.ctx().pointer_hover_pos().filter(|p| !selected.contains(*p)) else { return };
+        let Some((x, y)) = external_pixel(image, screen, at) else { return };
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        Self::paint_magnifier(ui.painter(), at, image, x, y);
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            self.select(&[]);
+            self.copy_sample(ui.ctx(), sample_pixel(image, x, y), ui.input(|i| i.time));
         }
     }
 
@@ -872,9 +921,9 @@ impl Canvas {
         };
         let first = (0..at).rev().take_while(same).last().unwrap_or(at);
         let last = (at + 1..limit).take_while(same).last().unwrap_or(at);
-        // From the start of the first pixel to the end of the last one.
-        let (first, last) = (first as f64, last as f64 + 1.0);
-        let middle = if vertical { x } else { y } as f64 + 0.5;
+        // The ruler connects the matching pixel coordinates, as in WPF.
+        let (first, last) = (first as f64, last as f64);
+        let middle = if vertical { x } else { y } as f64;
         let place = |v: f64| if vertical { pt(middle, v) } else { pt(v, middle) } / self.scale;
         let color = self.color_for(Tool::Measure);
         let mut a = Annotation::new(Tool::Measure, place(first), place(last), color, self.settings.stroke_width);
@@ -938,6 +987,10 @@ impl Canvas {
         self.commit_text();
         let Some(a) = self.doc.get(id).filter(|a| a.tool == Tool::Text).cloned() else { return };
         self.select(&[id]);
+        if a.text_image.is_some() && !a.has_text() {
+            // A legacy bitmap without an editable text run must survive a double-click.
+            return;
+        }
         self.adopt_text_style(&a);
         let rich = a.styled_text().unwrap_or_default();
         let mut frame = a.text_rect.unwrap_or(a.bounds());
@@ -997,11 +1050,12 @@ impl Canvas {
         if matches!(self.gesture, Gesture::SelectText) {
             self.gesture = Gesture::None;
         }
-        let Some((a, _)) = made else { return };
+        let Some((mut a, _)) = made else { return };
         let empty = edit.is_empty();
         match edit.original {
             None if empty => {}
             None => {
+                a.text_image = crate::draw::text_snapshot(&a);
                 self.add(a);
             }
             Some(original) if empty => {
@@ -1011,6 +1065,7 @@ impl Canvas {
             Some(original) => {
                 let unchanged = a.rich_text == original.styled_text() && a.same_text_look(&original);
                 if !unchanged && let Some(i) = self.doc.index(original.id) {
+                    a.text_image = crate::draw::text_snapshot(&a);
                     self.history.checkpoint(&mut self.doc);
                     self.doc.annotations[i] = Arc::new(a);
                 }
@@ -1032,11 +1087,37 @@ impl Canvas {
 
     /// Handles an event and tells whether it was meant for the canvas.
     fn key_event(&mut self, ctx: &egui::Context, event: &Event, time: f64) -> bool {
+        // egui-winit sends these clipboard actions in place of their key
+        // events. A user-assigned undo or redo still takes precedence.
+        let clipboard_key = match event {
+            Event::Copy => Some(Key::C),
+            Event::Cut => Some(Key::X),
+            Event::Paste(_) => Some(Key::V),
+            _ => None,
+        };
+        if let Some(key) = clipboard_key {
+            let modifiers = ctx.input(|i| i.modifiers);
+            let matches = |binding: &egui::KeyboardShortcut| {
+                key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
+            };
+            let undo = self.config.shortcuts.undo.iter().any(matches);
+            if undo || self.config.shortcuts.redo.iter().any(matches) {
+                self.input.caret_moved = time;
+                self.step_history(undo);
+                self.sync_letter_style();
+                return true;
+            }
+        }
         if self.text_edit.is_some() {
             return self.text_event(ctx, event, time);
         }
         match event {
-            Event::Copy if !self.selection.is_empty() => self.copy(),
+            Event::Copy if !self.selection.is_empty() => {
+                // Even if the clipboard is busy the command was for the
+                // selection. Don't let the host copy the whole screenshot.
+                self.copy();
+                true
+            }
             Event::Cut if !self.selection.is_empty() => {
                 let copied = self.copy();
                 if copied {
@@ -1078,6 +1159,15 @@ impl Canvas {
         }
         if modifiers.command_only() {
             match key {
+                Key::C if !self.selection.is_empty() => {
+                    self.copy();
+                }
+                Key::X if !self.selection.is_empty() => {
+                    if self.copy() {
+                        self.delete_selection();
+                    }
+                }
+                Key::V => return self.paste(),
                 Key::D if !self.selection.is_empty() => self.duplicate_selection(),
                 Key::A if self.doc.annotations.iter().any(|a| a.is_movable()) => {
                     let all = self.doc.annotations.iter().filter(|a| a.is_movable());
@@ -1167,7 +1257,11 @@ impl Canvas {
         self.input.caret_moved = time;
         match event {
             Event::Text(text) => edit.insert(text),
-            Event::Paste(text) => edit.insert(&text.replace("\r\n", "\n")),
+            Event::Paste(text) => {
+                if !text.is_empty() {
+                    edit.insert(&text.replace("\r\n", "\n"));
+                }
+            }
             Event::Copy | Event::Cut => {
                 let text = edit.selected_text();
                 if !text.is_empty() {
@@ -1282,20 +1376,22 @@ impl Canvas {
         Some(match self.tool {
             Tool::Select if over => CursorIcon::Move,
             Tool::Select => CursorIcon::Default,
-            Tool::Pencil | Tool::Marker => CursorIcon::Crosshair,
+            Tool::Pencil | Tool::Marker | Tool::Crop => CursorIcon::Crosshair,
             _ if over => CursorIcon::Move,
             Tool::Text => CursorIcon::Text,
             _ => CursorIcon::Crosshair,
         })
     }
 
-    fn paint(&mut self, ui: &mut Ui, map: Mapping) {
+    fn paint(&mut self, ui: &mut Ui, map: Mapping, paint_base: bool) {
         let time = ui.input(|i| i.time);
         // Annotations end at the edge of the image, as they do in the export.
         let inside = ui.painter().with_clip_rect(ui.clip_rect().intersect(map.rect));
         let painter = ui.painter().clone();
         let under = self.under_while_moving();
-        self.view.paint_base(&inside, map, &under.0);
+        if paint_base {
+            self.view.paint_base(&inside, map, &under.0);
+        }
 
         let moving: Vec<u64> = match &self.gesture {
             Gesture::Move(m) if m.moved => self.selection.clone(),
@@ -1309,7 +1405,7 @@ impl Canvas {
         let mut opacity = 1.0;
         match &self.gesture {
             Gesture::Draw(d) => live.push(Arc::new(d.a.clone())),
-            Gesture::None => {
+            Gesture::None if self.config.interactive => {
                 if let Some(line) = self.auto_measure() {
                     live.push(Arc::new(line));
                 } else if let Some((preview, alpha)) = self.tool_preview() {
@@ -1348,6 +1444,10 @@ impl Canvas {
                 let r = egui::Rect::from_two_pos(start, now);
                 painter.rect(r, 0.0, Color::BLUE.with_alpha(0.1), Stroke::new(1.0_f32, blue), StrokeKind::Middle);
             }
+            Gesture::Crop { start, now } => {
+                let r = egui::Rect::from_two_pos(start, now);
+                inside.rect_stroke(r, 0., Stroke::new(1_f32, Color32::WHITE), StrokeKind::Middle);
+            }
             Gesture::TextBox { start, now } => {
                 let r = egui::Rect::from_two_pos(map.to_screen(start), map.to_screen(now));
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, blue), StrokeKind::Middle);
@@ -1363,8 +1463,9 @@ impl Canvas {
         }
         if self.tool == Tool::ColorSampler
             && let Some(p) = self.input.hover
+            && let Some((x, y)) = self.pixel_at(p)
         {
-            self.paint_magnifier(&painter, map, p);
+            Self::paint_magnifier(&painter, map.to_screen(p), self.shown_base().image(), x, y);
         }
         if let Some(wheel) = &self.input.wheel {
             wheel.paint(&painter, self.settings.color);
@@ -1407,6 +1508,10 @@ impl Canvas {
         else {
             return;
         };
+        let p = self.input.stroke_cursor.unwrap_or(p);
+        if !self.canvas_rect().contains(p) {
+            return;
+        }
         let s = &self.settings;
         let at = map.to_screen(p);
         match self.tool {
@@ -1476,12 +1581,10 @@ impl Canvas {
     }
 
     /// The pixels around the eyedropper, enlarged, with the color's code.
-    fn paint_magnifier(&self, painter: &Painter, map: Mapping, p: Pt) {
-        let Some((x, y)) = self.pixel_at(p) else { return };
+    fn paint_magnifier(painter: &Painter, at: Pos2, image: &RgbaImage, x: u32, y: u32) {
         const RADIUS: i64 = 5;
         const CELL: f32 = 8.0;
         let size = (2 * RADIUS + 1) as f32 * CELL;
-        let at = map.to_screen(p);
         let bounds = painter.clip_rect();
         let mut min = at + vec2(18.0, 18.0);
         if min.x + size > bounds.right() {
@@ -1493,11 +1596,14 @@ impl Canvas {
         let border = Stroke::new(1.0_f32, Color32::from_white_alpha(217));
         let frame = egui::Rect::from_min_size(min, vec2(size, size + 20.0));
         painter.rect(frame, 4.0, Color32::from_black_alpha(215), border, StrokeKind::Outside);
-        let [w, h] = self.size().map(i64::from);
+        let (w, h) = (i64::from(image.width()), i64::from(image.height()));
         for row in -RADIUS..=RADIUS {
             for column in -RADIUS..=RADIUS {
-                let color =
-                    self.color_at((x as i64 + column).clamp(0, w - 1) as u32, (y as i64 + row).clamp(0, h - 1) as u32);
+                let color = sample_pixel(
+                    image,
+                    (x as i64 + column).clamp(0, w - 1) as u32,
+                    (y as i64 + row).clamp(0, h - 1) as u32,
+                );
                 let cell = min + vec2((column + RADIUS) as f32, (row + RADIUS) as f32) * CELL;
                 painter.rect_filled(egui::Rect::from_min_size(cell, Vec2::splat(CELL)), 0.0, color);
             }
@@ -1505,7 +1611,7 @@ impl Canvas {
         let middle = egui::Rect::from_min_size(min + Vec2::splat(RADIUS as f32 * CELL), Vec2::splat(CELL));
         painter.rect_stroke(middle, 0.0, border, StrokeKind::Outside);
         let caption = pos2(frame.center().x, frame.bottom() - 10.0);
-        let hex = self.color_at(x, y).hex();
+        let hex = sample_pixel(image, x, y).hex();
         painter.text(caption, egui::Align2::CENTER_CENTER, hex, FontId::monospace(11.0), Color32::WHITE);
     }
 
@@ -1525,10 +1631,39 @@ impl Canvas {
     }
 }
 
-/// The guide nearest to any of the `edges`, and the distance to it.
-fn nearest(lines: &[f64], edges: &[f64], reach: f64) -> Option<(f64, f64)> {
-    let pairs = lines.iter().flat_map(|l| edges.iter().map(move |e| (*l, l - e)));
-    pairs.filter(|(_, d)| d.abs() <= reach).min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+fn sample_pixel(image: &RgbaImage, x: u32, y: u32) -> Color {
+    let [r, g, b, _] = image.get_pixel(x, y).0;
+    Color::rgb(r, g, b)
+}
+
+fn external_pixel(image: &RgbaImage, screen: egui::Rect, at: Pos2) -> Option<(u32, u32)> {
+    let (w, h) = image.dimensions();
+    if w == 0 || h == 0 || !screen.is_positive() || !screen.contains(at) {
+        return None;
+    }
+    let uv = (at - screen.min) / screen.size();
+    Some((((uv.x * w as f32) as u32).min(w - 1), ((uv.y * h as f32) as u32).min(h - 1)))
+}
+
+fn paired_clipboard_key(event: &Event, events: &[Event]) -> bool {
+    let Event::Key { key, modifiers, pressed: true, .. } = event else { return false };
+    modifiers.command_only()
+        && match key {
+            Key::C => events.iter().any(|e| matches!(e, Event::Copy)),
+            Key::X => events.iter().any(|e| matches!(e, Event::Cut)),
+            Key::V => events.iter().any(|e| matches!(e, Event::Paste(_))),
+            _ => false,
+        }
+}
+
+fn nearest(lines: &[f64], point: f64, reach: f64) -> Option<f64> {
+    // A tie goes to the last guide, in drawing order.
+    lines
+        .iter()
+        .rev()
+        .copied()
+        .filter(|l| (l - point).abs() <= reach)
+        .min_by(|a, b| (a - point).abs().total_cmp(&(b - point).abs()))
 }
 
 fn stamp_rect(stamp: &Picture, center: Pt, size: f64) -> Rect {

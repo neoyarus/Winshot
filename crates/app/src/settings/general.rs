@@ -3,7 +3,7 @@ use crate::{host::Host, platform, style};
 use anyhow::{Context as _, Result};
 use egui::*;
 use winshot_canvas::{Color, Theme};
-use winshot_resources::{LANGUAGES, icon_button, select_language, tr};
+use winshot_resources::{LANGUAGES, select_language, tr};
 
 const TRAY_SYMBOLS: [&str; 12] = [
     "camera.viewfinder",
@@ -131,7 +131,9 @@ fn administrator(ui: &mut Ui, enabled: bool, busy: bool, connected: bool) -> Opt
         ui.horizontal_wrapped(|ui| {
             let mut requested = enabled || busy;
             let toggle = ui
-                .add_enabled_ui(!busy, |ui| {
+                // Initial setup is a single explicit consent request. An
+                // existing connection can still be disabled during a retry.
+                .add_enabled_ui(!busy || enabled, |ui| {
                     check(ui, &mut requested, tr("Run as administrator"))
                 })
                 .inner;
@@ -160,7 +162,7 @@ impl Settings {
         let prefs = &mut host.prefs;
         section(ui, "Language");
         let mut language = prefs.language().to_owned();
-        let mut languages = vec![(String::new(), tr("Follow System"))];
+        let mut languages = vec![(String::new(), "System Default".to_owned())];
         languages.extend(
             LANGUAGES
                 .iter()
@@ -178,7 +180,11 @@ impl Settings {
                 },
             );
             apply_language(ui.ctx(), &language);
+            self.appearance = None;
         }
+        indented(ui, |ui| {
+            hint(ui, tr("Restart the app to fully apply the new language."))
+        });
 
         section(ui, "Application");
         let mut startup = Ok(());
@@ -211,17 +217,22 @@ impl Settings {
         });
         let mode = [("default", "Default"), ("symbol", "Custom symbol")];
         choice(ui, prefs, "Menu bar icon:", "statusBarIconMode", &mode);
-        if prefs.text("statusBarIconMode", "default") == "symbol" {
-            let current = prefs.string("statusBarIconSymbolName", "");
-            row_text(ui, "", |ui| {
-                ui.spacing_mut().item_spacing = vec2(3., 3.);
-                for name in TRAY_SYMBOLS {
-                    if icon_button(ui, name, "", current == name).clicked() {
-                        prefs.set("statusBarIconSymbolName", name);
-                    }
+        let custom = prefs.text("statusBarIconMode", "default") == "symbol";
+        indented(ui, |ui| {
+            ui.add_enabled_ui(custom, |ui| {
+                let mut current = prefs.string("statusBarIconSymbolName", "");
+                let mut presets = vec![(String::new(), tr("Presets"))];
+                presets.extend(TRAY_SYMBOLS.map(|name| (name.to_owned(), name.to_owned())));
+                if !TRAY_SYMBOLS.contains(&current.as_str()) {
+                    current.clear();
+                }
+                if choose(ui, "statusBarIconSymbolName", &mut current, &presets)
+                    && !current.is_empty()
+                {
+                    prefs.set("statusBarIconSymbolName", current);
                 }
             });
-        }
+        });
         indented(ui, |ui| {
             ui.horizontal(|ui| {
                 let label = tr("Enable macshot:// URL scheme").replace("Winshot://", "winshot://");
@@ -281,9 +292,8 @@ impl Settings {
             .enumerate()
             .map(|(i, (name, _))| (Some(i), tr(name)))
             .collect();
-        if selected.is_none() {
-            items.push((None, tr("Custom")));
-        }
+        items.push((None, tr("Custom")));
+        ui.add_space(6.);
         if row(ui, "Theme:", |ui| {
             choose(ui, "theme", &mut selected, &items)
         }) && let Some(index) = selected
@@ -292,17 +302,28 @@ impl Settings {
         }
         // The light appearance has its own icon and background colors.
         let editable = prefs.text("hudAppearance", "dark") != "light";
+        ui.add_space(6.);
         row_text(ui, "", |ui| {
             for (name, color, enabled) in [
                 ("Accent", &mut theme.accent, true),
                 ("Icon", &mut theme.icon, editable),
                 ("Background", &mut theme.background, editable),
             ] {
-                ui.add_enabled_ui(enabled, |ui| {
-                    color_well(ui, Id::new(("theme color", name)), color, name, false);
-                    ui.label(RichText::new(tr(name)).size(12.).color(style::SOFT));
-                });
-                ui.add_space(6.);
+                let label = tr(name);
+                let caption = RichText::new(label).size(11.).weak();
+                let text = WidgetText::from(caption).into_galley(ui, None, 112., TextStyle::Small);
+                ui.allocate_ui_with_layout(
+                    vec2(text.size().x.max(44.), 48.),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.;
+                        ui.add_enabled_ui(enabled, |ui| {
+                            color_well(ui, Id::new(("theme color", name)), color, name, false);
+                        });
+                        ui.label(text);
+                    },
+                );
+                ui.add_space(12.);
             }
         });
         for (key, old, new) in [
@@ -361,7 +382,7 @@ mod tests {
         for (enabled, busy, connected, status, click, expected) in [
             (false, false, false, None, toggle, Some(true)),
             (false, true, false, Some("Waiting..."), toggle, None),
-            (true, true, false, Some("Waiting..."), toggle, None),
+            (true, true, false, Some("Waiting..."), toggle, Some(false)),
             (true, false, true, Some("Connected"), toggle, Some(false)),
             (true, false, false, disconnected, "Retry", Some(true)),
             (true, false, false, disconnected, toggle, Some(false)),

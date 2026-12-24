@@ -158,6 +158,22 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_reconnecting_session_cannot_enable_itself_again() {
+        let mut admin = Admin::new(&Prefs::default(), true);
+        let connection = admin.generation;
+        admin
+            .finish(connection, Status::Connected)
+            .unwrap()
+            .unwrap();
+        assert!(admin.finish(connection, Status::Reconnecting).is_none());
+        assert!(admin.busy() && admin.enabled() && !admin.connected());
+        admin.stop();
+        admin.enabled = false;
+        assert!(admin.finish(connection, Status::Connected).is_none());
+        assert!(!admin.busy() && !admin.enabled() && !admin.connected());
+    }
+
+    #[test]
     fn isolated_sessions_cannot_install_or_connect() {
         let mut prefs = Prefs::default();
         prefs.set(ENABLED, true);

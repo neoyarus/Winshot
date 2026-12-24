@@ -190,7 +190,7 @@ impl SidecarWriter {
         let path = Sidecar::path_for(video);
         let staging = path.with_extension("partial");
         let mut out = BufWriter::new(
-            File::create(&staging)
+            File::create_new(&staging)
                 .with_context(|| format!("could not create {}", staging.display()))?,
         );
         out.write_all(b"{\"cursor\":[")?;
@@ -423,6 +423,16 @@ mod tests {
             std::fs::read_dir(video.parent().unwrap()).unwrap().count(),
             0
         );
+    }
+
+    #[test]
+    fn a_previous_incomplete_pointer_track_is_never_truncated() {
+        let dir = TempDir::new("sidecar-collision");
+        let video = dir.file("a.mp4");
+        let partial = dir.file("a.winshot.partial");
+        std::fs::write(&partial, b"old measurements").unwrap();
+        assert!(SidecarWriter::new(&video, Default::default(), (0, 0)).is_err());
+        assert_eq!(std::fs::read(partial).unwrap(), b"old measurements");
     }
 
     #[test]

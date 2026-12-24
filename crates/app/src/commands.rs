@@ -2,13 +2,17 @@ use crate::{
     action::{self, Action, Request},
     capture::Goal,
     host::{Host, Role},
-    output::image_dialog,
+    output::IMAGE_EXTENSIONS,
     platform::{self, clipboard},
 };
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 use winshot_resources::tr;
-use winshot_storage::{Project, load_image};
+use winshot_storage::{Project, load_image_with_scale};
+
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "m4v", "mkv", "avi", "wmv", "webm", "mpeg", "mpg", "gif",
+];
 
 impl Host {
     pub fn request(&mut self, request: Request) -> Result<()> {
@@ -39,6 +43,7 @@ impl Host {
                 };
                 self.capture(Goal::Translate(lang))?;
             }
+            Request::CopyHistory(id) => self.copy_history_entry(id),
             Request::Edit(id) => {
                 let history = self.history.clone();
                 self.job(
@@ -76,8 +81,13 @@ impl Host {
                 Update => self.check_updates(true),
                 ClearHistory => self.clear_history(),
                 OpenImage => {
-                    let files = image_dialog()
-                        .add_filter("Winshot", &["winshot"])
+                    let mut extensions = vec!["winshot"];
+                    extensions.extend_from_slice(IMAGE_EXTENSIONS);
+                    let files = rfd::FileDialog::new()
+                        .set_title(tr(
+                            "Choose an image or macshot project to open in the editor",
+                        ))
+                        .add_filter(tr("Open Image..."), &extensions)
                         .pick_files();
                     for p in files.unwrap_or_default() {
                         self.post(Request::Open(p));
@@ -85,21 +95,15 @@ impl Host {
                 }
                 OpenVideo => {
                     let files = rfd::FileDialog::new()
-                        .set_title(tr("Open Video..."))
-                        .add_filter(
-                            tr("Video"),
-                            &[
-                                "mp4", "mov", "m4v", "mkv", "avi", "wmv", "webm", "mpeg", "mpg",
-                                "gif",
-                            ],
-                        )
+                        .set_title(tr("Choose a video to open in macshot editor"))
+                        .add_filter(tr("Open Video..."), VIDEO_EXTENSIONS)
                         .pick_files();
                     for p in files.unwrap_or_default() {
                         self.open_file(p, true)?;
                     }
                 }
                 Recordings => {
-                    let dir = self.paths.recordings(&self.prefs);
+                    let dir = self.paths.data.join("Recordings");
                     std::fs::create_dir_all(&dir)?;
                     platform::reveal(&dir)?;
                 }
@@ -108,13 +112,15 @@ impl Host {
                         bail!("Clipboard access is disabled during a self-test");
                     }
                     self.job(
-                        move || clipboard::image(action == Pin),
-                        move |host, pixels| {
+                        move || clipboard::image_with_scale(action == Pin),
+                        move |host, (pixels, scale)| {
                             if action == Pin {
-                                host.pin(pixels, None);
+                                host.pin_scaled(pixels, scale, None);
                                 Ok(())
                             } else {
-                                host.edit_project(Project::new(pixels), None, None)
+                                let mut project = Project::new(pixels);
+                                project.scale = scale;
+                                host.edit_import(project)
                             }
                         },
                     );
@@ -129,14 +135,17 @@ impl Host {
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        if video
-            || matches!(
-                ext.as_str(),
-                "mp4" | "mov" | "m4v" | "mkv" | "avi" | "wmv" | "webm" | "mpeg" | "mpg"
-            )
-        {
+        if video && ext == "gif" {
+            crate::gallery::open_gif(self, path);
+            return Ok(());
+        }
+        if video || (ext != "gif" && VIDEO_EXTENSIONS.contains(&ext.as_str())) {
             return self.studio(path);
         }
+        if ext != "winshot" && !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+            return Ok(());
+        }
+        let path = std::path::absolute(path)?;
         if self.focus_editor(Some(&path), None) {
             return Ok(());
         }
@@ -146,13 +155,20 @@ impl Host {
                 let result = if project {
                     Project::open_with_recovery(&path)
                 } else {
-                    load_image(&path).map(|image| (Project::new(image), false))
+                    load_image_with_scale(&path).map(|(image, scale)| {
+                        let mut project = Project::new(image);
+                        project.scale = scale;
+                        (project, false)
+                    })
                 };
                 let (image, recovered) = result
                     .with_context(|| format!("{} “{}”", tr("Could not open"), path.display()))?;
                 Ok((image, (project && !recovered).then_some(path), recovered))
             },
             |app, (image, path, recovered)| {
+                if path.is_none() && !recovered {
+                    return app.edit_import(image);
+                }
                 app.edit_project(image, None, path)?;
                 if recovered {
                     app.recovery_notice();

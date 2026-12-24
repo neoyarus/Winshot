@@ -5,6 +5,7 @@ mod placement;
 mod shapes;
 
 use crate::model::{Point, Project, Rect};
+pub(crate) use mstl::session_directory;
 pub(crate) use placement::CameraTrack;
 use serde::Deserialize;
 pub(crate) use shapes::CursorImages;
@@ -109,7 +110,7 @@ pub struct CameraClip {
 
 /// Check Windows file names even when parsing on another operating system.
 /// Reject device names, alternate streams and either kind of path separator.
-fn camera_name(name: &str) -> bool {
+pub(crate) fn valid_file_name(name: &str) -> bool {
     if name.is_empty()
         || name.ends_with(['.', ' '])
         || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
@@ -190,6 +191,7 @@ impl Telemetry {
     pub fn load(video: &Path, width: f64, height: f64) -> Self {
         let mut telemetry = read_bounded(&Self::path(video), 256 * 1024 * 1024)
             .and_then(|bytes| Self::parse(&bytes, width, height))
+            .or_else(|| Self::recover_cursor(video, width, height))
             .or_else(|| mstl::load(video, width, height))
             .unwrap_or_default();
         let camera = match telemetry.camera.take() {
@@ -197,12 +199,16 @@ impl Telemetry {
                 path: video.with_file_name(&clip.path),
                 ..clip
             },
-            None => CameraClip {
+            // A matching basename alone does not make a second video a
+            // webcam track. Only recover an unnamed camera from a validated
+            // recording session, e.g. after a crash before the sidecar commit.
+            None if session_directory(video).is_some() => CameraClip {
                 path: video.with_extension("camera.mp4"),
                 frame: None,
                 rounded: false,
                 placement: None,
             },
+            None => return telemetry,
         };
         // A sibling symlink could otherwise redirect Studio outside this folder.
         if camera.path != video
@@ -211,6 +217,23 @@ impl Telemetry {
             telemetry.camera = Some(camera);
         }
         telemetry
+    }
+
+    // A crash can leave a playable fragmented MP4 and an unfinished point
+    // array. Accept only the recorder's complete cursor samples, scoped to a
+    // validated recording session. Leave the interrupted file untouched.
+    fn recover_cursor(video: &Path, width: f64, height: f64) -> Option<Self> {
+        session_directory(video)?;
+        let path = Self::path(video).with_extension("partial");
+        let mut bytes = read_bounded(&path, 256 * 1024 * 1024)?;
+        if !bytes.starts_with(br#"{"cursor":["#) {
+            return None;
+        }
+        let end = bytes.iter().position(|b| *b == b']').unwrap_or(bytes.len());
+        let sample = bytes[..end].iter().rposition(|b| *b == b'}')?;
+        bytes.truncate(sample + 1);
+        bytes.extend_from_slice(b"]}");
+        Self::parse(&bytes, width, height)
     }
 
     pub fn parse(bytes: &[u8], width: f64, height: f64) -> Option<Self> {
@@ -248,7 +271,7 @@ impl Telemetry {
                 .filter(|_| !file.cursor_in_video && !samples.is_empty())
                 .and_then(|json| CursorImages::from_recorder(json.get(), scale))
                 .unwrap_or_default(),
-            camera: camera.filter(|c| camera_name(&c.file)).map(|c| {
+            camera: camera.filter(|c| valid_file_name(&c.file)).map(|c| {
                 let placement = file
                     .camera_placement
                     .and_then(|value| CameraTrack::decode(value.get().as_bytes()));
@@ -306,6 +329,22 @@ impl Telemetry {
         !self.times.is_empty()
     }
 
+    /// WPF's camera.mp4 and imported videos contain original pixels. The
+    /// recorder's named <take>.camera.mp4 already has the mirror applied.
+    pub(crate) fn camera_mirror_baked(&self, project: &Project) -> bool {
+        self.camera.as_ref().is_some_and(|clip| {
+            project.camera_path.as_ref().is_none_or(|replacement| {
+                replacement
+                    .as_os_str()
+                    .eq_ignore_ascii_case(clip.path.as_os_str())
+            }) && clip.path.file_name().is_some_and(|name| {
+                name.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(".camera.mp4")
+            })
+        })
+    }
+
     /// The recorded motion belongs to the original camera clip only.
     pub(crate) fn camera_track(&self, project: &Project) -> Option<&CameraTrack> {
         if project.camera_path.is_some() {
@@ -320,7 +359,7 @@ impl Telemetry {
 }
 
 /// Limit reads even if a sidecar grows after its initial size check.
-fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > limit {

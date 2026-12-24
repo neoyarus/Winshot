@@ -11,17 +11,20 @@ bytes in the containing line or scan.
 - `scan` reads text and symbols concurrently. `Scan::copy_text` falls back to
   the QR and barcode payloads if no text was recognized. `web_url` checks
   whether a payload is suitable for an explicit Open action.
-- `scan_with_languages` accepts preferred language tags. The Windows profile
-  and English provide fallbacks. Install the relevant Windows OCR language
+- `scan_with_languages` tries the Windows language profile first, followed by
+  additional app language tags and English. Install the relevant Windows OCR language
   packs for additional languages.
 - `text_boxes` supplies the unpadded line boxes used for marker snapping.
   `redact_areas` supplies padded rectangles for sensitive text, all text, faces
   or people. `Rect::xywh` converts a rectangle to the annotation canvas format.
   `redact_with_options` accepts a subset of the keys in `PII_TYPES`.
+  Use `redact_with_options_scaled` to keep the original text and face margins
+  in logical units on high-DPI displays.
 - `remove_background` multiplies the original alpha channel by the ISNet
   foreground mask and preserves the image dimensions.
-- Only `translate` uses the network. Call it after an explicit translation
-  request. It sends the given text and target language to Google Translate.
+- Only `translate` and `translate_while` use the network. Call one after an explicit
+  translation request. Both send the given text and target language to Google
+  Translate. The latter can stop future requests when a result window closes.
   `translation_overlays` maps an existing translation back to the source image
   locally, without resending it.
 

@@ -342,6 +342,10 @@ impl Tracker {
         self.send.clone()
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     /// Ends once every sender is gone, so drop the hooks first.
     pub fn stop(mut self) -> Result<SidecarWriter> {
         self.send = None;

@@ -11,10 +11,6 @@ use crate::text::Layout;
 use crate::text_edit::{INSET, min_height};
 
 impl Annotation {
-    pub(crate) fn has_extra_waypoints(&self) -> bool {
-        self.anchors.as_ref().is_some_and(|a| a.len() > 2)
-    }
-
     /// Changes the style of all text.
     fn restyle(&mut self, change: impl Fn(&mut TextStyle)) {
         self.rich_text = self.styled_text();
@@ -46,6 +42,10 @@ impl Annotation {
 
     /// Makes the box tall enough for its text.
     pub(crate) fn fit_text(&mut self) {
+        if !self.has_text() {
+            return;
+        }
+        self.text_image = None;
         if let Some(r) = self.text_rect {
             self.set_text_rect(Rect { h: r.h.max(self.text_height(r.w)), ..r });
         }
@@ -108,6 +108,9 @@ impl Canvas {
         self.history.checkpoint_merged(&mut self.doc, key);
         if let Some(a) = self.doc.get_mut(id) {
             change(a);
+            if a.tool == Tool::Text && a.has_text() {
+                a.text_image = crate::draw::text_snapshot(a);
+            }
         }
         self.rebake(&[id]);
     }
@@ -139,6 +142,9 @@ impl Canvas {
                 a.color = color;
                 if tool == Tool::Text {
                     a.restyle(|s| s.color = Some(color));
+                    if a.has_text() {
+                        a.text_image = crate::draw::text_snapshot(a);
+                    }
                 }
             }
         }

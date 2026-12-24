@@ -31,6 +31,15 @@ enum Drag {
 pub struct Stage {
     pub cropping: bool,
     drag: Option<Drag>,
+    editor: Option<InlineTitle>,
+}
+
+/// Keep the draft separate from the project so Escape cancels without an
+/// undo entry. The renderer hides the original while the editor has focus.
+struct InlineTitle {
+    id: model::Id,
+    draft: String,
+    focus: bool,
 }
 
 /// What a click on the stage means to the editor.
@@ -42,10 +51,10 @@ pub enum Request {
 
 /// The largest rectangle of the canvas's shape that fits with some room around it.
 pub fn fit(area: Rect, layout: &Layout) -> Rect {
-    let room = (area.size() - Vec2::splat(48.0)).max(Vec2::splat(32.0));
+    let room = (area.size() - Vec2::splat(56.0)).max(Vec2::splat(32.0));
     let scale = (room.x / layout.width as f32).min(room.y / layout.height as f32);
     let size = (vec2(layout.width as f32, layout.height as f32) * scale).floor();
-    Rect::from_min_size((area.center() - size / 2.0).round(), size)
+    Rect::from_min_size((area.center() - size / 2.0).floor(), size)
 }
 
 /// Whether the selection is something placed on the canvas, which needs the whole canvas in view.
@@ -90,6 +99,124 @@ fn resized_zoom(r: model::Rect, handle: Handle, dx: f64, dy: f64) -> model::Rect
 }
 
 impl Stage {
+    pub fn editing(&self) -> Option<model::Id> {
+        self.editor.as_ref().map(|editor| editor.id)
+    }
+
+    pub fn begin_edit(&mut self, document: &Document) {
+        let Some(Selection::Text(id)) = document.selection else {
+            return;
+        };
+        if let Some(text) = document.project.texts.iter().find(|t| t.id == id) {
+            self.drag = None;
+            self.cropping = false;
+            self.editor = Some(InlineTitle {
+                id,
+                draft: text.text.clone(),
+                focus: true,
+            });
+        }
+    }
+
+    pub fn commit_edit(&mut self, document: &mut Document) {
+        if let Some(editor) = self.editor.take()
+            && let Some(text) = document
+                .project
+                .texts
+                .iter_mut()
+                .find(|t| t.id == editor.id)
+        {
+            text.text = editor.draft;
+        }
+    }
+
+    fn show_editor(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        canvas: Rect,
+        layout: &Layout,
+        document: &mut Document,
+    ) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let Some(text) = document.project.texts.iter().find(|t| t.id == editor.id) else {
+            self.editor = None;
+            return;
+        };
+        if document.selection != Some(Selection::Text(editor.id)) || self.cropping {
+            self.commit_edit(document);
+            return;
+        }
+        let r = layout.canvas_rect(text.rect);
+        let scale = vec2(
+            canvas.width() / layout.width as f32,
+            canvas.height() / layout.height as f32,
+        );
+        let rect = Rect::from_min_size(
+            canvas.min + vec2(r.x as f32, r.y as f32) * scale,
+            vec2(r.w as f32, r.h as f32) * scale,
+        );
+        let video_height = layout.video.h / layout.crop.h.max(0.01) * scale.y as f64;
+        let size = ((text.font_size * video_height / 1080.) as f32)
+            .min(rect.height() * 0.78)
+            .max(8.);
+        let background = if text.bg_style == model::TextBackground::None {
+            Color32::from_black_alpha(115)
+        } else {
+            color32(model::Rgba {
+                a: text.bg_color.a.max(0.55),
+                ..text.bg_color
+            })
+        };
+        let align = match text.alignment {
+            model::TextAlignment::Left => egui::Align::LEFT,
+            model::TextAlignment::Right => egui::Align::RIGHT,
+            model::TextAlignment::Center => egui::Align::Center,
+        };
+        let (cancel, commit) = ui.input_mut(|i| {
+            let cancel = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            let commit =
+                !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            (cancel, commit)
+        });
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .id_salt(("inline title", editor.id)),
+        );
+        child.set_clip_rect(rect.intersect(area).intersect(ui.clip_rect()));
+        child.painter().rect_filled(rect, 0, background);
+        let mut output = egui::TextEdit::multiline(&mut editor.draft)
+            .frame(false)
+            .font(font(size))
+            .text_color(color32(text.text_color))
+            .horizontal_align(align)
+            .vertical_align(egui::Align::Center)
+            .desired_rows(1)
+            .desired_width(rect.width())
+            .min_size(rect.size())
+            .margin(egui::Margin::symmetric((size * 0.18).max(2.) as i8, 0))
+            .show(&mut child);
+        if std::mem::take(&mut editor.focus) {
+            output.response.request_focus();
+            output
+                .state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::select_all(&output.galley)));
+            output.state.store(ui.ctx(), output.response.id);
+        }
+        if cancel || commit || !output.response.has_focus() {
+            output.response.surrender_focus();
+            if cancel {
+                self.editor = None;
+            } else {
+                self.commit_edit(document);
+            }
+        }
+    }
+
     /// The rectangle being edited, in 0..1 canvas coordinates.
     fn target(
         &self,
@@ -176,9 +303,8 @@ impl Stage {
 
     pub fn layout(&self, document: &Document) -> Layout {
         let options = Options {
-            scale: 1.0,
-            still_camera: false,
             uncropped: self.cropping,
+            ..Options::export(1.)
         };
         render::layout(&document.project, document.source.media.size(), options)
     }
@@ -208,6 +334,9 @@ impl Stage {
                 Rect::from_center_size(canvas.center(), Vec2::splat(28.0)),
                 egui::Spinner::new().size(28.0),
             );
+        }
+        if playing {
+            self.commit_edit(document);
         }
         let response = ui.interact(area, ui.id().with("stage"), Sense::click_and_drag());
         response.widget_info(|| {
@@ -275,7 +404,9 @@ impl Stage {
             )
         });
         let mut request = None;
-        if let Some(at) = pointer {
+        if let Some(at) = pointer
+            && self.editor.is_none()
+        {
             if response.double_clicked()
                 && matches!(document.selection, Some(Selection::Text(_)))
                 && hit(at).is_some()
@@ -348,6 +479,7 @@ impl Stage {
             }
         }
 
+        self.show_editor(ui, area, canvas, &layout, document);
         let Some((r, color, label)) = self.target(document, &layout) else {
             return request;
         };

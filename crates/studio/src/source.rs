@@ -1,13 +1,13 @@
 //! Everything read from disk about the recording being edited, shared between threads.
 
 use crate::media::{Frames, Media};
-use crate::model::Project;
+use crate::model::{BackgroundKind, Project};
 use crate::raster::Image;
 use crate::render::{Cache, Options, Scene};
 use crate::scene::even;
-use crate::telemetry::Telemetry;
+use crate::telemetry::{Telemetry, session_directory, valid_file_name};
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -16,6 +16,25 @@ pub struct Source {
     pub telemetry: Telemetry,
     /// Where imported background images live.
     pub directory: PathBuf,
+}
+
+impl Source {
+    /// Older projects can refer to an image in the recording's original
+    /// session. Preview and export resolve it identically before the first edit
+    /// copies it into the new project directory.
+    pub fn background_directory(&self, project: &Project) -> &Path {
+        let background = &project.look.frame.background;
+        if background.kind == BackgroundKind::Image
+            && let Some(name) = &background.image_name
+            && valid_file_name(name)
+            && !self.directory.join(name).exists()
+            && let Some(session) = session_directory(&self.media.path)
+            && std::fs::symlink_metadata(session.join(name)).is_ok_and(|m| m.is_file())
+        {
+            return session;
+        }
+        &self.directory
+    }
 }
 
 /// Decodes and draws a project's frames. Preview and export each own one.
@@ -82,7 +101,7 @@ impl Renderer {
             &source.telemetry,
             source.media.size(),
             options,
-            &source.directory,
+            source.background_directory(&project),
         );
         let (w, h) = decode_size(&source, &scene, &project, quality);
         let frames = Frames::new(source.media.clone(), w, h, quality.budget());
@@ -117,7 +136,7 @@ impl Renderer {
             &source.telemetry,
             source.media.size(),
             options,
-            &source.directory,
+            source.background_directory(&project),
         );
         let (w, h) = decode_size(source, &self.scene, &project, self.quality);
         if (w, h) != (self.frames.w, self.frames.h) {

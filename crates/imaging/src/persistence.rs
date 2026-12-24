@@ -31,9 +31,28 @@ impl Serialize for Effects {
     }
 }
 
-impl<'de> Deserialize<'de> for Effects {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let object = Value::deserialize(deserializer)?;
+impl Beautify {
+    /// Read a saved frame even if its checkbox is off. The editor needs the
+    /// inactive settings, while renderers only need the enabled frame.
+    pub fn from_edit_state(object: &Value) -> Option<Self> {
+        if !object.as_object()?.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "beautifyEnabled"
+                    | "beautifyModeRaw"
+                    | "beautifyStyleIndex"
+                    | "beautifyPadding"
+                    | "beautifyCornerRadius"
+                    | "beautifyShadowRadius"
+                    | "beautifyBackgroundRadius"
+                    | "beautifyIsWindowSnap"
+                    | "beautifyBackgroundBlur"
+                    | "beautifyBackgroundEnabled"
+                    | "customBeautifyBackgroundPNG"
+            )
+        }) {
+            return None;
+        }
         let number =
             |key: &str, fallback| object[key].as_f64().map(|n| n as f32).unwrap_or(fallback);
         let enabled = |key: &str, fallback| object[key].as_bool().unwrap_or(fallback);
@@ -45,6 +64,29 @@ impl<'de> Deserialize<'de> for Effects {
             .as_i64()
             .unwrap_or_default()
             .rem_euclid(STYLE_NAMES.len() as i64) as usize;
+        Some(
+            Beautify {
+                mode,
+                style_index,
+                padding: number("beautifyPadding", 48.0),
+                corner_radius: number("beautifyCornerRadius", 10.0),
+                shadow_radius: number("beautifyShadowRadius", 20.0),
+                bg_radius: number("beautifyBackgroundRadius", 0.0),
+                is_window_snap: enabled("beautifyIsWindowSnap", false),
+                background_blur: number("beautifyBackgroundBlur", 0.0),
+                background_enabled: enabled("beautifyBackgroundEnabled", true),
+            }
+            .normalized(),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for Effects {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let object = Value::deserialize(deserializer)?;
+        let number =
+            |key: &str, fallback| object[key].as_f64().map(|n| n as f32).unwrap_or(fallback);
+        let enabled = |key: &str, fallback| object[key].as_bool().unwrap_or(fallback);
         Ok(Effects {
             preset: object["effectsPresetRaw"]
                 .as_u64()
@@ -55,17 +97,11 @@ impl<'de> Deserialize<'de> for Effects {
             saturation: number("effectsSaturation", 1.0),
             sharpness: number("effectsSharpness", 0.0),
             invert: enabled("effectsInvert", false),
-            beautify: enabled("beautifyEnabled", false).then(|| Beautify {
-                mode,
-                style_index,
-                padding: number("beautifyPadding", 48.0),
-                corner_radius: number("beautifyCornerRadius", 10.0),
-                shadow_radius: number("beautifyShadowRadius", 20.0),
-                bg_radius: number("beautifyBackgroundRadius", 0.0),
-                is_window_snap: enabled("beautifyIsWindowSnap", false),
-                background_blur: number("beautifyBackgroundBlur", 0.0),
-                background_enabled: enabled("beautifyBackgroundEnabled", true),
-            }),
+            beautify: if enabled("beautifyEnabled", false) {
+                Beautify::from_edit_state(&object)
+            } else {
+                None
+            },
         }
         .normalized())
     }

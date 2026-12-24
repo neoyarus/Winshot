@@ -3,6 +3,7 @@
   Verify a local Rust build without installing it. Accepts either a staged or a full build.
 .DESCRIPTION
   Checks the file inventory, sizes and SHA-256, then runs the packaged app's isolated self-test.
+  With -InventoryOnly, stop after checking the package without executing any program in it.
   With -Native, verify the administrator protocol and run the Studio and vision test executables next to copies of the shipped libraries,
   models and FFmpeg. This needs the English OCR language pack and Windows face analysis.
   Only use this on your own local builds. File hashes are consistency checks, not authentication.
@@ -10,8 +11,9 @@
   powershell -ExecutionPolicy Bypass -File scripts\test-package.ps1 -BuildDir dist\rust-1.0.0 -Native
 #>
 [CmdletBinding()]
-param([string]$BuildDir, [switch]$Native)
+param([string]$BuildDir, [switch]$Native, [switch]$InventoryOnly)
 $ErrorActionPreference = "Stop"
+if ($InventoryOnly -and $Native) { throw "Choose either -InventoryOnly or -Native." }
 . (Join-Path $PSScriptRoot "packaging\common.ps1")
 if (-not $BuildDir) { $BuildDir = Join-Path $RepositoryRoot ("dist\rust-" + (Get-CargoVersion)) }
 $BuildDir = (Resolve-Path -LiteralPath $BuildDir).ProviderPath
@@ -24,9 +26,6 @@ Write-Step "Verifying Winshot $($list.version) in $publish"
 # Compare against the directory listing before interpreting any path in the manifest.
 $actual = Get-Tree $publish
 $actual.Remove($fileList)
-foreach ($required in "Winshot.exe", "WinshotRust-Apply.exe", $ElevatedFileName, "onnxruntime.dll", "DirectML.dll") {
-    if (-not $actual.ContainsKey($required)) { throw "Missing $required" }
-}
 foreach ($file in $list.files) {
     $relative = $file.path.Replace("/", "\")
     if (-not $actual.ContainsKey($relative)) { throw "Missing or repeated entry $relative" }
@@ -37,13 +36,17 @@ foreach ($file in $list.files) {
 }
 if ($actual.Count) { throw "Files absent from the manifest: $($actual.Keys -join ', ')" }
 Write-Step "$($list.files.Count) payload files verified"
-$helper = Get-Item -LiteralPath (Join-Path $publish $ElevatedFileName)
-if ($helper.VersionInfo.ProductVersion -cne $list.version -or $helper.VersionInfo.OriginalFilename -cne $ElevatedFileName) {
-    throw "The administrator helper metadata differs from the package."
+foreach ($program in "Winshot.exe", $ElevatedFileName) {
+    $file = Get-Item -LiteralPath (Join-Path $publish $program)
+    if ($file.VersionInfo.ProductVersion -cne $list.version -or $file.VersionInfo.OriginalFilename -cne $program) {
+        throw "$program metadata differs from the package."
+    }
 }
 $metadata = Join-Path $BuildDir "build.json"
+$hasFfmpeg = Test-Path -LiteralPath (Join-Path $publish "ffmpeg") -PathType Container
 if (Test-Path -LiteralPath $metadata -PathType Leaf) {
     $build = Get-Content -LiteralPath $metadata -Encoding UTF8 -Raw | ConvertFrom-Json
+    $hasFfmpeg = [bool]$build.ffmpeg
     $name = "WinshotRust-Setup-$($list.version).exe"
     if ($build.synthetic -or $build.version -cne $list.version -or $build.installer -cne $name) { throw "Inconsistent build information." }
     if ((Get-FileHash -LiteralPath (Join-Path $BuildDir $name) -Algorithm SHA256).Hash -ne $build.sha256) {
@@ -51,6 +54,8 @@ if (Test-Path -LiteralPath $metadata -PathType Leaf) {
     }
     Write-Step "Verified $name from $($build.commit)"
 }
+Assert-PayloadComponents $list.files -WithoutFfmpeg:(-not ($Native -or $hasFfmpeg))
+if ($InventoryOnly) { return }
 $work = Join-Path $RepositoryRoot ("target\verify-" + [guid]::NewGuid().ToString("N"))
 New-EmptyFolder $work
 $ui = Join-Path $work "ui"
@@ -87,12 +92,10 @@ foreach ($name in "winshot_vision", "winshot_studio") {
     if (-not $programs.ContainsKey($name)) { throw "Cargo did not report the $name test program." }
     Copy-Item -LiteralPath $programs[$name] -Destination (Join-Path $work "$name.exe")
 }
-foreach ($name in "Resources","ffmpeg","onnxruntime.dll","DirectML.dll","msvcp140.dll","msvcp140_1.dll","vcruntime140.dll","vcruntime140_1.dll") {
+foreach ($name in @("Resources","ffmpeg","onnxruntime.dll","DirectML.dll") + $VisualCRuntime) {
     Copy-Item -LiteralPath (Join-Path $publish $name) -Destination $work -Recurse
 }
-foreach ($name in "ffmpeg\ffmpeg.exe","ffmpeg\ffprobe.exe","Resources\Models\isnet-general-use.onnx",
-    "Resources\Models\ppocr_v5_mobile_det.onnx","Resources\Models\retinaface_mv2.onnx",
-    "Resources\Models\yolox_s.onnx","Resources\Models\yunet_n_dynamic.onnx") {
+foreach ($name in @("ffmpeg\ffmpeg.exe","ffmpeg\ffprobe.exe") + @($VisionModels | ForEach-Object { "Resources\Models\$_" })) {
     if (-not (Test-Path -LiteralPath (Join-Path $work $name) -PathType Leaf)) { throw "Missing $name" }
 }
 $previousFfmpeg = $env:WINSHOT_FFMPEG_DIR

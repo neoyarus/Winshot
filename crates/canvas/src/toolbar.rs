@@ -27,6 +27,7 @@ const PADDING: f32 = 8.0;
 pub(crate) struct ToolbarState {
     strip: f32,
     options: f32,
+    pub(crate) custom_options: bool,
 }
 
 fn tool_look(tool: Tool) -> (&'static str, &'static str) {
@@ -66,29 +67,71 @@ impl Canvas {
     ///
     /// Use [`crate::strip_button`] for them, so they match. The closure also gets the canvas.
     pub fn toolbar_with(&mut self, ui: &mut Ui, extra: impl FnOnce(&mut Canvas, &mut Ui)) -> Response {
+        self.show_toolbar(ui, extra, None::<(f32, fn(&mut Ui))>)
+    }
+
+    /// Replace the current tool's options with a host-supplied row (for example,
+    /// Beautify). The row is laid out left to right, with the normal background,
+    /// padding and height. Pass zero for a content-sized minimum width.
+    pub fn toolbar_with_options(
+        &mut self,
+        ui: &mut Ui,
+        extra: impl FnOnce(&mut Canvas, &mut Ui),
+        width: f32,
+        row: impl FnOnce(&mut Ui),
+    ) -> Response {
+        self.show_toolbar(ui, extra, Some((width, row)))
+    }
+
+    fn show_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        extra: impl FnOnce(&mut Canvas, &mut Ui),
+        custom: Option<(f32, impl FnOnce(&mut Ui))>,
+    ) -> Response {
         self.track_press(ui.ctx());
-        let options = self.has_options();
-        let size = self.toolbar_size();
+        let before = (self.toolbar.strip, self.toolbar.options, self.toolbar.custom_options);
+        self.toolbar.custom_options = custom.is_some();
+        let options = self.toolbar.custom_options || self.has_options();
+        let mut size = self.toolbar_size();
+        if let Some((width, _)) = &custom {
+            size.x = size.x.max(*width);
+        }
         let (area, response) = ui.allocate_exact_size(size, Sense::hover());
         let width = area.width();
         let above = self.config.options_above && options;
         let strip_top = area.top() + if above { OPTIONS_HEIGHT + GAP } else { 0.0 };
         let options_top = if above { area.top() } else { area.top() + STRIP_HEIGHT + GAP };
-        let before = (self.toolbar.strip, self.toolbar.options);
-
         let strip_left = area.left() + (width - self.toolbar.strip) / 2.0;
         self.toolbar.strip = self.strip(ui, pos2(strip_left, strip_top), extra);
         self.toolbar.options = 0.0;
-        if options {
+        if let Some((minimum, row)) = custom {
+            let at = pos2(area.left(), options_top);
+            let bounds = Rect::from_min_size(at, vec2(width, OPTIONS_HEIGHT));
+            let background = self.background(ui, bounds, "options");
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            let room = bounds.shrink2(vec2(PADDING, 0.0));
+            let mut child = ui.new_child(UiBuilder::new().id_salt("custom options").max_rect(room).layout(layout));
+            row(&mut child);
+            let used = (child.min_rect().width() + 2.0 * PADDING).ceil().max(minimum);
+            self.toolbar.options = used;
+            self.fill_background(ui, background, Rect::from_min_size(at, vec2(width.max(used), OPTIONS_HEIGHT)));
+        } else if options {
             let wide = before.0.max(before.1);
             let left = area.left() + (width - wide) / 2.0;
             self.toolbar.options = self.options(ui, pos2(left, options_top), wide);
         }
-        if before != (self.toolbar.strip, self.toolbar.options) {
+        if before != (self.toolbar.strip, self.toolbar.options, self.toolbar.custom_options) {
             // The widths were from another set of buttons. Lay out again before anything is shown.
             ui.ctx().request_discard("the toolbar changed its width");
         }
         response
+    }
+
+    /// Selecting a drawing tool dismisses the custom row, including when
+    /// the user clicks the same tool that was active before.
+    pub fn custom_options_active(&self) -> bool {
+        self.toolbar.custom_options
     }
 
     /// The size [`Canvas::toolbar`] takes, as of its last layout.
@@ -96,7 +139,7 @@ impl Canvas {
         let count = self.config.tools.len() as f32 + 3.0;
         let strip = count * BUTTON_SIZE + (count - 1.0) * STRIP_SPACING + 2.0 * STRIP_PADDING;
         let strip = if self.toolbar.strip > 0.0 { self.toolbar.strip } else { strip };
-        let options = if self.has_options() { OPTIONS_HEIGHT + GAP } else { 0.0 };
+        let options = if self.toolbar.custom_options || self.has_options() { OPTIONS_HEIGHT + GAP } else { 0.0 };
         vec2(strip.max(self.toolbar.options), STRIP_HEIGHT + options)
     }
 
@@ -139,10 +182,12 @@ impl Canvas {
         for tool in self.config.tools.clone() {
             let (icon, name) = tool_look(tool);
             let mut tip = self.translate(name);
-            if let Some((key, _)) = self.config.shortcuts.tools.iter().find(|(_, t)| *t == tool) {
+            if self.config.show_tool_shortcuts
+                && let Some((key, _)) = self.config.shortcuts.tools.iter().find(|(_, t)| *t == tool)
+            {
                 tip += &format!(" ({})", key.name());
             }
-            let on = tool == self.tool;
+            let on = tool == self.tool && !self.toolbar.custom_options;
             let button = if tool.is_censor() {
                 strip_button_with(&mut ui, &theme, &tip, on, paint_checkerboard)
             } else {
@@ -257,7 +302,7 @@ impl Canvas {
             Tool::Rectangle | Tool::Ellipse => {
                 self.stroke_option(row, tool, selected);
                 row.separator();
-                let outlined = selected.map_or(self.settings.outline_enabled, |a| a.outline_color.is_some());
+                let outlined = self.settings.outline_enabled || selected.is_some_and(|a| a.outline_color.is_some());
                 self.line_style_option(row, selected, outlined);
                 row.separator();
                 let current = selected.map_or(self.settings.fill, |a| a.fill);
@@ -299,7 +344,7 @@ impl Canvas {
             Tool::Number => {
                 self.stroke_option(row, tool, selected);
                 row.separator();
-                self.number_options(row, selected);
+                self.number_options(row);
                 row.separator();
                 self.outline_option(row, selected);
             }
@@ -353,11 +398,14 @@ impl Canvas {
         };
         let current = selected.map_or(current, |a| if loupe { a.loupe_lens().w } else { a.stroke_width });
         // The smart marker is as wide as the line of text.
-        let enabled = tool != Tool::Marker || !s.smart_marker_enabled || selected.is_some();
+        let enabled = tool != Tool::Marker || !s.smart_marker_enabled;
         let name = self.translate(if loupe { "Size" } else { "Stroke" });
         let range = if loupe { (40.0, 320.0) } else { (1.0, 30.0) };
         let format = |v: f64| if loupe { (v as i64).to_string() } else { px(v) };
-        let Some(v) = row.slider(&name, current, range, (100.0, 28.0), enabled, format) else { return };
+        let Some(v) = row.slider(&name, current, range, (100.0, if loupe { 32.0 } else { 28.0 }), enabled, format)
+        else {
+            return;
+        };
         let s = &mut self.settings;
         *match tool {
             Tool::Marker => &mut s.marker_width,
@@ -408,7 +456,15 @@ impl Canvas {
                 });
             } else {
                 self.settings.outline_enabled = on;
-                self.style_selected("outline", |a| a.outline_color = on.then_some(color));
+                if on && matches!(self.options_tool(), Tool::Rectangle | Tool::Ellipse) && selected.is_none() {
+                    self.settings.line_style = LineStyle::Solid;
+                }
+                self.style_selected("outline", |a| {
+                    a.outline_color = on.then_some(color);
+                    if on && matches!(a.tool, Tool::Rectangle | Tool::Ellipse) {
+                        a.line_style = LineStyle::Solid;
+                    }
+                });
             }
         }
         row.space(2.0);
@@ -416,27 +472,45 @@ impl Canvas {
         self.color_popover(&swatch, if loupe { Target::LoupeRing } else { Target::Outline });
     }
 
-    fn number_options(&mut self, row: &mut Row<'_>, selected: Option<&Annotation>) {
-        let format = selected.map_or(self.settings.number_format, |a| a.number_format);
+    fn number_options(&mut self, row: &mut Row<'_>) {
+        // Both controls set the numbering sequence, even with a badge selected.
+        let format = self.settings.number_format;
         let names = ["1", "I", "A", "a"].map(Segment::Text);
-        if let Some(i) = row.segments(&names, Some(format as usize), 4) {
-            let format = NumberFormat::ALL[i];
-            self.settings.number_format = format;
-            self.style_selected("number format", |a| a.number_format = format);
+        if let Some(i) = row.segments_with_min_width(&names, Some(format as usize), 4, 25.0) {
+            self.settings.number_format = NumberFormat::ALL[i];
         }
         row.separator();
-        // For a selected number this is its value; otherwise it is where counting starts.
-        let value = selected.and_then(|a| a.number);
-        row.label(&self.translate(if value.is_some() { "Number:" } else { "Start:" }), 0.5);
-        let shown = value.unwrap_or(self.settings.number_start_at);
-        if let Some(step) = stepper(row, &format.format(shown), 30.0) {
-            let next = shown.saturating_add(step).clamp(1, 999);
-            if value.is_some() {
-                self.style_selected("number", |a| a.number = Some(next));
+        row.label(&self.translate("Start:"), 0.5);
+        row.space(4.0);
+        let center = pos2(row.x + 9.5, row.top + ROW_HEIGHT / 2.0);
+        for step in [1, -1] {
+            let middle = center - vec2(0., step as f32 * 5.5);
+            let r = Rect::from_center_size(middle, vec2(19., 11.));
+            let response = row.ui.interact(r, row.ui.id().with(("number start", step)), Sense::click());
+            let ink = row.theme.icon;
+            let alpha = if response.is_pointer_button_down_on() {
+                0.28
+            } else if response.hovered() {
+                0.2
             } else {
-                self.settings.number_start_at = next;
+                0.12
+            };
+            row.ui.painter().rect_filled(r, 4., ink.with_alpha(alpha));
+            let triangle = vec![
+                middle - vec2(0., 1.5 * step as f32),
+                middle + vec2(-1.7, 1.2 * step as f32),
+                middle + vec2(1.7, 1.2 * step as f32),
+            ];
+            row.ui.painter().add(Shape::convex_polygon(triangle, ink.with_alpha(0.85), Stroke::NONE));
+            let name = if step > 0 { "+" } else { "−" };
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+            if repeat_step(&response) {
+                self.settings.number_start_at = self.settings.number_start_at.saturating_add(step).clamp(1, 999);
             }
         }
+        row.space(22.0);
+        let shown = self.settings.number_format.format(self.settings.number_start_at);
+        row.value(&shown, 28.0, Align2::LEFT_CENTER);
     }
 
     fn text_options(&mut self, row: &mut Row<'_>) {
@@ -528,9 +602,10 @@ impl Canvas {
     fn measure_options(&mut self, row: &mut Row<'_>) {
         if self.doc.calibration.is_none() {
             let units = ["px", "pt"].map(Segment::Text);
-            if let Some(i) = row.segments(&units, Some(usize::from(self.settings.measure_in_points)), 2) {
+            if let Some(i) =
+                row.segments_with_min_width(&units, Some(usize::from(self.settings.measure_in_points)), 2, 30.)
+            {
                 self.settings.measure_in_points = i == 1;
-                self.style_selected("unit", |a| a.measure_in_points = i == 1);
             }
             row.space(8.0);
         }
@@ -538,7 +613,8 @@ impl Canvas {
             Some(c) => self.translate("Scale: %@").replace("%@", c.unit.symbol()),
             None => self.translate("Set Scale..."),
         };
-        let button = row.button(&title, Some("ruler"));
+        let tip = self.translate("Measure in mm, cm, m, inches or feet using something of known length in the image");
+        let button = row.button(&title, Some("ruler")).on_hover_text(tip);
         self.scale_popover(&button);
         row.space(8.0);
         let clamp = self.settings.measure_clamp;
@@ -565,10 +641,9 @@ impl Canvas {
             row.separator();
         }
         for symbol in emoji::COMMON {
-            let on = self.stamp_emoji.as_deref() == Some(symbol) && self.tool == Tool::Stamp;
             let draw = |p: &Painter, r: Rect, _: Color32| emoji::paint(p, symbol, r.shrink(3.0), Color32::WHITE);
-            if row.picture_button(vec2(26.0, 26.0), symbol, on, None, draw).clicked() {
-                self.choose_stamp(symbol);
+            if row.picture_button(vec2(26.0, 26.0), symbol, false, None, draw).clicked() {
+                self.set_stamp_emoji(symbol);
             }
         }
         row.separator();
@@ -578,19 +653,6 @@ impl Canvas {
         row.space(2.0);
         if row.picture_button(vec2(28.0, 26.0), &self.translate("Load Image"), false, None, draw("image")).clicked() {
             self.events.push(CanvasEvent::PickStampImage);
-        }
-    }
-
-    /// Takes an emoji for the next stamp, and puts it into the selected one.
-    pub(crate) fn choose_stamp(&mut self, symbol: &str) {
-        self.set_stamp_emoji(symbol);
-        if self.selected().is_some_and(|a| a.tool == Tool::Stamp && !a.is_image_layer) {
-            let stamp = self.stamp.clone();
-            self.style_selected("stamp", |a| {
-                let r = a.bounds();
-                let r = crate::Rect::around(r.center(), r.w.max(r.h) / 2.0);
-                (a.start, a.end, a.stamp) = (r.min(), r.max(), stamp);
-            });
         }
     }
 
@@ -693,19 +755,7 @@ fn stepper(row: &mut Row<'_>, value: &str, width: f32) -> Option<i32> {
     for (sign, icon, name) in [(-1, "minus", "−"), (1, "plus", "+")] {
         let draw = |p: &Painter, r: Rect, c: Color32| paint_icon(p, icon, r.shrink(5.0), c);
         let button = row.picture_button(vec2(20.0, 22.0), name, false, None, draw);
-        let ctx = button.ctx.clone();
-        let held = button.is_pointer_button_down_on();
-        let repeats = held && {
-            // After a short wait, 20 steps a second.
-            let (since, now, dt) =
-                ctx.input(|i| (i.pointer.press_start_time().unwrap_or(i.time), i.time, i.stable_dt.min(0.1) as f64));
-            ctx.request_repaint_after_secs(0.05);
-            let steps = |t: f64| ((t - since - 0.3) / 0.05).floor().max(-1.0);
-            steps(now) > steps(now - dt)
-        };
-        let pressed = held && ctx.input(|i| i.pointer.primary_pressed());
-        let by_key = button.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
-        if pressed || repeats || by_key {
+        if repeat_step(&button) {
             step = Some(sign);
         }
         if sign < 0 {
@@ -713,6 +763,21 @@ fn stepper(row: &mut Row<'_>, value: &str, width: f32) -> Option<i32> {
         }
     }
     step
+}
+
+fn repeat_step(button: &Response) -> bool {
+    let ctx = &button.ctx;
+    let held = button.is_pointer_button_down_on();
+    let repeats = held && {
+        let (since, now, dt) =
+            ctx.input(|i| (i.pointer.press_start_time().unwrap_or(i.time), i.time, i.stable_dt.min(0.1) as f64));
+        ctx.request_repaint_after_secs(0.05);
+        let steps = |t: f64| ((t - since - 0.3) / 0.05).floor().max(-1.0);
+        steps(now) > steps(now - dt)
+    };
+    let pressed = held && ctx.input(|i| i.pointer.primary_pressed());
+    let by_key = button.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+    pressed || repeats || by_key
 }
 
 fn line_sample(p: &Painter, r: Rect, color: Color32, style: LineStyle) {

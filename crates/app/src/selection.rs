@@ -52,7 +52,7 @@ impl Mode {
             Self::Element => Self::Window,
         }
     }
-    fn hint(self) -> &'static str {
+    pub fn hint(self) -> &'static str {
         match self {
             Self::Window => "Click a window  ·  Drag for custom area  ·  F for full screen",
             Self::Off => "Drag to select  ·  Click for full screen",
@@ -181,10 +181,35 @@ enum Kind {
 #[derive(Copy, Clone)]
 struct Drag {
     kind: Kind,
+    /// A right click can set the first corner without holding the button.
+    anchored: bool,
     original: Region,
     anchor: (i32, i32),
     last: (i32, i32),
     moved: bool,
+    guides: [Option<u32>; 2],
+}
+
+/// Query the original capture in pixel coordinates and remember the matched
+/// boundaries for the guides shown during this pointer event.
+struct EdgeSnap<'a> {
+    index: Option<&'a BoundarySnapIndex>,
+    scale: f32,
+    guides: [Option<u32>; 2],
+}
+
+impl<'a> EdgeSnap<'a> {
+    fn new(index: Option<&'a BoundarySnapIndex>, scale: f32) -> Self {
+        Self {
+            index,
+            scale,
+            guides: [None; 2],
+        }
+    }
+
+    fn radius(&self) -> f32 {
+        4. * self.scale
+    }
 }
 #[derive(Copy, Clone, Default, Debug, PartialEq)]
 pub enum Change {
@@ -196,6 +221,9 @@ pub enum Change {
 #[derive(Default)]
 pub struct Selection {
     pub rect: Option<Region>,
+    /// Open-after-selection is for ordinary mouse selections only. Restoring
+    /// an area, selecting a whole display and anchored clicks stay in place.
+    pub allow_detach: bool,
     pub mode: Mode,
     pub moving: bool,
     pub snapped_window: bool,
@@ -331,7 +359,7 @@ fn resized(
     axes: (i8, i8),
     bounds: Region,
     ratio: Option<f32>,
-    edges: Option<&BoundarySnapIndex>,
+    snap: &mut EdgeSnap<'_>,
 ) -> Region {
     let (sx, sy) = axes;
     let (ax, ay) = (
@@ -349,17 +377,48 @@ fn resized(
     } else {
         original.bottom()
     } + if sy != 0 { delta.1 } else { 0 };
-    if let Some(index) = edges {
+    // Both axes use the pre-drag span. Otherwise diagonally stretching a
+    // selection makes a real edge stop qualifying halfway through a drag.
+    if let Some(index) = snap.index
+        && ratio.is_none()
+    {
         if sx != 0
-            && let Some(x) = index.vertical(tx as f32, ay as f32, ty as f32, 6.)
+            && let Some(x) = index.vertical(
+                tx as f32,
+                original.y as f32,
+                original.bottom() as f32,
+                snap.radius(),
+            )
         {
+            snap.guides[0] = Some(x);
             tx = x as i32;
         }
         if sy != 0
-            && let Some(y) = index.horizontal(ty as f32, ax as f32, tx as f32, 6.)
+            && let Some(y) = index.horizontal(
+                ty as f32,
+                original.x as f32,
+                original.right() as f32,
+                snap.radius(),
+            )
         {
+            snap.guides[1] = Some(y);
             ty = y as i32;
         }
+    }
+    // WPF limits a grip to ten logical units before the opposite side.
+    // Crossing the fixed edge must not flip which corner is being dragged.
+    let min = (10. * snap.scale).round().max(1.) as i32;
+    if sx < 0 {
+        tx = tx.min(ax - min);
+    }
+    if sx > 0 {
+        tx = tx.max(ax + min);
+    }
+    if sy < 0 {
+        ty = ty.min(ay - min);
+    }
+    if sy > 0 {
+        ty = ty.max(ay + min);
     }
     if let Some(q) = ratio
         && (sx == 0 || sy == 0)
@@ -378,7 +437,8 @@ fn resized(
         if w < 2. || h < 2. {
             return original;
         }
-        let mut next = centered(bounds, (cx, cy), w, h);
+        let factor = (f64::from(min) / w.min(h)).max(1.);
+        let mut next = centered(bounds, (cx, cy), factor * w, factor * h);
         if sx != 0 {
             next.x = if sx < 0 { ax - next.w as i32 } else { ax };
         }
@@ -408,25 +468,22 @@ fn centered(bounds: Region, center: (i32, i32), w: f64, h: f64) -> Region {
     .inside(bounds)
 }
 
-fn move_snap(
-    rect: Region,
-    bounds: Region,
-    edges: Option<&BoundarySnapIndex>,
-    radius: f32,
-) -> Region {
-    let Some(index) = edges else {
+fn move_snap(rect: Region, bounds: Region, snap: &mut EdgeSnap<'_>) -> Region {
+    let Some(index) = snap.index else {
         return rect.inside(bounds);
     };
+    let radius = snap.radius();
     let (l, r, t, b) = (rect.x, rect.right(), rect.y, rect.bottom());
     let nearest = |p: i32, q: i32, find: &dyn Fn(f32) -> Option<u32>| {
         [p, q]
             .into_iter()
-            .filter_map(|v| find(v as f32).map(|hit| hit as i32 - v))
-            .min_by_key(|n| n.abs())
-            .unwrap_or(0)
+            .filter_map(|v| find(v as f32).map(|hit| (hit as i32 - v, Some(hit))))
+            .min_by_key(|(n, _)| n.abs())
+            .unwrap_or((0, None))
     };
-    let dx = nearest(l, r, &|x| index.vertical(x, t as f32, b as f32, radius));
-    let dy = nearest(t, b, &|y| index.horizontal(y, l as f32, r as f32, radius));
+    let (dx, x) = nearest(l, r, &|x| index.vertical(x, t as f32, b as f32, radius));
+    let (dy, y) = nearest(t, b, &|y| index.horizontal(y, l as f32, r as f32, radius));
+    snap.guides = [x, y];
     Region {
         x: rect.x + dx,
         y: rect.y + dy,
@@ -547,7 +604,7 @@ impl Selection {
         }
         let p = (pixel.0 + s.desktop.x, pixel.1 + s.desktop.y);
         let window = s.windows.iter().find(|w| w.bounds.contains(p.0, p.1))?;
-        let rect = if self.mode == Mode::Element {
+        let rect = if self.mode == Mode::Element && window.allow_elements {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(60));
             self.elements
@@ -595,10 +652,24 @@ impl Selection {
                 return Change::Committed;
             }
         }
-        let finish = if self.drag.is_some_and(|d| d.kind == Kind::KeyboardMove) {
-            !move_held
-        } else {
-            release
+        let secondary = ui.input(|i| i.pointer.secondary_pressed());
+        let finish = match self.drag {
+            Some(Drag { anchored: true, .. }) => {
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    self.drag = None;
+                    self.hover = None;
+                    self.rect = None;
+                    self.preset = self.options.initial();
+                    self.snapped_window = false;
+                    return Change::Committed;
+                }
+                press || secondary
+            }
+            Some(Drag {
+                kind: Kind::KeyboardMove,
+                ..
+            }) => !move_held,
+            _ => release,
         };
         let Some(p) = pos else {
             if finish && self.drag.take().is_some() {
@@ -632,33 +703,35 @@ impl Selection {
             } else if inside && (move_held || self.moving || s.crop) {
                 ctx.set_cursor_icon(CursorIcon::Grab);
                 Kind::Move
-            } else if !inside {
+            } else if !inside && (self.rect.is_none() || s.crop) {
                 ctx.set_cursor_icon(CursorIcon::Crosshair);
                 Kind::Draw
             } else {
                 return Change::Idle;
             };
-            if !press && kind != Kind::KeyboardMove {
+            let anchored = secondary && kind == Kind::Draw && self.rect.is_none() && !s.crop;
+            if !press && !anchored && kind != Kind::KeyboardMove {
                 return Change::Idle;
             }
+            self.allow_detach = false;
             self.drag = Some(Drag {
                 kind,
+                anchored,
                 original: self.rect.unwrap_or_default(),
                 anchor: xy,
                 last: xy,
                 moved: false,
+                guides: [None; 2],
             });
         }
-        let radius = 4. * self.scale();
+        let mut snap = EdgeSnap::new(
+            if mods.alt || s.crop { None } else { s.edges },
+            self.scale(),
+        );
         let d = self.drag.as_mut().unwrap();
         let mut delta = (xy.0 - d.anchor.0, xy.1 - d.anchor.1);
-        let preset = if d.kind == Kind::Draw && d.original.w > 0 && !s.crop {
-            self.options.initial()
-        } else {
-            self.preset
-        };
+        let preset = self.preset;
         let ratio = preset.ratio().or_else(|| mods.shift.then_some(1.));
-        let edges = if mods.alt || s.crop { None } else { s.edges };
         let moved = d.moved;
         d.moved |= (d.kind == Kind::KeyboardMove && delta != (0, 0))
             || delta.0.abs() >= 3
@@ -676,8 +749,7 @@ impl Selection {
                     ..prev
                 },
                 bounds,
-                edges,
-                radius,
+                &mut snap,
             );
             if d.kind == Kind::Draw {
                 d.anchor.0 += next.x - prev.x;
@@ -699,18 +771,10 @@ impl Selection {
                             ..d.original
                         },
                         bounds,
-                        edges,
-                        radius,
+                        &mut snap,
                     )
                 }
-                Kind::Resize(x, y) => resized(
-                    d.original,
-                    delta,
-                    (x, y),
-                    bounds,
-                    ratio,
-                    edges.filter(|_| ratio.is_none()),
-                ),
+                Kind::Resize(x, y) => resized(d.original, delta, (x, y), bounds, ratio, &mut snap),
                 Kind::Draw => {
                     if let Preset::Exact(w, h) = preset {
                         centered(bounds, xy, w.into(), h.into())
@@ -721,18 +785,21 @@ impl Selection {
                                 delta.0.signum() * w.round() as i32,
                                 delta.1.signum() * (w / q).round() as i32,
                             );
-                        } else if let Some(index) = edges {
+                        } else if let Some(index) = snap.index {
                             let (x, y) = xy;
                             let (ax, ay) = d.anchor;
+                            let radius = snap.radius();
                             if let Some(edge) =
                                 index.vertical(x as f32, ay as f32, y as f32, radius)
                             {
                                 delta.0 = edge as i32 - ax;
+                                snap.guides[0] = Some(edge);
                             }
                             if let Some(edge) =
                                 index.horizontal(y as f32, ax as f32, x as f32, radius)
                             {
                                 delta.1 = edge as i32 - ay;
+                                snap.guides[1] = Some(edge);
                             }
                         }
                         constrained(
@@ -746,16 +813,15 @@ impl Selection {
             });
         }
         d.last = xy;
+        d.guides = snap.guides;
         if !finish {
             return Change::Dragging;
         }
         let d = self.drag.take().unwrap();
         if d.kind == Kind::Draw {
+            self.allow_detach = !d.anchored && !s.crop;
             if !d.moved {
-                if d.original.w > 0 && !s.crop {
-                    self.rect = None;
-                    self.snapped_window = false;
-                } else if let Preset::Exact(w, h) = preset {
+                if let Preset::Exact(w, h) = preset {
                     self.snapped_window = false;
                     self.rect = Some(centered(bounds, xy, w.into(), h.into()));
                 } else {
@@ -777,20 +843,16 @@ impl Selection {
         Change::Committed
     }
 
-    pub fn paint(&self, ui: &Ui, s: &Surface, dim: bool, show_hints: bool) {
+    pub fn paint(&self, ui: &Ui, s: &Surface, dim: bool, accent: Color32, border: bool) {
         let p = ui.painter();
-        let r = self.rect.or(self.hover);
-        if let Some(region) = r {
+        if let Some(region) = self.rect {
             let rect = s.map(region);
             if dim {
-                style::shadow_outside(p, s.bounds, rect, 112);
+                style::shadow_outside(p, s.bounds, rect, 115);
             }
-            p.rect_stroke(
-                rect,
-                0,
-                Stroke::new(2_f32, style::ACCENT),
-                StrokeKind::Outside,
-            );
+            if border {
+                p.rect_stroke(rect, 0, Stroke::new(2_f32, accent), StrokeKind::Middle);
+            }
             if s.crop {
                 for frac in [1. / 3., 2. / 3.] {
                     let x = rect.left() + frac * rect.width();
@@ -800,7 +862,7 @@ impl Selection {
                     p.hline(rect.x_range(), y, line);
                 }
             }
-            if self.rect.is_some() {
+            if self.drag.is_none() {
                 for pos in [
                     rect.left_top(),
                     rect.center_top(),
@@ -811,28 +873,37 @@ impl Selection {
                     rect.left_bottom(),
                     rect.left_center(),
                 ] {
-                    p.circle_filled(pos, 4.5, style::ACCENT);
+                    p.circle_filled(pos, 5., accent);
                 }
             }
-            if self.drag.is_some() || self.rect.is_none() || s.crop {
+            if self.drag.is_some() || s.crop {
                 style::size_label(p, rect, s.bounds, format!("{} × {}", region.w, region.h));
             }
-        } else if dim {
-            p.rect_filled(s.bounds, 0, Color32::from_black_alpha(85));
-        }
-        if self.rect.is_none() && show_hints && !s.crop && !self.dragging() {
-            let center = ui
-                .input(|i| i.pointer.hover_pos())
-                .map(|pos| s.map(s.fullscreen(s.point(pos))))
-                .unwrap_or(s.bounds);
-            let text =
-                p.layout_no_wrap(tr(self.mode.hint()), FontId::proportional(15.), style::TEXT);
-            let box_rect = Rect::from_center_size(
-                center.center_top() + vec2(0., 48.),
-                text.size() + vec2(32., 18.),
-            );
-            p.rect_filled(box_rect, 8, style::BAR);
-            p.galley(box_rect.min + vec2(16., 9.), text, style::TEXT);
+            if let Some(drag) = self.drag {
+                let pen = Stroke::new(1_f32, Color32::from_rgba_unmultiplied(10, 132, 255, 204));
+                if let Some(x) = drag.guides[0] {
+                    let x = s.map(Region::new(x as i32, 0, 0, 0)).left();
+                    p.vline(x, s.bounds.y_range(), pen);
+                }
+                if let Some(y) = drag.guides[1] {
+                    let y = s.map(Region::new(0, y as i32, 0, 0)).top();
+                    p.hline(s.bounds.x_range(), y, pen);
+                }
+            }
+        } else {
+            if dim {
+                p.rect_filled(s.bounds, 0, Color32::from_black_alpha(115));
+            }
+            if let Some(hover) = self.hover.map(|r| s.map(r)) {
+                let blue = Color32::from_rgb(10, 132, 255);
+                p.rect_filled(hover, 4, blue.gamma_multiply(0.08));
+                p.rect_stroke(
+                    hover.shrink(0.5),
+                    4,
+                    Stroke::new(2_f32, blue.gamma_multiply(0.85)),
+                    StrokeKind::Middle,
+                );
+            }
         }
     }
 
@@ -888,7 +959,7 @@ impl Selection {
         self.snapped_window = false;
     }
 
-    fn preset_menu(&mut self, ui: &mut Ui, bounds: Region) {
+    pub fn preset_menu(&mut self, ui: &mut Ui, bounds: Region) {
         ui.set_width(284.);
         ui.spacing_mut().item_spacing.y = 2.;
         let mut selected = None;
@@ -951,52 +1022,59 @@ impl Selection {
 
     pub fn resolution(&mut self, ui: &mut Ui, bounds: Region) -> bool {
         let original = self.rect;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.;
-            if let Some(rect) = original {
-                let scale = if self.options.points {
-                    self.scale()
-                } else {
-                    1.
-                };
-                let display = |n: u32| ((n as f32 / scale).round() as u32).max(1);
-                let (mut w, mut h) = (display(rect.w), display(rect.h));
-                let min = display(2);
-                let width = ui.add(
-                    DragValue::new(&mut w)
-                        .speed(1.)
-                        .range(min..=display(bounds.w).max(min)),
-                );
-                ui.weak("×");
-                let height = ui.add(
-                    DragValue::new(&mut h)
-                        .speed(1.)
-                        .range(min..=display(bounds.h).max(min)),
-                );
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 30.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 5.;
                 if self.options.points {
-                    ui.weak("pt");
+                    ui.spacing_mut().interact_size.x = 46.;
                 }
-                if width.changed() || height.changed() {
-                    self.change_size(bounds, w, h, width.changed());
+                if let Some(rect) = original {
+                    let scale = if self.options.points {
+                        self.scale()
+                    } else {
+                        1.
+                    };
+                    let display = |n: u32| ((n as f32 / scale).round() as u32).max(1);
+                    let (mut w, mut h) = (display(rect.w), display(rect.h));
+                    let min = display(2);
+                    let width = ui.add(
+                        DragValue::new(&mut w)
+                            .speed(1.)
+                            .range(min..=display(bounds.w).max(min)),
+                    );
+                    ui.weak("×");
+                    let height = ui.add(
+                        DragValue::new(&mut h)
+                            .speed(1.)
+                            .range(min..=display(bounds.h).max(min)),
+                    );
+                    if self.options.points {
+                        ui.weak("pt");
+                    }
+                    if width.changed() || height.changed() {
+                        self.change_size(bounds, w, h, width.changed());
+                    }
                 }
-            }
-            let button = icon_button(
-                ui,
-                "aspectratio",
-                "Aspect ratio & resolution presets",
-                self.preset != Preset::Free,
-            );
-            if original.is_none() && self.preset != Preset::Free {
-                ui.label(self.preset.label());
-            }
-            Popup::menu(&button)
-                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| {
-                    ScrollArea::vertical()
-                        .max_height((ui.ctx().content_rect().height() - 60.).max(100.))
-                        .show(ui, |ui| self.preset_menu(ui, bounds));
-                });
-        });
+                let button = icon_button(
+                    ui,
+                    "aspectratio",
+                    "Aspect ratio & resolution presets",
+                    self.preset != Preset::Free,
+                );
+                if original.is_none() && self.preset != Preset::Free {
+                    ui.label(self.preset.label());
+                }
+                Popup::menu(&button)
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ScrollArea::vertical()
+                            .max_height((ui.ctx().content_rect().height() - 60.).max(100.))
+                            .show(ui, |ui| self.preset_menu(ui, bounds));
+                    });
+            },
+        );
         self.rect != original
     }
 }
@@ -1020,11 +1098,11 @@ mod tests {
         let b = Region::new(0, 0, 500, 500);
         let r = Region::new(100, 100, 50, 80);
         assert_eq!(
-            resized(r, (-9, 20), (-1, 0), b, None, None),
+            resized(r, (-9, 20), (-1, 0), b, None, &mut EdgeSnap::new(None, 1.)),
             Region::new(91, 100, 59, 80)
         );
         assert_eq!(
-            resized(r, (7, -8), (0, 1), b, None, None),
+            resized(r, (7, -8), (0, 1), b, None, &mut EdgeSnap::new(None, 1.)),
             Region::new(100, 100, 50, 72)
         );
     }
@@ -1098,11 +1176,41 @@ mod tests {
     fn move_snap_uses_closest_side_without_resizing() {
         let edges = boundaries(|x, y| (68..252).contains(&x) && (60..180).contains(&y));
         let rect = Region::new(65, 64, 185, 115);
+        let mut snap = EdgeSnap::new(Some(&edges), 1.);
         assert_eq!(
-            move_snap(rect, BOUNDS, Some(&edges), 4.),
+            move_snap(rect, BOUNDS, &mut snap),
             Region::new(67, 65, 185, 115)
         );
-        assert_eq!(move_snap(rect, BOUNDS, None, 4.), rect);
+        assert_eq!(snap.guides, [Some(252), Some(180)]);
+        assert_eq!(move_snap(rect, BOUNDS, &mut EdgeSnap::new(None, 1.)), rect);
+    }
+
+    #[test]
+    fn corner_snap_uses_the_original_spans_and_a_four_point_radius() {
+        let edges = boundaries(|x, y| {
+            (x >= 180 && (50..=90).contains(&y)) || (y >= 180 && (80..=120).contains(&x))
+        });
+        let original = Region::new(80, 50, 40, 40);
+        let mut high = EdgeSnap::new(Some(&edges), 2.);
+        assert_eq!(
+            resized(original, (53, 83), (1, 1), BOUNDS, None, &mut high),
+            Region::new(80, 50, 100, 130)
+        );
+        assert_eq!(high.guides, [Some(180), Some(180)]);
+        let mut low = EdgeSnap::new(Some(&edges), 1.);
+        assert_eq!(
+            resized(original, (55, 85), (1, 1), BOUNDS, None, &mut low),
+            Region::new(80, 50, 95, 125)
+        );
+        assert_eq!(low.guides, [None, None]);
+        let mut ratio = EdgeSnap::new(Some(&edges), 2.);
+        let _ = resized(original, (53, 83), (1, 1), BOUNDS, Some(1.), &mut ratio);
+        assert_eq!(ratio.guides, [None, None]);
+        let mut plain = EdgeSnap::new(None, 1.5);
+        assert_eq!(
+            resized(original, (95, 105), (-1, -1), BOUNDS, None, &mut plain),
+            Region::new(105, 75, 15, 15)
+        );
     }
 
     #[test]
@@ -1159,9 +1267,23 @@ mod tests {
     #[test]
     fn aspect_lock_centers_the_cross_axis_on_a_single_side_drag() {
         let original = Region::new(80, 80, 160, 80);
-        let side = resized(original, (40, 12), (1, 0), BOUNDS, Some(2.), None);
+        let side = resized(
+            original,
+            (40, 12),
+            (1, 0),
+            BOUNDS,
+            Some(2.),
+            &mut EdgeSnap::new(None, 1.),
+        );
         assert_eq!(side, Region::new(80, 70, 200, 100));
-        let top = resized(original, (32, -10), (0, -1), BOUNDS, Some(2.), None);
+        let top = resized(
+            original,
+            (32, -10),
+            (0, -1),
+            BOUNDS,
+            Some(2.),
+            &mut EdgeSnap::new(None, 1.),
+        );
         assert_eq!(top, Region::new(70, 70, 180, 90));
     }
 
@@ -1196,6 +1318,80 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         }
+    }
+    fn right(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn right_click_anchors_until_either_button_commits_or_escape_resets() {
+        for finish in [mouse(pos2(191., 142.), true), right(pos2(191., 142.), true)] {
+            let ctx = Context::default();
+            let mut s = Selection::new(2, false);
+            let a = pos2(18., 42.);
+            input(&ctx, &mut s, false, vec![Event::PointerMoved(a)]);
+            assert_eq!(
+                input(&ctx, &mut s, false, vec![right(a, true)]),
+                Change::Dragging
+            );
+            assert_eq!(
+                input(&ctx, &mut s, false, vec![right(a, false)]),
+                Change::Dragging
+            );
+            input(
+                &ctx,
+                &mut s,
+                false,
+                vec![Event::PointerMoved(pos2(160., 102.))],
+            );
+            assert_eq!(s.rect, Some(Region::new(18, 42, 142, 60)));
+            assert_eq!(input(&ctx, &mut s, false, vec![finish]), Change::Committed);
+            assert_eq!(s.rect, Some(Region::new(18, 42, 173, 100)));
+            assert!(!s.allow_detach);
+        }
+        let ctx = Context::default();
+        let mut s = Selection::new(2, false);
+        let start = pos2(61., 112.);
+        input(&ctx, &mut s, false, vec![Event::PointerMoved(start)]);
+        input(&ctx, &mut s, false, vec![right(start, true)]);
+        input(
+            &ctx,
+            &mut s,
+            false,
+            vec![right(start, false), Event::PointerMoved(pos2(120., 137.))],
+        );
+        input(
+            &ctx,
+            &mut s,
+            false,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(s.rect.is_none() && !s.dragging());
+    }
+
+    #[test]
+    fn clicking_the_dimmed_desktop_does_not_discard_an_annotated_selection() {
+        let ctx = Context::default();
+        let mut s = Selection::new(2, false);
+        let before = Region::new(80, 70, 140, 120);
+        s.rect = Some(before);
+        let p = pos2(25., 26.);
+        input(&ctx, &mut s, false, vec![Event::PointerMoved(p)]);
+        input(&ctx, &mut s, false, vec![mouse(p, true)]);
+        input(&ctx, &mut s, false, vec![mouse(p, false)]);
+        assert_eq!(s.rect, Some(before));
+        assert!(!s.dragging());
     }
 
     fn menu_frame(

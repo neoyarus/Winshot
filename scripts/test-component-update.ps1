@@ -60,7 +60,9 @@ if ($Payload) {
     Remove-Item -LiteralPath (Join-Path $a $fileList) -ErrorAction SilentlyContinue
 }
 else {
-    foreach ($name in "Winshot.exe", $ElevatedFileName, "onnxruntime.dll", "LICENSE.txt", "Resources\Models\yolox_s.onnx") {
+    $placeholderFiles = @("Winshot.exe", $ElevatedFileName, "onnxruntime.dll", "DirectML.dll", "LICENSE.txt",
+        "ffmpeg\ffmpeg.exe", "ffmpeg\ffprobe.exe") + $VisualCRuntime + @($VisionModels | ForEach-Object { "Resources\Models\$_" })
+    foreach ($name in $placeholderFiles) {
         $path = Join-Path $a $name
         New-Item -ItemType Directory -Force (Split-Path -Parent $path) | Out-Null
         [IO.File]::WriteAllText($path, "Placeholder for $name`n" * 500)
@@ -78,6 +80,26 @@ $listed = @((Get-Content -LiteralPath (Join-Path $a $fileList) -Raw | ConvertFro
 Check ($listed.Count -eq (Get-Tree $a).Count - 1) "A's file list names every file but itself"
 Check (($listed | Where-Object { $_.path -eq "Winshot.exe" }).component -eq "app") "Winshot.exe is in the app part"
 Check (($listed | Where-Object { $_.path -eq $ElevatedFileName }).component -eq "app") "$ElevatedFileName is in the app part"
+if (-not $Payload) {
+    Assert-PayloadComponents $listed
+    Assert-PayloadComponents @($listed | Where-Object path -NotLike "ffmpeg/*") -WithoutFfmpeg
+    foreach ($name in $ElevatedFileName, "msvcp140_1.dll", "Resources/Models/ppocr_v5_mobile_det.onnx", "ffmpeg/ffprobe.exe") {
+        $rejected = $false
+        try { Assert-PayloadComponents @($listed | Where-Object path -NE $name) }
+        catch { $rejected = $_.Exception.Message.Contains($name) }
+        Check $rejected "an inventory missing $name is rejected"
+    }
+    $model = $listed | Where-Object path -EQ "Resources/Models/yolox_s.onnx"
+    $originalPart = $model.component
+    $rejected = $false
+    try {
+        $model.component = "app"
+        Assert-PayloadComponents $listed
+    }
+    catch { $rejected = $_.Exception.Message.Contains("model-yolox-s") }
+    finally { $model.component = $originalPart }
+    Check $rejected "a model assigned to the wrong component is rejected"
+}
 
 Write-Step "Offering the applier an unsigned update"
 $badWork = Join-Path $work "unsigned"

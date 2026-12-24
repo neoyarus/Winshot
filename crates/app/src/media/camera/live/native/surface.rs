@@ -1,60 +1,21 @@
-//! A reusable, top-down, premultiplied BGRA surface for UpdateLayeredWindow.
-use super::{Grip, Region, WebcamPreviewFrame, check};
+//! Compose the live bubble and its interaction grip on a layered window.
+use super::{Grip, Region, WebcamPreviewFrame};
+use crate::platform::layered;
 use anyhow::{Result, ensure};
-use std::{mem::size_of, ptr::null_mut, slice};
-use windows_sys::Win32::{
-    Foundation::{HWND, POINT, SIZE},
-    Graphics::Gdi::*,
-    UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
-};
+use windows_sys::Win32::Foundation::HWND;
 
 pub(super) struct Dib {
     pub(super) side: usize,
-    dc: HDC,
-    bitmap: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u8,
+    buffer: layered::Dib,
 }
 
 impl Dib {
     pub(super) fn new(side: usize) -> Result<Self> {
         ensure!((2..=4096).contains(&side), "Invalid webcam window size");
-        unsafe {
-            let mut surface = Self {
-                side,
-                dc: CreateCompatibleDC(null_mut()),
-                bitmap: null_mut(),
-                old: null_mut(),
-                bits: null_mut(),
-            };
-            check(
-                !surface.dc.is_null(),
-                "Could not create a webcam drawing context",
-            )?;
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: side as i32,
-                    biHeight: -(side as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = null_mut();
-            surface.bitmap =
-                CreateDIBSection(surface.dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            check(
-                !surface.bitmap.is_null() && !bits.is_null(),
-                "Could not allocate a webcam image",
-            )?;
-            surface.bits = bits.cast();
-            surface.old = SelectObject(surface.dc, surface.bitmap);
-            check(!surface.old.is_null(), "Could not select the webcam image")?;
-            Ok(surface)
-        }
+        Ok(Self {
+            side,
+            buffer: layered::Dib::new(side, side)?,
+        })
     }
 
     pub(super) fn present(
@@ -64,57 +25,9 @@ impl Dib {
         image: &WebcamPreviewFrame,
         grip: Option<Grip>,
     ) -> Result<()> {
-        let destination = POINT {
-            x: screen.x,
-            y: screen.y,
-        };
-        let size = SIZE {
-            cx: self.side as i32,
-            cy: self.side as i32,
-        };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        unsafe {
-            // A 32-bit DIB always has exactly four bytes per pixel and no
-            // row padding. Finish any batched GDI use before direct writes.
-            GdiFlush();
-            let pixels = slice::from_raw_parts_mut(self.bits, self.side * self.side * 4);
-            paint(image, self.side, pixels, grip)?;
-            check(
-                UpdateLayeredWindow(
-                    hwnd,
-                    null_mut(),
-                    &destination,
-                    &size,
-                    self.dc,
-                    &POINT::default(),
-                    0,
-                    &blend,
-                    ULW_ALPHA,
-                ) != 0,
-                "Could not present the webcam image",
-            )
-        }
-    }
-}
-
-impl Drop for Dib {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.old.is_null() {
-                SelectObject(self.dc, self.old);
-            }
-            if !self.dc.is_null() {
-                DeleteDC(self.dc);
-            }
-            if !self.bitmap.is_null() {
-                DeleteObject(self.bitmap);
-            }
-        }
+        self.buffer.present(hwnd, screen.x, screen.y, |pixels| {
+            paint(image, self.side, pixels, grip)
+        })
     }
 }
 

@@ -11,6 +11,9 @@ pub struct Picture(Arc<Data>);
 
 struct Data {
     image: RgbaImage,
+    /// The original validated PNG, including its WPF pixel density, remains
+    /// valid for as long as these immutable pixels are shared.
+    original_png: Option<Box<[u8]>>,
     opaque: bool,
     /// Only made for images with transparency: opaque pixels are the same premultiplied.
     premultiplied: OnceLock<Option<Pixmap>>,
@@ -32,14 +35,30 @@ impl std::fmt::Debug for Picture {
 
 impl From<RgbaImage> for Picture {
     fn from(image: RgbaImage) -> Self {
-        let opaque = image.as_raw().chunks_exact(4).all(|p| p[3] == 255);
-        Picture(Arc::new(Data { image, opaque, premultiplied: OnceLock::new(), mips: OnceLock::new() }))
+        Self::new(image, None)
     }
 }
 
 impl Picture {
+    pub(crate) fn new(image: RgbaImage, original_png: Option<Box<[u8]>>) -> Self {
+        let opaque = image.as_raw().chunks_exact(4).all(|p| p[3] == 255);
+        Picture(Arc::new(Data { image, original_png, opaque, premultiplied: OnceLock::new(), mips: OnceLock::new() }))
+    }
+    pub(crate) fn original_png(&self) -> Option<&[u8]> {
+        self.0.original_png.as_deref()
+    }
     pub fn image(&self) -> &RgbaImage {
         &self.0.image
+    }
+
+    pub(crate) fn inverted(&self) -> Picture {
+        let mut image = self.image().clone();
+        for pixel in image.pixels_mut() {
+            for c in &mut pixel.0[..3] {
+                *c = 255 - *c;
+            }
+        }
+        image.into()
     }
     pub fn width(&self) -> u32 {
         self.0.image.width()

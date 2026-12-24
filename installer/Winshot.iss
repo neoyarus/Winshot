@@ -195,13 +195,18 @@ end;
 { The program a "<exe>" "%1" command starts. }
 function CommandProgram(Command: String): String;
 begin
+  Command := Trim(Command);
   Result := '';
   if Copy(Command, 1, 1) = '"' then
   begin
     Delete(Command, 1, 1);
     if Pos('"', Command) > 1 then
       Result := Copy(Command, 1, Pos('"', Command) - 1);
-  end;
+  end
+  else if Pos(' ', Command) > 0 then
+    Result := Copy(Command, 1, Pos(' ', Command) - 1)
+  else
+    Result := Command;
 end;
 
 function LinkProgram: String;
@@ -217,17 +222,30 @@ begin
   RegQueryStringValue(HKEY_CURRENT_USER, Classes + '.winshot', '', Result);
 end;
 
-{ Another installed Winshot opens winshot:// links or .winshot projects now. }
-function OtherEditionHasLinks: Boolean;
+{ Check each association separately. An existing URL handler must not leave an
+  unclaimed .winshot file type unusable, or vice versa. }
+function OtherEditionHasProtocol: Boolean;
 var
-  Other, Command: String;
+  Other: String;
 begin
   Other := LinkProgram;
   Result := (Other <> '') and FileExists(Other) and (CompareText(Other, AddBackslash(WizardDirValue) + '{#AppExe}') <> 0);
+end;
+
+function OtherEditionHasProjects: Boolean;
+var
+  Other, Command: String;
+begin
   Other := ProjectType;
-  if (not Result) and (Other <> '') and (CompareText(Other, 'WinshotRust.Project') <> 0) then
+  Result := False;
+  if (Other <> '') and (CompareText(Other, 'WinshotRust.Project') <> 0) then
     if RegQueryStringValue(HKEY_CURRENT_USER, Classes + Other + '\shell\open\command', '', Command) then
       Result := FileExists(CommandProgram(Command));
+end;
+
+function OtherEditionHasLinks: Boolean;
+begin
+  Result := OtherEditionHasProtocol or OtherEditionHasProjects;
 end;
 
 procedure SetLinkProgram(Exe: String);
@@ -244,13 +262,17 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  TakeLinks: Boolean;
 begin
-  if CurStep = ssPostInstall then
-    if (not OtherEditionHasLinks) or WizardIsTaskSelected('takelinks') then
-    begin
-      SetLinkProgram(ExpandConstant('{app}\{#AppExe}'));
-      SetProjectType('WinshotRust.Project');
-    end;
+  if CurStep <> ssPostInstall then Exit;
+  { A silent update must not reuse an older selection to override a handler
+    that the user chose after installing this edition. }
+  TakeLinks := (not WizardSilent) and WizardIsTaskSelected('takelinks');
+  if TakeLinks or (not OtherEditionHasProtocol) then
+    SetLinkProgram(ExpandConstant('{app}\{#AppExe}'));
+  if TakeLinks or (not OtherEditionHasProjects) then
+    SetProjectType('WinshotRust.Project');
 end;
 
 { Gives links and projects back to the WPF edition if it is installed, and leaves them alone if it has them already. }
@@ -263,7 +285,9 @@ begin
   OurLinks := CompareText(LinkProgram, Exe) = 0;
   OurProjects := CompareText(ProjectType, 'WinshotRust.Project') = 0;
   Wpf := '';
-  if RegQueryStringValue(HKEY_CURRENT_USER, WpfUninstallKey, 'InstallLocation', Wpf) then
+  if not RegQueryStringValue(HKEY_CURRENT_USER, WpfUninstallKey, 'InstallLocation', Wpf) then
+    RegQueryStringValue(HKEY_LOCAL_MACHINE, WpfUninstallKey, 'InstallLocation', Wpf);
+  if Wpf <> '' then
     Wpf := AddBackslash(Wpf) + '{#AppExe}';
   WpfInstalled := (Wpf <> '') and FileExists(Wpf) and RegKeyExists(HKEY_CURRENT_USER, Classes + 'Winshot.Project');
   if OurLinks then

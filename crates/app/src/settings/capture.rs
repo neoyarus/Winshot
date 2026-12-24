@@ -1,5 +1,5 @@
 use super::{Purpose, Settings, widgets::*};
-use crate::{action::Action, host::Host, operations::Task, preferences::Prefs, style};
+use crate::{action::Action, host::Host, operations::Task, preferences::Prefs};
 use anyhow::Result;
 use egui::*;
 use winshot_resources::{tr, tr_format};
@@ -16,7 +16,7 @@ const TOKENS: [(&str, &str); 11] = [
     ),
     ("{index}", "Counter for multi-screen captures"),
     ("{random}", "8-character random string (e.g. k3j7x9q2)"),
-    ("{app}", "Notepad"),
+    ("{app}", "Safari"),
     ("{yyyy}/{MM}/{dd}", "2026/04/17"),
     ("{HH}.{mm}.{ss}", "14.22.05"),
     ("{ms}", "042"),
@@ -139,6 +139,21 @@ impl Settings {
         indented_toggle(
             ui,
             prefs,
+            "Show floating thumbnail after capture",
+            "showFloatingThumbnail",
+            true,
+        );
+        indented(ui, |ui| thumbnail(ui, prefs));
+        indented_toggle(
+            ui,
+            prefs,
+            "Fit image in preview (letterbox)",
+            "thumbnailLetterbox",
+            false,
+        );
+        indented_toggle(
+            ui,
+            prefs,
             "Show snap alignment guides",
             "snapGuidesEnabled",
             true,
@@ -150,6 +165,21 @@ impl Settings {
             "boundarySnapEnabled",
             true,
         );
+        indented_toggle(
+            ui,
+            prefs,
+            "Enhance browser and Electron element snapping",
+            "browserElementSnapEnabled",
+            true,
+        );
+        indented(ui, |ui| {
+            hint(
+                ui,
+                tr(
+                    "Builds the target app's accessibility tree in Element mode. Disable this if a browser or Electron app becomes slow or has input issues.",
+                ),
+            )
+        });
         indented_toggle(
             ui,
             prefs,
@@ -179,18 +209,6 @@ impl Settings {
             false,
         );
 
-        section(ui, "Thumbnail");
-        indented_toggle(
-            ui,
-            prefs,
-            "Show floating thumbnail after capture",
-            "showFloatingThumbnail",
-            true,
-        );
-        if prefs.flag("showFloatingThumbnail", true) {
-            thumbnail(ui, prefs);
-        }
-
         section(ui, "Output");
         let actions = [(0, "Save to default folder"), (1, "Ask where to save")];
         choice_number(ui, prefs, "Save action:", "saveAction", &actions, 0);
@@ -199,7 +217,6 @@ impl Settings {
         self.filename(ui, host, false);
         self.image_format(ui, &mut host.prefs);
 
-        section(ui, "Screenshot History");
         history(ui, host);
 
         section(ui, "Menu Bar Order");
@@ -285,20 +302,21 @@ impl Settings {
         } else {
             host.paths.save_dir(&host.prefs)
         };
-        let full = folder.display().to_string();
-        let shown = if recording && !chosen && host.prefs.path("saveDirectory").is_some() {
+        let full = if recording && !chosen {
             tr("Same as screenshots")
         } else {
-            shorten(&full, 34)
+            folder.display().to_string()
         };
         row(ui, "Save folder:", |ui| {
             Frame::new()
                 .fill(ui.visuals().extreme_bg_color)
                 .corner_radius(5)
-                .inner_margin(Margin::symmetric(8, 4))
+                .inner_margin(Margin::symmetric(8, 2))
                 .show(ui, |ui| {
-                    ui.set_width(230.);
-                    ui.add(Label::new(RichText::new(shown).size(12.5)).truncate())
+                    let width = if recording { 176. } else { 224. };
+                    ui.set_width(width);
+                    let shown = shorten(ui, &full, width, 13.);
+                    ui.add(Label::new(RichText::new(shown).size(13.)).truncate())
                         .on_hover_text(full);
                 });
             if ui
@@ -314,7 +332,7 @@ impl Settings {
                     host,
                 );
             }
-            if recording && chosen && ui.button(tr("Clear")).clicked() {
+            if recording && ui.button(tr("Clear")).clicked() {
                 host.prefs.remove("recordingSaveDirectory");
             }
         });
@@ -328,14 +346,9 @@ impl Settings {
         };
         let mut template = host.prefs.string(key, fallback);
         row(ui, "Filename:", |ui| {
-            let field = text_field(ui, &mut template, fallback, 250.);
+            let field = text_field(ui, &mut template, fallback, 260.);
             if field.changed() {
                 host.prefs.set(key, &template);
-            }
-            let reset = ui.button(tr("Reset")).clicked();
-            if reset || (field.lost_focus() && template.trim().is_empty()) {
-                host.prefs.set(key, fallback);
-                template = fallback.into();
             }
             info(
                 ui,
@@ -344,6 +357,11 @@ impl Settings {
                 "The file extension is appended automatically. Slashes and colons in {window} become dashes.",
                 &TOKENS,
             );
+            let reset = ui.button(tr("Reset")).clicked();
+            if reset || (field.lost_focus() && template.trim().is_empty()) {
+                host.prefs.set(key, fallback);
+                template = fallback.into();
+            }
         });
         let extension = if recording {
             "mp4"
@@ -356,34 +374,31 @@ impl Settings {
         let input = format!("{template}.{extension}");
         let (made_from, preview) = self.previews.entry(key).or_default();
         if *made_from != input || preview.is_empty() {
-            let names = NameContext {
-                app: "Notepad",
-                window: if recording { "" } else { "Example Window" },
-                index: Some(1),
-                fallback,
-                ..Default::default()
-            };
-            *preview = format!("{}.{extension}", names.relative_path(&template).display());
+            let names = NameContext::preview(recording);
+            let output = names
+                .relative_path(&template)
+                .to_string_lossy()
+                .replace('\\', "/");
+            *preview = format!("{output}.{extension}");
             *made_from = input;
         }
+        ui.add_space(-4.);
         indented(ui, |ui| {
-            hint(ui, format!("{} {}", tr("Preview:"), shorten(preview, 62)))
-                .on_hover_text(preview.as_str())
+            let full = format!("{} {preview}", tr("Preview:"));
+            let shown = shorten(ui, &full, ui.available_width() - 12., 10.);
+            hint(ui, shown).on_hover_text(full)
         });
     }
 }
 
 fn thumbnail(ui: &mut Ui, prefs: &mut Prefs) {
+    ui.spacing_mut().item_spacing.y = 8.;
     let mut seconds = prefs.int("thumbnailAutoDismiss", 5).clamp(0, 60);
     row(ui, "  Dismiss after:", |ui| {
-        if number(ui, &mut seconds, 0..=60, 0.1) {
+        if number(ui, &mut seconds, 0..=60, 1, true) {
             prefs.set("thumbnailAutoDismiss", seconds);
         }
-        ui.label(
-            RichText::new(tr("sec (0 = never)"))
-                .size(12.)
-                .color(style::SOFT),
-        );
+        ui.label(RichText::new(tr("sec (0 = never)")).size(11.).weak());
     });
     let mut stack = prefs.flag("thumbnailStacking", true);
     let stacking = [
@@ -424,24 +439,18 @@ fn thumbnail(ui: &mut Ui, prefs: &mut Prefs) {
     let mut scale = prefs.num("thumbnailScale", 1.).clamp(0.5, 2.);
     row(ui, "  Preview size:", |ui| {
         if ui
-            .add(
-                Slider::new(&mut scale, 0.5..=2.)
-                    .step_by(0.05)
-                    .show_value(false),
-            )
+            .add(Slider::new(&mut scale, 0.5..=2.).show_value(false))
             .changed()
         {
             prefs.set("thumbnailScale", scale);
         }
-        ui.label(percent(scale * 100.));
+        ui.label(
+            RichText::new(percent(scale * 100.))
+                .monospace()
+                .size(11.)
+                .weak(),
+        );
     });
-    indented_toggle(
-        ui,
-        prefs,
-        "Fit image in preview (letterbox)",
-        "thumbnailLetterbox",
-        false,
-    );
 }
 
 fn history(ui: &mut Ui, host: &mut Host) {
@@ -449,10 +458,10 @@ fn history(ui: &mut Ui, host: &mut Host) {
     let mut size = prefs.int("historySize", 10).clamp(0, 50);
     row(ui, "History size:", |ui| {
         ui.add_enabled_ui(!prefs.flag("historyUnlimited", false), |ui| {
-            if number(ui, &mut size, 0..=50, 0.1) {
+            if number(ui, &mut size, 0..=50, 1, true) {
                 prefs.set("historySize", size);
             }
-            ui.label(RichText::new(tr("(0 = off)")).size(12.).color(style::SOFT));
+            ui.label(RichText::new(tr("(0 = off)")).size(11.).weak());
         });
         toggle(ui, prefs, "Unlimited", "historyUnlimited", false);
     });
@@ -477,7 +486,7 @@ fn history(ui: &mut Ui, host: &mut Host) {
 fn menu_order(ui: &mut Ui, prefs: &mut Prefs) {
     let order = prefs.menu_order();
     let last = order.len() - 1;
-    style::group(ui, |ui| {
+    group(ui, |ui| {
         for (index, action) in order.into_iter().enumerate() {
             ui.push_id(action.menu_key(), |ui| {
                 ui.horizontal(|ui| {

@@ -1,5 +1,5 @@
 use super::{Settings, widgets::*};
-use crate::{host::Host, platform, style};
+use crate::host::Host;
 use anyhow::Result;
 use egui::*;
 use std::time::{Duration, Instant};
@@ -104,7 +104,7 @@ impl Form {
             return Ok(());
         };
         let left = row(ui, label, |ui| {
-            let edit = field(ui, &mut secret.value, placeholder, 340.).password(true);
+            let edit = field(ui, &mut secret.value, placeholder, 360.).password(true);
             ui.add(edit).lost_focus()
         });
         if left {
@@ -156,14 +156,7 @@ impl Settings {
             "uploadProvider",
             &providers,
         );
-        indented_toggle(
-            ui,
-            &mut host.prefs,
-            "Confirm before upload",
-            "uploadConfirmEnabled",
-            false,
-        );
-
+        ui.add_space(-4.);
         let drive = self.google_drive(ui, host);
         let s3 = self.s3(ui, host);
 
@@ -196,20 +189,27 @@ impl Settings {
             } else {
                 tr("Not signed in")
             };
-            ui.label(RichText::new(text).color(if signed_in { style::TEXT } else { style::SOFT }));
+            ui.label(RichText::new(text).size(11.).color(if signed_in {
+                ui.visuals().text_color()
+            } else {
+                ui.visuals().weak_text_color()
+            }));
         });
         indented(ui, |ui| {
             if ui
-                .button(tr(if signed_in {
-                    "Sign Out"
-                } else {
-                    "Sign In with Google"
-                }))
+                .add_enabled(
+                    !host.has(crate::host::Role::Progress),
+                    Button::new(tr(if signed_in {
+                        "Sign Out"
+                    } else {
+                        "Sign In with Google"
+                    })),
+                )
                 .clicked()
             {
                 if signed_in {
                     result = host.uploader.sign_out_of_drive().map_err(Into::into);
-                } else {
+                } else if !host.isolated {
                     host.drive_sign_in();
                 }
                 self.uploads.account = None;
@@ -305,7 +305,13 @@ impl Settings {
         });
         let mut test = Ok(());
         indented(ui, |ui| {
-            if ui.button(tr("Test Connection")).clicked() {
+            if ui
+                .add_enabled(
+                    !host.has(crate::host::Role::Progress),
+                    Button::new(tr("Test Connection")),
+                )
+                .clicked()
+            {
                 test = self.uploads.commit(host);
                 let settings = UploadSettings {
                     provider: Provider::S3,
@@ -313,7 +319,7 @@ impl Settings {
                 };
                 self.uploads.incomplete =
                     test.is_ok() && host.uploader.check_ready(&settings).is_err();
-                if test.is_ok() && !self.uploads.incomplete {
+                if test.is_ok() && !self.uploads.incomplete && !host.isolated {
                     host.test_s3();
                 }
             }
@@ -339,32 +345,51 @@ impl Settings {
         section(ui, "Upload History");
         let uploads = upload_history(&host.prefs);
         if uploads.is_empty() {
-            hint(ui, tr("No uploads yet."));
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(tr("No uploads yet.")).size(13.).weak());
+            });
         }
         let mut result = Ok(());
         for (index, upload) in uploads.iter().enumerate() {
             ui.push_id(("upload", index), |ui| {
-                style::group(ui, |ui| {
+                group(ui, |ui| {
                     for (tag, link) in [("URL", &upload.link), ("DEL", &upload.delete)] {
                         if link.is_empty() {
                             continue;
                         }
                         ui.horizontal(|ui| {
                             ui.add_sized(
-                                [32., 24.],
-                                Label::new(RichText::new(tag).size(11.).color(style::SOFT)),
+                                [34., 24.],
+                                Label::new(
+                                    RichText::new(tag)
+                                        .font(super::appearance::emphasis(ui, 10.))
+                                        .color(ui.visuals().weak_text_color()),
+                                ),
+                            );
+                            // Deletion links in particular should be selectable without
+                            // navigating to them. Copy always takes the complete URL.
+                            let text =
+                                RichText::new(link)
+                                    .monospace()
+                                    .size(11.)
+                                    .color(if tag == "URL" {
+                                        ui.visuals().text_color()
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    });
+                            let width = (ui.available_width() - 60.).max(48.);
+                            ui.allocate_ui_with_layout(
+                                vec2(width, 24.),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_width(width);
+                                    ui.add(Label::new(text).selectable(true).truncate())
+                                        .on_hover_text(link);
+                                },
                             );
                             if let Err(error) = self.copy_button(ui, host, "Copy", || link.clone())
                             {
                                 result = Err(error);
-                            }
-                            let text = RichText::new(link).size(12.5);
-                            if ui
-                                .add(Label::new(text).truncate().sense(Sense::click()))
-                                .on_hover_text(link)
-                                .clicked()
-                            {
-                                result = platform::open_web(link);
                             }
                         });
                     }

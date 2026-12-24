@@ -92,28 +92,21 @@ impl Surface {
     /// Strokes a polyline-based path in a line style, fitting the pattern to its length.
     ///
     /// `extra` widens the stroke for an outline without changing the pattern.
-    pub fn stroke_styled(
-        &mut self,
-        path: Option<Path>,
-        flat: &[Pt],
-        pen: Pen,
-        style: LineStyle,
-        closed: bool,
-        extra: f64,
-    ) {
+    pub fn stroke_styled(&mut self, path: Option<Path>, flat: &[Pt], pen: Pen, style: LineStyle, extra: f64) {
         let wide = Pen { width: pen.width + extra, ..pen };
         let w = pen.width;
         match style {
             LineStyle::Solid => self.stroke(path, wide),
             LineStyle::Dashed => {
                 let length = polyline_length(flat);
-                let cycle = length / (length / (w * 5.0)).round().max(1.0);
+                let cycle = length / (length / (w.max(0.0001) * 5.0)).round_ties_even().max(1.0);
                 self.stroke(path, Pen { dash: Some((cycle * 0.6, cycle * 0.4, cycle * 0.3)), ..wide });
             }
             LineStyle::Dotted => {
                 let length = polyline_length(flat);
-                let count = (length / (w * 2.0).max(6.0)).round().max(1.0) as usize;
-                let dots = dots_along(flat, count, closed);
+                let count = (length / (w * 2.0).max(6.0)).round_ties_even().max(1.0) as usize;
+                // Fitted lines start half a period in, matching WPF ApplyFitted.
+                let dots = dots_along(flat, count, true, 0.5);
                 self.discs(&dots, wide.width / 2.0, pen.color);
             }
         }
@@ -249,8 +242,9 @@ pub(crate) fn rounded_rect(r: Rect, radius: f64) -> Option<Path> {
     p.finish()
 }
 
-/// `count` equal steps along a polyline; the end is left out when the path is closed.
-pub(crate) fn dots_along(points: &[Pt], count: usize, closed: bool) -> Vec<Pt> {
+/// Equally spaced points along the path. Fitted dashes have a half-step offset,
+/// while freehand strokes keep the two endpoints and rectangles share corners.
+pub(crate) fn dots_along(points: &[Pt], count: usize, omit_end: bool, offset: f64) -> Vec<Pt> {
     let total = polyline_length(points);
     if total <= 0.0 {
         return points.first().copied().into_iter().collect();
@@ -258,8 +252,8 @@ pub(crate) fn dots_along(points: &[Pt], count: usize, closed: bool) -> Vec<Pt> {
     let step = total / count as f64;
     let (mut segment, mut passed) = (0, 0.0);
     let mut out = Vec::with_capacity(count + 1);
-    for i in 0..count + usize::from(!closed) {
-        let distance = i as f64 * step;
+    for i in 0..count + usize::from(!omit_end) {
+        let distance = (i as f64 + offset) * step;
         loop {
             let length = (points[segment + 1] - points[segment]).len();
             if passed + length >= distance || segment + 2 == points.len() {
@@ -280,7 +274,8 @@ pub(crate) fn blur(pixmap: &mut Pixmap, sigma: f64) {
     let mut small = (4.0 * sigma * sigma + 1.0).sqrt().floor() as i64;
     small -= i64::from(small % 2 == 0);
     let s = small as f64;
-    let small_passes = ((12.0 * sigma * sigma - 3.0 * s * s - 12.0 * s - 9.0) / (-4.0 * s - 4.0)).round() as i64;
+    let small_passes =
+        ((12.0 * sigma * sigma - 3.0 * s * s - 12.0 * s - 9.0) / (-4.0 * s - 4.0)).round_ties_even() as i64;
     // Lines run along rows, so the vertical pass works on a transposed copy.
     let mut data = pixmap.data().to_vec();
     let mut turned = vec![0u8; data.len()];

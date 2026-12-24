@@ -1,13 +1,17 @@
 //! All network work runs off the UI thread. No capture or OCR result leaves
 //! this machine without an explicit action in the overlay, editor or history.
+mod notes;
+mod update_prompt;
+mod upload_toast;
+
 use crate::{
     host::{Flow, Host, Layout, Role, VERSION, View},
     platform::{self, clipboard},
+    preferences::Prefs,
     style,
 };
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
-use egui::{self, RichText};
 use image::RgbaImage;
 use std::{
     path::PathBuf,
@@ -15,12 +19,46 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use update_prompt::UpdatePrompt;
 use winshot_resources::tr;
 use winshot_storage::{Export, encode_image, format_filename};
 use winshot_update::{self as updates, Channel, CheckOrigin, Release, Updater};
-use winshot_upload::{CancelToken, Upload, UploadSettings, Uploaded};
+use winshot_upload::{CancelToken, Provider, Upload, UploadSettings};
+
+/// The updater returns a delay of at least one minute. Compute the deadline
+/// once. Asking for another delay on every tick would defer checks forever.
+#[derive(Default)]
+pub(crate) struct Schedule {
+    next: Option<SystemTime>,
+    interactive: bool,
+}
+
+impl Schedule {
+    fn due(&mut self, prefs: &Prefs, now: SystemTime) -> bool {
+        if !prefs.flag("SUEnableAutomaticChecks", true) {
+            self.next = None;
+            return false;
+        }
+        let deadline = self.next.get_or_insert_with(|| {
+            let last = prefs
+                .get("rustUpdateCheckTime")
+                .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
+            now + updates::until_next_check(last, now)
+        });
+        now >= *deadline
+    }
+
+    fn completed(&mut self, prefs: &mut Prefs, now: SystemTime) -> bool {
+        prefs.set(
+            "rustUpdateCheckTime",
+            now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+        );
+        self.next = None;
+        std::mem::take(&mut self.interactive)
+    }
+}
 
 /// A result belongs to the document that started it. Closing that document
 /// drops the receiver, so a late completion cannot mutate a different one.
@@ -45,11 +83,9 @@ impl<T: Send + 'static> Task<T> {
 }
 
 enum Complete {
-    Uploaded(Uploaded),
     SignedIn,
     Tested,
     Ready(updates::PreparedUpdate),
-    Cancelled,
 }
 enum Cancel {
     Upload(CancelToken),
@@ -109,25 +145,22 @@ impl View for Progress {
         self.stop();
         false
     }
+    fn finish(&mut self, app: &mut Host) {
+        if matches!(self.cancel, Cancel::Update(_)) {
+            app.update_busy = false;
+        }
+    }
     fn show(&mut self, ctx: &egui::Context, app: &mut Host) -> Result<Flow> {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || app.is_quitting() {
             self.stop();
         }
         if let Some(result) = self.done.poll() {
+            // A worker can finish between its last cancellation poll and the
+            // UI receiving its result. Never hand off a cancelled install.
+            if self.cancelling {
+                return Ok(Flow::Close);
+            }
             match result {
-                Ok(Complete::Uploaded(upload)) => {
-                    if let Some(url) = &upload.delete_link {
-                        let mut list: Vec<serde_json::Value> =
-                            app.prefs.get("imgbbUploads").unwrap_or_default();
-                        list.push(serde_json::json!({"link":upload.link,"deleteURL":url}));
-                        app.prefs.set("imgbbUploads", list);
-                    }
-                    let copied = clipboard::copy_text(&upload.link).is_ok();
-                    app.open(UploadResult {
-                        link: upload.link,
-                        copied,
-                    });
-                }
                 Ok(Complete::SignedIn) => app.notice(tr("Signed in to Google Drive"), false),
                 Ok(Complete::Tested) => app.notice(tr("Connection successful"), false),
                 Ok(Complete::Ready(update)) => {
@@ -137,9 +170,7 @@ impl View for Progress {
                         Ok(())
                     });
                 }
-                Ok(Complete::Cancelled) => {}
-                Err(e) if !self.cancelling => app.show_error(e),
-                Err(_) => {}
+                Err(e) => app.show_error(e),
             }
             return Ok(Flow::Close);
         }
@@ -178,58 +209,52 @@ impl Drop for Progress {
     }
 }
 
-struct UploadResult {
-    link: String,
-    copied: bool,
-}
-impl View for UploadResult {
-    fn layout(&self) -> Layout {
-        Layout::window(Role::Result, tr("Upload"), 490., 156.)
+fn read_upload_settings(prefs: &Prefs) -> UploadSettings {
+    UploadSettings {
+        provider: prefs.string("uploadProvider", "imgbb").into(),
+        drive_folder_name: prefs.string("gdriveFolderName", ""),
+        s3_endpoint: prefs.string("s3Endpoint", ""),
+        s3_region: prefs.string("s3Region", "auto"),
+        s3_bucket: prefs.string("s3Bucket", ""),
+        s3_public_url_base: prefs.string("s3PublicURLBase", ""),
+        s3_path_prefix: prefs.string("s3PathPrefix", ""),
+        s3_public_read: prefs.flag("s3PublicRead", false),
     }
-    fn show(&mut self, ctx: &egui::Context, _: &mut Host) -> Result<Flow> {
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        egui::CentralPanel::default()
-            .frame(style::surface().inner_margin(16))
-            .show(ctx, |ui| -> Result<()> {
-                ui.strong(tr(if self.copied {
-                    "Link copied to clipboard"
-                } else {
-                    "Upload complete"
-                }));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.link.as_str())
-                        .desired_width(f32::INFINITY),
-                );
-                ui.horizontal(|ui| -> Result<()> {
-                    if ui.button(tr("Open")).clicked() {
-                        platform::open_web(&self.link)?;
-                    }
-                    if ui.button(tr("Copy")).clicked() {
-                        clipboard::copy_text(&self.link)?;
-                        self.copied = true;
-                    }
-                    if style::primary(ui, "Done").clicked() {
-                        close = true;
-                    }
-                    Ok(())
-                })
-                .inner
-            })
-            .inner?;
-        Ok(if close { Flow::Close } else { Flow::Keep })
+}
+
+fn upload_question(provider: Provider, screenshot: bool) -> String {
+    let question = tr(match provider {
+        Provider::Imgbb => "Upload to imgbb.com?",
+        Provider::GoogleDrive => "Upload to Google Drive?",
+        Provider::S3 => "Upload to S3?",
+    });
+    if screenshot {
+        format!("{question}\n\n{}", tr("Your screenshot will be uploaded."))
+    } else {
+        question
     }
 }
 
 impl Host {
-    pub fn upload_settings(&self) -> UploadSettings {
-        let json = self.prefs.json();
-        serde_json::from_value(json).unwrap_or_else(|_| UploadSettings {
-            provider: self.prefs.string("uploadProvider", "imgbb").into(),
-            ..Default::default()
-        })
+    pub(crate) fn schedule_updates(&mut self) {
+        if !self.update_busy
+            && self.update_schedule.due(&self.prefs, SystemTime::now())
+            && !self.capture_busy()
+        {
+            self.check_updates(false);
+        }
     }
-    fn upload(&mut self, make: impl FnOnce() -> Result<Upload> + Send + 'static) -> Result<bool> {
+    pub fn upload_settings(&self) -> UploadSettings {
+        read_upload_settings(&self.prefs)
+    }
+    fn upload(
+        &mut self,
+        make: impl FnOnce() -> Result<Upload> + Send + 'static,
+        lease: impl Send + 'static,
+        screenshot: bool,
+    ) -> Result<bool> {
         ensure!(!self.isolated, "Uploads are disabled in isolated mode");
+        ensure!(!self.is_quitting(), "Winshot is closing");
         let uploader = self.uploader.clone();
         let settings = self.upload_settings();
         ensure!(
@@ -237,29 +262,18 @@ impl Host {
             "Select a valid upload destination in Settings."
         );
         uploader.check_ready(&settings)?;
-        if self.prefs.flag("uploadConfirmEnabled", false) {
-            let provider = match settings.provider {
-                winshot_upload::Provider::Imgbb => "ImgBB",
-                winshot_upload::Provider::GoogleDrive => "Google Drive",
-                winshot_upload::Provider::S3 => "S3",
-            };
-            if !platform::ask(&format!("{} ({provider})", tr("Upload this file?"))) {
-                return Ok(false);
-            }
+        if self.prefs.flag("uploadConfirmEnabled", false)
+            && !platform::ask(&upload_question(settings.provider, screenshot))
+        {
+            return Ok(false);
         }
-        let cancel = CancelToken::new();
-        self.open(Progress::start(
-            "Uploading...",
-            Cancel::Upload(cancel.clone()),
-            move |progress| {
-                let file = make()?;
-                match uploader.upload(&settings, file, &cancel, progress) {
-                    Ok(info) => Ok(Complete::Uploaded(info)),
-                    Err(winshot_upload::Error::Cancelled) => Ok(Complete::Cancelled),
-                    Err(e) => Err(e.into()),
-                }
-            },
-        ));
+        upload_toast::start(self, move |cancel, progress| {
+            // Studio may have rendered the file just for this upload.
+            // Retain it through retries and remove it on every exit path.
+            let _lease = lease;
+            let file = make()?;
+            Ok(uploader.upload(&settings, file, cancel, progress)?)
+        });
         Ok(true)
     }
     pub fn try_upload_image(&mut self, image: &RgbaImage) -> Result<bool> {
@@ -271,15 +285,23 @@ impl Host {
                     .text("filenameTemplate", winshot_storage::DEFAULT_TEMPLATE)
             )
         );
-        self.upload(move || {
-            Ok(Upload::bytes(
-                encode_image(&image, &Export::default())?,
-                name,
-                "image/png",
-            ))
-        })
+        self.upload(
+            move || {
+                Ok(Upload::bytes(
+                    encode_image(&image, &Export::default())?,
+                    name,
+                    "image/png",
+                ))
+            },
+            (),
+            true,
+        )
     }
-    pub fn upload_media(&mut self, path: PathBuf) -> Result<bool> {
+    pub fn upload_media_with_lease(
+        &mut self,
+        path: PathBuf,
+        lease: impl Send + 'static,
+    ) -> Result<bool> {
         ensure!(
             self.upload_settings().provider.supports_video()
                 || path
@@ -287,9 +309,12 @@ impl Host {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("gif")),
             "Choose Google Drive or S3 in Settings to upload a video."
         );
-        self.upload(move || Ok(Upload::file(path)))
+        self.upload(move || Ok(Upload::file(path)), lease, false)
     }
     pub fn drive_sign_in(&mut self) {
+        if self.isolated || self.is_quitting() {
+            return;
+        }
         let uploader = self.uploader.clone();
         let cancel = CancelToken::new();
         self.open(Progress::start(
@@ -304,6 +329,9 @@ impl Host {
         ));
     }
     pub fn test_s3(&mut self) {
+        if self.isolated || self.is_quitting() {
+            return;
+        }
         if !platform::ask(&tr("Upload a small test file to this bucket?")) {
             return;
         }
@@ -349,9 +377,18 @@ impl Host {
         );
     }
     pub fn check_updates(&mut self, manual: bool) {
-        if self.has(Role::Update) || self.update_busy {
+        if self.isolated
+            || self.is_quitting()
+            || self.has(Role::Update)
+            || self.pending_update.is_some()
+        {
             return;
         }
+        if self.update_busy {
+            self.update_schedule.interactive |= manual;
+            return;
+        }
+        self.update_schedule.interactive = manual;
         self.update_busy = true;
         let config = self.update_config();
         let channel = if self.prefs.flag("betaUpdatesEnabled", false) {
@@ -359,23 +396,45 @@ impl Host {
         } else {
             Channel::Stable
         };
-        let origin = if manual {
-            CheckOrigin::Manual
-        } else {
-            CheckOrigin::Scheduled
-        };
-        let skipped = self.prefs.text("rustSkippedVersion", "").parse().ok();
         self.job(
             move || {
                 Ok((|| -> Result<Option<Release>> {
-                    Ok(Updater::new(config?)?.check(channel, origin, skipped.as_ref())?)
+                    // Decide whether to show a skipped version on completion.
+                    // A manual request may join this scheduled check in flight.
+                    Ok(Updater::new(config?)?.check(channel, CheckOrigin::Manual, None)?)
                 })())
             },
             move |app, result| {
                 app.update_busy = false;
+                if app.is_quitting() {
+                    return Ok(());
+                }
+                let manual = app
+                    .update_schedule
+                    .completed(&mut app.prefs, SystemTime::now());
+                if !manual && !app.prefs.flag("SUEnableAutomaticChecks", true) {
+                    return Ok(());
+                }
+                let skipped = app
+                    .prefs
+                    .text("rustSkippedVersion", "")
+                    .parse::<updates::Version>()
+                    .ok();
                 match result {
-                    Ok(Some(release)) => app.open(UpdatePrompt { release }),
-                    Ok(None) if manual => app.notice(tr("You're up to date!"), false),
+                    Ok(Some(release)) if !manual && skipped.as_ref() == Some(release.version()) => {
+                    }
+                    Ok(Some(release)) => app.open(UpdatePrompt::new(release, app.installed())),
+                    Ok(None) if manual => app.notice(
+                        format!(
+                            "{}\n{}",
+                            tr("You’re up to date!"),
+                            winshot_resources::tr_format(
+                                "macshot %@ is currently the newest version available.",
+                                &[VERSION.into()]
+                            )
+                        ),
+                        false,
+                    ),
                     Err(e) if manual => app.show_error(e),
                     _ => {}
                 }
@@ -385,74 +444,94 @@ impl Host {
     }
 }
 
-struct UpdatePrompt {
-    release: Release,
-}
-impl View for UpdatePrompt {
-    fn layout(&self) -> Layout {
-        Layout::window(Role::Update, tr("Software Update"), 550., 430.)
+impl Host {
+    fn install_update(&mut self, release: Release) -> Result<()> {
+        ensure!(
+            !self.isolated && self.installed() && release.is_installable(),
+            "This update cannot be installed here."
+        );
+        if self.update_busy || self.is_quitting() || self.pending_update.is_some() {
+            return Ok(());
+        }
+        let config = self.update_config()?;
+        let cancel = updates::Cancel::new();
+        self.update_busy = true;
+        self.open(Progress::start(
+            "Downloading update...",
+            Cancel::Update(cancel.clone()),
+            move |progress| {
+                Ok(Complete::Ready(Updater::new(config)?.prepare(
+                    &release,
+                    &cancel,
+                    &mut |p| progress(p.fraction()),
+                )?))
+            },
+        ));
+        Ok(())
     }
-    fn show(&mut self, ctx: &egui::Context, app: &mut Host) -> Result<Flow> {
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        egui::CentralPanel::default()
-            .frame(style::surface().inner_margin(18))
-            .show(ctx, |ui| -> Result<()> {
-                ui.heading(format!("Winshot {}", self.release.version()));
-                ui.weak(format!("{}  {VERSION}", tr("Current version")));
-                ui.separator();
-                let height = (ui.available_height() - 52.).max(50.);
-                ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for line in self.release.notes().lines() {
-                            let line = line.trim();
-                            if line.starts_with('#') {
-                                ui.strong(line.trim_start_matches('#').trim());
-                            } else {
-                                ui.label(
-                                    RichText::new(line.trim_start_matches("- ").replace("**", ""))
-                                        .size(14.),
-                                );
-                            }
-                        }
-                    });
-                });
-                ui.separator();
-                ui.horizontal_wrapped(|ui| -> Result<()> {
-                    if ui.button(tr("Skip This Version")).clicked() {
-                        app.prefs
-                            .set("rustSkippedVersion", self.release.version().to_string());
-                        close = true;
-                    }
-                    if ui.button(tr("Later")).clicked() {
-                        close = true;
-                    }
-                    if self.release.is_installable() && app.installed() {
-                        if style::primary(ui, "Install Update").clicked() {
-                            let config = app.update_config()?;
-                            let release = self.release.clone();
-                            let cancel = updates::Cancel::new();
-                            app.open(Progress::start(
-                                "Downloading update...",
-                                Cancel::Update(cancel.clone()),
-                                move |progress| {
-                                    Ok(Complete::Ready(Updater::new(config)?.prepare(
-                                        &release,
-                                        &cancel,
-                                        &mut |p| progress(p.fraction()),
-                                    )?))
-                                },
-                            ));
-                            close = true;
-                        }
-                    } else if style::primary(ui, "Download").clicked() {
-                        platform::open_web(&self.release.page_url())?;
-                        close = true;
-                    }
-                    Ok(())
-                })
-                .inner
-            })
-            .inner?;
-        Ok(if close { Flow::Close } else { Flow::Keep })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_check_becomes_due_once_after_startup_and_then_daily() {
+        let mut prefs = Prefs::default();
+        let mut timer = Schedule::default();
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let after = |secs| now + Duration::from_secs(secs);
+        assert!(!timer.due(&prefs, now));
+        assert!(!timer.due(&prefs, after(59)));
+        assert!(timer.due(&prefs, after(60)));
+        assert!(!timer.completed(&mut prefs, after(63)));
+        assert!(!timer.due(&prefs, after(64)));
+        assert!(!timer.due(&prefs, after(86_462)));
+        assert!(timer.due(&prefs, after(86_463)));
+        timer.interactive = true;
+        assert!(timer.completed(&mut prefs, after(86_464)));
+        assert!(!timer.interactive);
+        assert_eq!(prefs.get::<u64>("rustUpdateCheckTime"), Some(1_086_464));
+        let mut resumed = Schedule::default();
+        assert!(!resumed.due(&prefs, after(86_600)));
+        assert!(resumed.due(&prefs, after(86_464 + 86_400)));
+    }
+
+    #[test]
+    fn disabling_checks_clears_deadlines_and_clock_skew_recovers() {
+        let mut prefs = Prefs::default();
+        let mut timer = Schedule::default();
+        prefs.set("rustUpdateCheckTime", u64::MAX);
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(!timer.due(&prefs, now));
+        prefs.set("SUEnableAutomaticChecks", false);
+        assert!(!timer.due(&prefs, now + Duration::from_secs(120)));
+        assert!(timer.next.is_none());
+        prefs.set("SUEnableAutomaticChecks", true);
+        prefs.set("rustUpdateCheckTime", 1_100_000);
+        assert!(!timer.due(&prefs, now));
+        assert!(timer.due(&prefs, now + Duration::from_secs(60)));
+        prefs.set("rustUpdateCheckTime", 1);
+        assert!(!Schedule::default().due(&prefs, now));
+    }
+
+    #[test]
+    fn upload_preferences_survive_an_independently_malformed_field() {
+        let mut prefs = Prefs::default();
+        prefs.set("uploadProvider", "s3");
+        prefs.set("s3Endpoint", "https://example.invalid/");
+        prefs.set("s3Bucket", "demo");
+        prefs.set("s3Region", "auto");
+        prefs.set("s3PublicRead", serde_json::Value::Null);
+        let settings = read_upload_settings(&prefs);
+        assert_eq!(settings.provider, Provider::S3);
+        assert_eq!(settings.s3_bucket, "demo");
+        assert_eq!(settings.s3_endpoint, "https://example.invalid/");
+        assert!(!settings.s3_public_read);
+        assert_ne!(
+            upload_question(settings.provider, true),
+            upload_question(settings.provider, false)
+        );
+        assert!(upload_question(Provider::GoogleDrive, false).contains("Google Drive"));
     }
 }

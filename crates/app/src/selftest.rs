@@ -2,6 +2,8 @@
 //! tray, hotkeys, network, login registration and the user's app data.
 use crate::host::raster;
 #[cfg(test)]
+mod parity;
+#[cfg(test)]
 mod sidecar;
 use crate::{
     capture::Overlay,
@@ -372,12 +374,167 @@ fn native_windows(host: &mut Host) -> Result<()> {
             "Native view lifecycle failed in session {i}"
         );
     }
+    // Verify that the native presenter accepts both interactive HUDs and
+    // click-through countdowns, including positions updated after first draw.
+    struct AlphaProbe {
+        pass_through: bool,
+        frames: Rc<Cell<u32>>,
+        verified: Rc<Cell<bool>>,
+    }
+    impl View for AlphaProbe {
+        fn layout(&self) -> Layout {
+            let mut spec = crate::capture::countdown_layout(
+                Region::new(-16000, -16000, 140, 140),
+                1.,
+                self.pass_through,
+            );
+            spec.active = false;
+            spec.builder = spec.builder.with_active(false);
+            spec
+        }
+        fn show(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<Flow> {
+            use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+            self.frames.set(self.frames.get() + 1);
+            let hwnd = host.current_hwnd;
+            let desired = Region::new(-15850, -15850, 140, 140);
+            if self.frames.get() == 2 {
+                crate::platform::position(hwnd, desired, false, true);
+            }
+            if self.frames.get() >= 5 {
+                let mut rect = RECT::default();
+                let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+                self.verified.set(
+                    style & WS_EX_LAYERED != 0
+                        && (style & WS_EX_TRANSPARENT != 0) == self.pass_through
+                        && unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+                        && Region::from_rect(rect) == desired,
+                );
+                return Ok(Flow::Close);
+            }
+            ctx.layer_painter(egui::LayerId::background())
+                .circle_filled(
+                    ctx.content_rect().center(),
+                    60.,
+                    egui::Color32::from_black_alpha(179),
+                );
+            ctx.request_repaint_after(Duration::from_millis(20));
+            Ok(Flow::Keep)
+        }
+    }
+    for pass_through in [true, false] {
+        let frames = Rc::new(Cell::new(0));
+        let verified = Rc::new(Cell::new(false));
+        host.open(AlphaProbe {
+            pass_through,
+            frames: frames.clone(),
+            verified: verified.clone(),
+        });
+        host.session()
+            .context("Native layered window session failed")?;
+        ensure!(
+            verified.get() && frames.get() >= 5 && !host.has(Role::Countdown),
+            "Layered window did not preserve its position or input mode (passthrough={pass_through})"
+        );
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wpf_project_and_history_remain_editable_after_a_rust_save() -> Result<()> {
+        let prefs = Prefs::default();
+        let project =
+            Project::from_bytes(include_bytes!("../tests/fixtures/wpf-annotations.winshot"))?;
+        let raw = project.image.clone();
+        let mut doc = Document::from_project(project, &prefs, true)?;
+        ensure!(
+            !doc.fallback && doc.canvas.annotations().count() == 30,
+            "WPF layers were flattened"
+        );
+        assert!(doc.canvas.calibration().is_some());
+        assert!(doc.canvas.has_translation());
+        assert!((doc.effects.brightness - 0.07).abs() < 0.0001);
+        let original = doc.canvas.annotations_json()?;
+        doc.canvas.add(Annotation::new(
+            Tool::Arrow,
+            pt(11., 22.),
+            pt(36., 47.),
+            Color::RED,
+            2.,
+        ));
+        let edited = doc.project()?;
+        let folder = tempfile::tempdir()?;
+        let history = winshot_storage::History::open(folder.path())?;
+        let id = history.save(&edited, None, 4, true)?;
+        for saved in [
+            history.load(&id)?,
+            Project::from_bytes(&edited.to_bytes()?)?,
+        ] {
+            let mut reopened = Document::from_project(saved, &prefs, true)?;
+            assert!(!reopened.fallback);
+            assert_eq!(reopened.canvas.annotations().count(), 31);
+            assert_eq!(reopened.canvas.base(), &raw);
+            assert_eq!(reopened.canvas.calibration(), doc.canvas.calibration());
+            assert_eq!(reopened.project()?.composite(), edited.composite());
+            reopened.canvas.undo();
+            let undone = reopened.canvas.annotations_json()?;
+            for i in 0..30 {
+                assert!(
+                    undone[i] == original[i],
+                    "Layer {i} changed during save and undo"
+                );
+            }
+            assert_eq!(reopened.canvas.annotations().count(), 30);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn project_shortcuts_are_specific_to_the_editor() {
+        use crate::{document::Edit, output::Output};
+        let prefs = Prefs::default();
+        let mut doc =
+            Document::from_project(Project::new(example(120, 100)), &prefs, true).unwrap();
+        let mut press = |key, overlay, alt, shift| {
+            let ctx = egui::Context::default();
+            let modifiers = Modifiers {
+                ctrl: true,
+                command: true,
+                shift,
+                alt,
+                ..Default::default()
+            };
+            let mut raw = inputs(
+                [420, 300],
+                0,
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+            );
+            raw.modifiers = modifiers;
+            let mut result = None;
+            let _ = ctx.run(raw, |ctx| result = doc.keys(ctx, overlay, &prefs));
+            result
+        };
+        assert_eq!(
+            press(Key::S, true, false, true),
+            Some(Edit::Output(Output::SaveAs))
+        );
+        assert_eq!(press(Key::S, false, false, true), Some(Edit::Project));
+        assert_eq!(press(Key::S, false, true, true), Some(Edit::ProjectAs));
+        assert_eq!(
+            press(Key::S, false, false, false),
+            Some(Edit::Output(Output::Save))
+        );
+        assert_eq!(press(Key::Q, false, false, false), Some(Edit::Close));
+    }
+
     #[test]
     fn future_edit_fields_survive_without_stale_backgrounds() {
         let mut p = Project::new(example(100, 90));

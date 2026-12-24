@@ -14,7 +14,6 @@ pub const CANVAS: Color32 = Color32::from_gray(38);
 pub const CONTROL: Color32 = Color32::from_rgb(47, 47, 51);
 pub const DIVIDER: Color32 = Color32::from_rgb(55, 55, 59);
 pub const TEXT: Color32 = Color32::from_rgb(239, 239, 242);
-pub const SOFT: Color32 = Color32::from_rgb(175, 175, 183);
 pub const RECORD: Color32 = Color32::from_rgb(235, 73, 81);
 
 pub fn app_icon() -> Arc<IconData> {
@@ -34,18 +33,19 @@ pub fn app_icon() -> Arc<IconData> {
     .clone()
 }
 
+mod fonts;
+pub use fonts::ensure_script_fonts;
+
 pub fn apply(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
-    let dir = std::env::var_os("WINDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| r"C:\Windows".into())
-        .join("Fonts");
+    let dir = fonts::directory();
     let lang = winshot_resources::language();
     let regional = match lang.as_str() {
         "ja" => "YuGothM.ttc",
         "zh-Hans" => "msyh.ttc",
         "zh-Hant" => "msjh.ttc",
         "ko" => "malgun.ttf",
+        "hi" | "bn" | "ta" if dir.join("Nirmala.ttc").is_file() => "Nirmala.ttc",
         "hi" | "bn" | "ta" => "Nirmala.ttf",
         "th" => "LeelawUI.ttf",
         _ => "",
@@ -70,6 +70,15 @@ pub fn apply(ctx: &Context) {
             } else {
                 entries.push(name.into());
             }
+        }
+    }
+    // OCR, calibration and filenames can mix scripts even in a fixed-width
+    // field. Keep Consolas first and share the loaded fallback fonts.
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+    for name in fallback {
+        if !mono.contains(&name) {
+            mono.push(name);
         }
     }
     ctx.set_fonts(fonts);
@@ -134,27 +143,12 @@ pub fn primary(ui: &mut Ui, key: &str) -> Response {
             .min_size(vec2(60., 28.)),
     )
 }
-pub fn heading(ui: &mut Ui, key: &str) {
-    ui.add_space(8.);
-    ui.label(RichText::new(tr(key)).size(16.).strong());
-    ui.add_space(2.);
-}
 pub fn surface() -> Frame {
     Frame::new()
         .fill(BAR)
         .corner_radius(7)
         .stroke(Stroke::new(1_f32, Color32::from_white_alpha(18)))
         .inner_margin(5)
-}
-pub fn group(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(Color32::from_rgb(38, 38, 42))
-        .corner_radius(8)
-        .inner_margin(12)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            body(ui);
-        });
 }
 pub fn texture(ctx: &Context, name: &str, img: &RgbaImage) -> TextureHandle {
     let size = [img.width() as usize, img.height() as usize];

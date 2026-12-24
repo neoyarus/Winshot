@@ -20,5 +20,6 @@ mod text;
 mod timing;
 mod ui;
 
+pub use media::FileStamp;
 pub use telemetry::Telemetry;
-pub use ui::{PreparedVideo, Studio};
+pub use ui::{PreparedVideo, Studio, StudioAction, StudioFile, WindowCommand};

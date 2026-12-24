@@ -53,7 +53,6 @@ struct Card {
     version: u32,
     /// The project was just set, and matches the entry's current revision.
     fresh: bool,
-    origin: Option<Region>,
     work: Region,
     monitor_scale: f32,
     /// Physical pixels.
@@ -61,6 +60,7 @@ struct Card {
     /// Hidden until its editor closes.
     suspended: bool,
     closing: bool,
+    leaving: bool,
 }
 
 type Shared = Rc<RefCell<Card>>;
@@ -70,44 +70,53 @@ thread_local! {
     static STACK: RefCell<Vec<Shared>> = const { RefCell::new(vec![]) };
 }
 
-pub fn open(
-    host: &mut Host,
-    project: Arc<Project>,
-    id: Option<String>,
-    origin: Option<Region>,
-) -> Result<()> {
+pub fn open(host: &mut Host, project: Arc<Project>, id: Option<String>) -> Result<()> {
     if host.prefs.flag("showFloatingThumbnail", true)
-        && let Some(view) = create(host, project, id, origin)?
+        && let Some(view) = create(host, project, id)?
     {
         host.open(view);
     }
     Ok(())
 }
 
+/// Refresh an existing card after editing. A save alone never opens a new card.
+pub(crate) fn refresh_thumbnail(id: &str, project: Arc<Project>) {
+    if rendered(&project).is_err() {
+        return;
+    }
+    STACK.with_borrow(|stack| {
+        for card in stack {
+            let mut card = card.borrow_mut();
+            if !card.closing && !card.leaving && card.id.as_deref() == Some(id) {
+                card.project = project;
+                card.version += 1;
+                break;
+            }
+        }
+    });
+}
+
 /// A new thumbnail, unless one already shows this entry and was updated.
-fn create(
-    host: &Host,
-    project: Arc<Project>,
-    id: Option<String>,
-    origin: Option<Region>,
-) -> Result<Option<Thumbnail>> {
+fn create(host: &Host, project: Arc<Project>, id: Option<String>) -> Result<Option<Thumbnail>> {
     rendered(&project)?;
     let cards = STACK.with_borrow(|stack| stack.clone());
     let existing = id.as_ref().and_then(|id| {
         cards.iter().find(|card| {
             let card = card.borrow();
-            !card.closing && card.id.as_ref() == Some(id)
+            !card.closing && !card.leaving && card.id.as_ref() == Some(id)
         })
     });
-    if let Some(existing) = existing {
-        if !host.prefs.flag("thumbnailStacking", true) {
-            for card in cards.iter().filter(|card| !Rc::ptr_eq(card, existing)) {
-                card.borrow_mut().closing = true;
-            }
+    if !host.prefs.flag("thumbnailStacking", true) {
+        for card in cards
+            .iter()
+            .filter(|card| existing.is_none_or(|same| !Rc::ptr_eq(card, same)))
+        {
+            card.borrow_mut().closing = true;
         }
+    }
+    if let Some(existing) = existing {
         let mut card = existing.borrow_mut();
         card.project = project;
-        card.origin = origin.or(card.origin);
         card.version += 1;
         card.fresh = true;
         return Ok(None);
@@ -128,12 +137,12 @@ fn create(
         project,
         version: 0,
         fresh: true,
-        origin,
         work: monitor.work,
         monitor_scale: monitor.scale,
         size: (size[0], size[1]),
         suspended: false,
         closing: false,
+        leaving: false,
     }));
     STACK.with_borrow_mut(|stack| stack.push(card.clone()));
     let corner = Corner::current(&host.prefs);
@@ -147,7 +156,7 @@ fn create(
         leaving: false,
         press: None,
         wheel: None,
-        editing: Editing::None,
+        editing: Vec::new(),
         export: None,
         share: None,
         reload: None,
@@ -160,7 +169,6 @@ fn create(
         work: None,
         version: 0,
         idle: Instant::now(),
-        seen: Instant::now(),
     }))
 }
 
@@ -235,7 +243,7 @@ fn slot(card: &Shared, corner: Corner) -> Region {
             .iter()
             .take_while(|other| !Rc::ptr_eq(other, card))
             .map(|other| other.borrow())
-            .filter(|other| !other.suspended && other.work == me.work)
+            .filter(|other| !other.suspended && !other.closing && other.work == me.work)
             .map(|other| other.size.1 as i32 + (GAP * me.monitor_scale).round() as i32)
             .sum()
     });
@@ -276,30 +284,6 @@ impl EditBehavior {
             "returnAfterClose" => Self::Return,
             _ => Self::Dismiss,
         }
-    }
-}
-
-/// The host only counts editors, so editing ends once no more are open than
-/// before. If another editor closes in the meantime, that is slightly early.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Editing {
-    None,
-    Until(usize),
-}
-
-impl Editing {
-    /// `after` equals `before` if the capture was already open.
-    fn opened(self, before: usize, after: usize) -> Self {
-        let baseline = before.min(after.saturating_sub(1));
-        match self {
-            _ if after == 0 => Self::None,
-            Self::None => Self::Until(baseline),
-            Self::Until(first) => Self::Until(first.min(baseline)),
-        }
-    }
-
-    fn finished(self, open: usize) -> bool {
-        matches!(self, Self::Until(baseline) if open <= baseline)
     }
 }
 
@@ -413,7 +397,9 @@ struct Thumbnail {
     press: Option<Press>,
     /// Distance and time of the last step of a touchpad swipe.
     wheel: Option<(f32, Instant)>,
-    editing: Editing,
+    /// Editor windows opened from this thumbnail. Unrelated editors may open
+    /// or close without changing its suspension or auto-dismiss timer.
+    editing: Vec<u64>,
     export: Option<(Export, Task<PathBuf>)>,
     share: Option<(Share, Instant)>,
     reload: Option<Task<(Project, bool)>>,
@@ -429,7 +415,6 @@ struct Thumbnail {
     work: Option<(ArtKey, Task<ColorImage>)>,
     version: u32,
     idle: Instant,
-    seen: Instant,
 }
 
 impl Drop for Thumbnail {
@@ -458,11 +443,7 @@ impl Thumbnail {
     }
 
     fn rest(&self) -> f32 {
-        if self.editing == Editing::None {
-            1.
-        } else {
-            0.5
-        }
+        if self.editing.is_empty() { 1. } else { 0.5 }
     }
 
     fn animate(&mut self, to: Pose, seconds: f32, curve: Curve) {
@@ -476,6 +457,7 @@ impl Thumbnail {
         };
         let frame = corner.offscreen(self.pose.frame, work, scale);
         self.leaving = true;
+        self.card.borrow_mut().leaving = true;
         self.press = None;
         self.wheel = None;
         self.animate(Pose { frame, alpha: 0. }, seconds, Curve::In);
@@ -564,15 +546,18 @@ impl Thumbnail {
     }
 
     fn edit(&mut self, host: &mut Host) -> Result<Flow> {
-        let before = host.count(Role::Editor);
         let id = self.card.borrow().id.clone();
-        host.edit_project((*self.project()).clone(), id, None)?;
+        host.edit_project((*self.project()).clone(), id.clone(), None)?;
         let behavior = EditBehavior::parse(host.prefs.text("thumbnailEditBehavior", ""));
         if behavior == EditBehavior::Dismiss {
             return Ok(Flow::Close);
         }
-        self.editing = self.editing.opened(before, host.count(Role::Editor));
-        if behavior == EditBehavior::Return && self.editing != Editing::None {
+        if let Some(uid) = host.editor_uid(id.as_deref())
+            && !self.editing.contains(&uid)
+        {
+            self.editing.push(uid);
+        }
+        if behavior == EditBehavior::Return && !self.editing.is_empty() {
             self.card.borrow_mut().suspended = true;
         }
         Ok(Flow::Keep)
@@ -580,7 +565,7 @@ impl Thumbnail {
 
     /// Returns to the end of the stack once the editor is closed.
     fn editing_done(&mut self, corner: Corner) {
-        self.editing = Editing::None;
+        self.editing.clear();
         self.idle = Instant::now();
         if !self.card.borrow().suspended {
             return;
@@ -625,11 +610,9 @@ impl Thumbnail {
             }
             Command::Edit => return self.edit(host),
             Command::Pin => {
-                let (id, origin) = {
-                    let card = self.card.borrow();
-                    (card.id.clone(), card.origin)
-                };
-                pin::open(host, self.pixels()?, Some(scale), origin);
+                // Only a direct capture pin is tied to a live selection.
+                let id = self.card.borrow().id.clone();
+                pin::open(host, self.pixels()?, Some(scale), None);
                 add_to_history(host, &project, id.as_deref());
             }
             Command::Upload => {
@@ -790,7 +773,7 @@ impl Thumbnail {
                 version: card.version,
                 size: card.size,
                 fill: !letterbox,
-                gray: self.editing != Editing::None,
+                gray: !self.editing.is_empty(),
             }
         };
         if let Some((at, task)) = &self.work
@@ -993,6 +976,12 @@ impl Thumbnail {
 }
 
 impl View for Thumbnail {
+    fn restored_after_capture(&mut self) {
+        // A hidden preview gets its full timeout back. A visible one can
+        // legitimately go several seconds without a repaint while idle.
+        self.idle = Instant::now();
+    }
+
     fn layout(&self) -> Layout {
         let mut layout = Layout::float(Role::Preview, "Winshot", self.pose.frame, false).excluded();
         // It must not take its own file back.
@@ -1003,11 +992,6 @@ impl View for Thumbnail {
     fn show(&mut self, ctx: &Context, host: &mut Host) -> Result<Flow> {
         let hwnd = host.current_hwnd;
         let now = Instant::now();
-        // A capture hides the thumbnails, which then get their full time again.
-        if now.duration_since(self.seen) > Duration::from_secs(1) {
-            self.idle = now;
-        }
-        self.seen = now;
         self.follow_history(host);
         if self.reload.is_some() {
             ctx.request_repaint_after(Duration::from_millis(25));
@@ -1022,8 +1006,11 @@ impl View for Thumbnail {
         }
 
         let corner = Corner::current(&host.prefs);
-        if self.editing.finished(host.count(Role::Editor)) {
-            self.editing_done(corner);
+        if !self.editing.is_empty() {
+            self.editing.retain(|uid| host.editor_is_open(*uid));
+            if self.editing.is_empty() {
+                self.editing_done(corner);
+            }
         }
         if self.card.borrow().suspended {
             if native::visible(hwnd) {
@@ -1052,7 +1039,7 @@ impl View for Thumbnail {
                 if command.is_none() {
                     flow = self.track(ctx, &body, corner, host)?;
                 }
-                if hovered || !matches!(self.editing, Editing::None) {
+                if hovered || !self.editing.is_empty() {
                     self.idle = now;
                 }
                 if hovered && ctx.input(|i| i.pointer.button_clicked(PointerButton::Secondary)) {
@@ -1139,6 +1126,7 @@ fn save_all(host: &mut Host) {
     };
     let template = numbered(&template(&host.prefs));
     let prefs = host.prefs.clone();
+    let batch = NameContext::default();
     host.job(
         move || {
             let mut saved = vec![];
@@ -1146,7 +1134,7 @@ fn save_all(host: &mut Host) {
             for (index, (uid, project)) in cards.into_iter().enumerate() {
                 let name = NameContext {
                     index: Some(index as u32 + 1),
-                    ..Default::default()
+                    ..batch
                 };
                 let options = prefs.export_options(project.scale);
                 let result = rendered(&project).and_then(|image| {
@@ -1159,7 +1147,10 @@ fn save_all(host: &mut Host) {
             }
             Ok((saved, failure))
         },
-        |_, (saved, failure)| {
+        |host, (saved, failure)| {
+            if !saved.is_empty() {
+                host.capture_sound();
+            }
             STACK.with_borrow(|stack| {
                 for card in stack {
                     let mut card = card.borrow_mut();
@@ -1284,16 +1275,30 @@ mod tests {
     }
 
     #[test]
-    fn editing_lasts_until_the_editors_close() {
-        let editing = Editing::None.opened(1, 2);
-        assert_eq!(editing, Editing::Until(1));
-        assert!(!editing.finished(2) && editing.finished(1));
-        // Opened again while the first editor is still there.
-        assert_eq!(editing.opened(2, 3), Editing::Until(1));
-        // An editor that was already open is only brought to the front.
-        assert_eq!(Editing::None.opened(1, 1), Editing::Until(0));
-        assert_eq!(Editing::None.opened(0, 0), Editing::None);
-        assert!(!Editing::None.finished(0));
+    fn suspended_preview_tracks_its_editor_even_when_other_editors_are_open() {
+        let (_folder, mut host) = testing::host();
+        host.prefs.set("thumbnailEditBehavior", "returnAfterClose");
+        let id = testing::save(&host, 10);
+        let mut view = create(&host, project(10), Some(id.clone()))
+            .unwrap()
+            .unwrap();
+        let mut ui = testing::Ui::new(240., 160.);
+        view.edit(&mut host).unwrap();
+        let linked = host.editor_uid(Some(&id)).unwrap();
+        host.open(testing::Editor);
+        assert_ne!(host.editor_uid(None), Some(linked));
+        // Re-focusing the same history editor must not track the newer one.
+        view.edit(&mut host).unwrap();
+        ui.frame(&mut view, &mut host);
+        assert_eq!(view.editing, [linked]);
+        assert!(view.card.borrow().suspended);
+        // Replace both with two unrelated editors before the next repaint.
+        // The total count is unchanged, but the linked editor has closed.
+        host.dismiss(Role::Editor);
+        host.open(testing::Editor);
+        host.open(testing::Editor);
+        ui.frame(&mut view, &mut host);
+        assert!(view.editing.is_empty() && !view.card.borrow().suspended);
     }
 
     #[test]
@@ -1309,8 +1314,7 @@ mod tests {
     #[test]
     fn an_entry_has_one_thumbnail() {
         let (_folder, mut host) = testing::host();
-        let open =
-            |host: &Host, id: &str| create(host, project(10), Some(id.into()), None).unwrap();
+        let open = |host: &Host, id: &str| create(host, project(10), Some(id.into())).unwrap();
         let first = open(&host, "a").unwrap();
         let second = open(&host, "b").unwrap();
         assert!(open(&host, "a").is_none());
@@ -1320,9 +1324,15 @@ mod tests {
         host.prefs.set("thumbnailStacking", false);
         assert!(open(&host, "a").is_none());
         assert!(second.card.borrow().closing && !first.card.borrow().closing);
+        let third = open(&host, "c").unwrap();
+        assert!(first.card.borrow().closing);
+        assert_eq!(
+            slot(&third.card, Corner::current(&host.prefs)),
+            slot(&first.card, Corner::current(&host.prefs))
+        );
         // Captures outside the history never match each other.
-        assert!(create(&host, project(1), None, None).unwrap().is_some());
-        drop((first, second));
+        assert!(create(&host, project(1), None).unwrap().is_some());
+        drop((first, second, third));
         STACK.with_borrow(|stack| assert!(stack.is_empty()));
     }
 
@@ -1331,14 +1341,14 @@ mod tests {
         let (_folder, host) = testing::host();
         let mut project = Project::new(RgbaImage::new(1, 1));
         project.annotations = serde_json::json!([{"tool": "censor"}]);
-        assert!(create(&host, Arc::new(project), None, None).is_err());
+        assert!(create(&host, Arc::new(project), None).is_err());
         STACK.with_borrow(|stack| assert!(stack.is_empty()));
     }
 
     #[test]
     fn suspended_thumbnails_leave_no_gap_and_return_last() {
         let (_folder, host) = testing::host();
-        let open = || create(&host, project(10), None, None).unwrap().unwrap();
+        let open = || create(&host, project(10), None).unwrap().unwrap();
         let (mut first, second) = (open(), open());
         let corner = Corner::current(&host.prefs);
         let (place, next) = (slot(&first.card, corner), slot(&second.card, corner));
@@ -1354,7 +1364,7 @@ mod tests {
     fn follows_its_history_entry() {
         let (_folder, mut host) = testing::host();
         let id = testing::save(&host, 10);
-        let mut view = create(&host, project(10), Some(id.clone()), None)
+        let mut view = create(&host, project(10), Some(id.clone()))
             .unwrap()
             .unwrap();
         let mut ui = testing::Ui::new(240., 160.);
@@ -1381,22 +1391,42 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_repaint_is_not_a_restore_after_capture() {
+        let (_folder, mut host) = testing::host();
+        host.prefs.set("thumbnailAutoDismissSeconds", 1);
+        let mut view = create(&host, project(10), None).unwrap().unwrap();
+        let mut ui = testing::Ui::new(240., 160.);
+        ui.frame(&mut view, &mut host);
+        view.idle = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
+        view.restored_after_capture();
+        ui.frame(&mut view, &mut host);
+        assert!(!view.leaving);
+        // Reproduce the real event loop. No mouse motion or paint events
+        // between the end of the entrance animation and the timer firing.
+        std::thread::sleep(Duration::from_millis(1050));
+        ui.frame(&mut view, &mut host);
+        assert!(view.leaving);
+        std::thread::sleep(Duration::from_millis(430));
+        assert_eq!(ui.frame(&mut view, &mut host), Flow::Close);
+    }
+
+    #[test]
     fn dismisses_itself_unless_it_is_edited() {
         let (_folder, mut host) = testing::host();
         host.prefs.set("thumbnailAutoDismiss", 1);
-        let mut view = create(&host, project(10), None, None).unwrap().unwrap();
+        let mut view = create(&host, project(10), None).unwrap().unwrap();
         let mut ui = testing::Ui::new(240., 160.);
         let past = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
         ui.frame(&mut view, &mut host);
         assert!(!view.leaving);
-        view.editing = Editing::Until(0);
         host.open(testing::Editor);
+        view.editing.push(host.editor_uid(None).unwrap());
         view.idle = past;
         ui.frame(&mut view, &mut host);
         assert!(!view.leaving && view.pose.alpha <= 1.);
         host.dismiss(Role::Editor);
         ui.frame(&mut view, &mut host);
-        assert_eq!(view.editing, Editing::None);
+        assert!(view.editing.is_empty());
         view.idle = past;
         ui.frame(&mut view, &mut host);
         assert!(view.leaving);

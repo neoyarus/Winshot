@@ -396,6 +396,50 @@ fn long_capture_through_hovered_identical_process_rows() {
     }
 }
 #[test]
+fn original_scroll_selftest_preserves_both_frozen_bands_and_all_content() {
+    // The WPF ScrollCapturePreviewPanel.CheckStitch fixture, including the
+    // sidebar's solid continuation below the first 300-pixel viewport.
+    let total = H + POSITIONS.last().unwrap();
+    let mut expected = draw(total, |bitmap| {
+        bitmap.page(0, 90..350);
+        bitmap.clip.end = H - 21;
+        bitmap.page(0, 0..80);
+    });
+    for (x, y, p) in expected.enumerate_pixels_mut() {
+        let tint = |rgb: [u8; 3]| {
+            let [r, g, b] = rgb.map(|c| c + p[0]);
+            [r, g, b, 255]
+        };
+        p.0 = match (x, y) {
+            (16..84, 11..23) => [185, 215, 254, 255],
+            (225..268 | 282..337, 13..21) => [255; 4],
+            (_, 0..34) => [32, 40, 58, 255],
+            (0..90, _) if p[0] == 255 => [241, 243, 247, 255],
+            (0..90, _) => tint([39, 55, 85]),
+            _ if p[0] == 255 => [255; 4],
+            _ => tint([22, 28, 39]),
+        };
+    }
+    let frame = |offset: i32| {
+        RgbaImage::from_fn(W as u32, H as u32, |x, y| {
+            expected[(
+                x,
+                if x < 90 || y < 34 {
+                    y
+                } else {
+                    y + offset as u32
+                },
+            )]
+        })
+    };
+    let mut session = ScrollStitcher::new(frame(0));
+    for &offset in &POSITIONS[1..] {
+        assert_eq!(session.push(frame(offset)), Outcome::Appended);
+    }
+    identical(&session.finish(), &expected);
+}
+
+#[test]
 fn sidebar_fills_below_but_feed_keeps_all_its_pixels() {
     let result = stitch(
         POSITIONS,

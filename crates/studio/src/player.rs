@@ -16,6 +16,8 @@ enum Command {
     Play(u64),
     Pause,
     Sound(Arc<Track>),
+    #[cfg(test)]
+    AfterDraw(Sender<()>),
 }
 
 #[derive(Default)]
@@ -128,6 +130,15 @@ impl Player {
         self.shared.picture.lock().unwrap().take()
     }
 
+    #[cfg(test)]
+    pub fn wait_for_picture(&self) {
+        let (done, receiver) = channel();
+        self.send(Command::AfterDraw(done));
+        receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("preview finished");
+    }
+
     pub fn take_error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().take()
     }
@@ -170,6 +181,8 @@ struct Worker<R> {
     clock: Option<Clock>,
     playback: u64,
     time: f64,
+    #[cfg(test)]
+    after_draw: Option<Sender<()>>,
 }
 
 impl<R: Fn()> Worker<R> {
@@ -185,6 +198,8 @@ impl<R: Fn()> Worker<R> {
             clock: None,
             playback: 0,
             time,
+            #[cfg(test)]
+            after_draw: None,
         }
     }
 
@@ -238,6 +253,8 @@ impl<R: Fn()> Worker<R> {
                 self.play();
             }
             Command::Pause => self.clock = None,
+            #[cfg(test)]
+            Command::AfterDraw(done) => self.after_draw = Some(done),
             Command::Sound(track) => {
                 self.track = Some(track);
                 if let Some(clock) = &mut self.clock {
@@ -330,6 +347,10 @@ impl<R: Fn()> Worker<R> {
             }
         }
         (self.repaint)();
+        #[cfg(test)]
+        if let Some(done) = self.after_draw.take() {
+            let _ = done.send(());
+        }
     }
 }
 

@@ -11,10 +11,9 @@ use crate::{
     },
     preferences::Prefs,
     settings::recording_config,
-    style,
 };
 use anyhow::{Result, ensure};
-use egui::{self, Key, Rect, RichText, vec2};
+use egui::{self, Key, Rect, vec2};
 use std::{
     path::PathBuf,
     sync::{
@@ -24,24 +23,31 @@ use std::{
     time::{Duration, Instant},
 };
 use winshot_recording::{Config, Recorder};
-use winshot_resources::{icon_button, tr};
-use winshot_studio::{PreparedVideo, Studio};
+use winshot_resources::tr;
+use winshot_studio::{PreparedVideo, Studio, StudioAction, WindowCommand};
 
 mod camera;
+mod delivery;
 mod devices;
+mod hud;
 mod options;
+mod overlays;
+mod session;
+mod setup;
+use delivery::Delivery;
 use options::{Destination, Options};
 
 pub enum RecordAction {
     Wait,
     Start(bool),
-    Back,
+    Move(egui::Vec2),
     Cancel,
 }
 pub struct RecordPanel {
     gif: bool,
     camera: camera::CameraPreview,
     devices: devices::DevicePicker,
+    meter: setup::Meter,
     pub options: Options,
 }
 impl RecordPanel {
@@ -50,6 +56,7 @@ impl RecordPanel {
             gif,
             camera: Default::default(),
             devices: Default::default(),
+            meter: Default::default(),
             options: Options::new(prefs),
         }
     }
@@ -71,117 +78,15 @@ impl RecordPanel {
             scale,
             !host.isolated,
         );
-        let width = screen.width().min(522.);
-        let x = (rect.center().x - width * 0.5)
-            .clamp(screen.left(), (screen.right() - width).max(screen.left()));
-        let y = if rect.bottom() + 66. < screen.bottom() {
-            rect.bottom() + 12.
-        } else if rect.top() - 66. > screen.top() {
-            rect.top() - 58.
-        } else {
-            screen.bottom() - 50.
-        };
-        let mut result = RecordAction::Wait;
-        egui::Area::new(egui::Id::new(("record-panel", ctx.viewport_id())))
-            .movable(false)
-            .fixed_pos(egui::pos2(x, y))
-            .show(ctx, |ui| {
-                style::surface().inner_margin(8).show(ui, |ui| {
-                    ui.set_max_width(width - 16.);
-                    ui.spacing_mut().item_spacing.x = 4.;
-                    ui.horizontal_wrapped(|ui| {
-                        if icon_button(ui, "chevron.left", "Back", false).clicked() {
-                            result = RecordAction::Back;
-                        }
-                        egui::ComboBox::from_id_salt("record-format")
-                            .width(66.)
-                            .selected_text(if self.gif { "GIF" } else { "MP4" })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.gif, false, "MP4");
-                                ui.selectable_value(&mut self.gif, true, "GIF");
-                            });
-                        for (key, icon, label, audio) in [
-                            (
-                                "recordMouseHighlight",
-                                "cursorarrow.click",
-                                "Highlight Mouse Clicks",
-                                false,
-                            ),
-                            ("recordKeystroke", "keyboard", "Show Keystrokes", false),
-                            ("recordWebcam", "web.camera", "Webcam Overlay", false),
-                            (
-                                "recordSystemAudio",
-                                "speaker.wave.2.fill",
-                                "Record System Audio",
-                                true,
-                            ),
-                            ("recordMicAudio", "mic.fill", "Record Microphone", true),
-                        ] {
-                            let on = prefs.flag(key, false);
-                            ui.add_enabled_ui(!self.gif || !audio, |ui| {
-                                let response =
-                                    icon_button(ui, icon, label, on && (!audio || !self.gif));
-                                self.devices.menu(
-                                    &response,
-                                    key,
-                                    prefs,
-                                    !host.isolated,
-                                    &mut self.camera,
-                                );
-                                if response.clicked() {
-                                    prefs.set(key, !on);
-                                    if key == "recordWebcam" && !on {
-                                        self.camera.request();
-                                    }
-                                }
-                            });
-                        }
-                        let fps = if self.gif {
-                            &mut self.options.gif_fps
-                        } else {
-                            &mut self.options.fps
-                        };
-                        egui::ComboBox::from_id_salt("record-fps")
-                            .width(78.)
-                            .selected_text(format!("{fps} fps"))
-                            .show_ui(ui, |ui| {
-                                let rates = if self.gif {
-                                    &[5, 10, 15, 20, 24, 30]
-                                } else {
-                                    &[15, 24, 30, 48, 60, 120]
-                                };
-                                for &rate in rates {
-                                    ui.selectable_value(fps, rate, format!("{rate} fps"));
-                                }
-                            });
-                        self.options.menu(ui, prefs);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(tr("Record"))
-                                        .color(egui::Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(egui::Color32::from_rgb(197, 42, 61))
-                                .min_size(vec2(65., 30.)),
-                            )
-                            .clicked()
-                        {
-                            result = RecordAction::Start(self.gif);
-                        }
-                        if icon_button(ui, "xmark", "Cancel", false).clicked() {
-                            result = RecordAction::Cancel;
-                        }
-                    });
-                });
-            });
-        if !ctx.wants_keyboard_input() && !egui::Popup::is_any_open(ctx) {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                result = RecordAction::Cancel;
-            }
-            if ctx.input(|i| i.key_pressed(Key::Enter)) {
-                result = RecordAction::Start(self.gif);
-            }
+        let level = self.meter.read(ctx, prefs, !host.isolated);
+        let popup = egui::Popup::is_any_open(ctx);
+        let mut result = self.toolbar(ctx, prefs, rect, screen, !host.isolated, level);
+        if !popup
+            && !ctx.wants_keyboard_input()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+        {
+            result = RecordAction::Cancel;
         }
         self.camera.action(ctx, result)
     }
@@ -227,42 +132,40 @@ impl Host {
         self.check_recording(region)?;
         let monitor = desktop::monitor(region.center());
         let config = options.config(&self.prefs, gif, monitor.scale);
-        let delivery = options.destination;
-        let gif_export = (gif && delivery == Destination::Editor).then_some(options.gif_fps);
         let relative = source
             .names(&self.prefs, true)
             .relative_path(self.prefs.text(
                 "recordingFilenameTemplate",
                 winshot_storage::DEFAULT_RECORDING_TEMPLATE,
             ));
-        let path = unique_path(
-            &self.paths.recordings(&self.prefs),
-            &relative,
-            if gif && gif_export.is_none() {
-                "gif"
-            } else {
-                "mp4"
-            },
-        )?;
-        let hidden = options.hide_hud && !self.prefs.flag("hideMenuBarIcon", false);
-        let delay = options.delay;
-        self.stop_requested = false;
-        self.open(Recording {
-            border: platform::border::Border::new(region).ok(),
-            camera: None,
-            state: RecordState::Countdown(Box::new(StartRecording {
-                config,
+        let job = StartRecording {
+            border: platform::border::Border::new(
                 region,
-                path,
-                until: Instant::now() + Duration::from_secs(delay.into()),
-            })),
-            progress: Default::default(),
+                crate::settings::theme(&self.prefs).accent.into(),
+            )
+            .ok(),
+            directory: self.paths.data.join("Recordings"),
+            delivery: Delivery {
+                relative,
+                destination: options.destination,
+                gif: gif.then(|| config.gif.clone()),
+            },
+            config,
             region,
-            hidden,
-            delivery,
-            gif_export,
-        });
-        self.refresh();
+            hidden: options.hide_hud,
+            highlight: self.prefs.flag("recordMouseHighlight", false),
+        };
+        self.stop_requested = false;
+        if options.delay == 0 {
+            job.begin(self);
+        } else {
+            self.open(RecordingCountdown {
+                region,
+                scale: monitor.scale,
+                until: Instant::now() + Duration::from_secs(options.delay.into()),
+                job: Some(job),
+            });
+        }
         Ok(())
     }
     fn deliver_recording(
@@ -278,8 +181,9 @@ impl Host {
             Destination::Explorer => platform::reveal(&path)?,
             Destination::Clipboard | Destination::Save => {
                 clipboard::copy_file(&path)?;
+                // A late capture warning or GIF fallback is still on screen.
+                // WPF confirms this action with sound and leaves that warning up.
                 self.capture_sound();
-                self.notice(format!("{} · {}", tr("Copied"), path.display()), false);
             }
             Destination::Editor => self.open_studio(path, gif_export)?,
         }
@@ -300,37 +204,116 @@ impl Host {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        let projects = self.paths.data.join("VideoProjects");
+        let progress = Arc::new(AtomicU32::new(0));
+        let reporter = Arc::downgrade(&progress);
+        let frame = studio_frame(
+            self.prefs.get(STUDIO_FRAME),
+            desktop::monitor(desktop::cursor()),
+            desktop::monitor,
+        );
         self.open(VideoEditor {
-            state: VideoState::Loading(Task::start(move || Studio::prepare(path)), gif_export),
+            state: VideoState::Loading(
+                Task::start(move || {
+                    Studio::prepare_with_progress(path, &projects, |fraction| {
+                        let Some(progress) = reporter.upgrade() else {
+                            return false;
+                        };
+                        progress.store(fraction.to_bits(), Ordering::Relaxed);
+                        true
+                    })
+                }),
+                gif_export,
+                progress,
+            ),
             name,
+            sharing: None,
+            initial_frame: Some(frame),
         });
         Ok(())
     }
 }
+
+const STUDIO_FRAME: &str = "NSWindow Frame macshot.videoEditor";
+
+fn studio_frame(
+    saved: Option<[i32; 4]>,
+    current: desktop::Monitor,
+    monitor: impl FnOnce((i32, i32)) -> desktop::Monitor,
+) -> Region {
+    if let Some([x, y, w, h]) = saved
+        && (1..=32768).contains(&w)
+        && (1..=32768).contains(&h)
+    {
+        let rect = Region::new(x, y, w as u32, h as u32);
+        if rect
+            .clip(monitor(rect.center()).work)
+            .is_some_and(|r| r.w > 100 && r.h > 64)
+        {
+            return rect;
+        }
+    }
+    let work = current.work;
+    let width = (work.w as f32 * 0.9).min((1100. * current.scale).max(work.w as f32 * 0.84));
+    let height = (work.h as f32 * 0.92).min((720. * current.scale).max(work.h as f32 * 0.86));
+    work.centered(width.round() as u32, height.round() as u32)
+}
+
 struct VideoEditor {
     state: VideoState,
     name: String,
+    sharing: Option<share::Share>,
+    initial_frame: Option<Region>,
 }
 enum VideoState {
-    Loading(Task<PreparedVideo>, Option<u32>),
+    Loading(Task<PreparedVideo>, Option<u32>, Arc<AtomicU32>),
     Ready(Box<Studio>),
 }
 impl View for VideoEditor {
     fn layout(&self) -> Layout {
+        let frame = self.initial_frame.unwrap_or_else(|| {
+            studio_frame(None, desktop::monitor(desktop::cursor()), desktop::monitor)
+        });
+        let screen = desktop::monitor(frame.center());
+        let size = vec2(frame.w as f32, frame.h as f32) / screen.scale;
+        let available = vec2(screen.work.w as f32, screen.work.h as f32) / screen.scale;
         let mut spec = Layout::window(
             Role::Studio,
             format!("Winshot Studio · {}", self.name),
-            1360.,
-            870.,
+            size.x,
+            size.y,
         );
-        spec.builder = spec.builder.with_min_inner_size([850., 540.]);
+        spec.builder = spec
+            .builder
+            .with_min_inner_size(vec2(980., 640.).min(available))
+            .with_decorations(false);
         spec
     }
     fn show(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<Flow> {
-        if let VideoState::Loading(task, gif_export) = &self.state {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HTCAPTION, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_NCRBUTTONUP,
+        };
+        if let Some(frame) = self.initial_frame.take() {
+            // Layout::float is topmost. Restore a normal window's physical
+            // coordinates once, before the host displays the first frame.
+            unsafe {
+                SetWindowPos(
+                    host.current_hwnd,
+                    std::ptr::null_mut(),
+                    frame.x,
+                    frame.y,
+                    frame.w as i32,
+                    frame.h as i32,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            ctx.request_repaint();
+        }
+        if let VideoState::Loading(task, gif_export, progress) = &self.state {
             match task.poll() {
                 Some(Ok(video)) => {
                     let mut studio = Studio::from_prepared(video);
+                    studio.configure(host.prefs.as_json(), host.paths.save_dir(&host.prefs));
                     if let Some(fps) = *gif_export {
                         studio.prefer_gif(fps);
                     }
@@ -341,183 +324,244 @@ impl View for VideoEditor {
                     return Ok(Flow::Close);
                 }
                 None => {
+                    let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.centered_and_justified(|ui| ui.spinner());
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((ui.available_height() / 2. - 56.).max(0.));
+                            ui.label(tr("Preparing video..."));
+                            ui.add_space(8.);
+                            let fraction = f32::from_bits(progress.load(Ordering::Relaxed));
+                            if fraction < 1. {
+                                ui.add(
+                                    egui::ProgressBar::new(fraction)
+                                        .desired_width(280.)
+                                        .show_percentage(),
+                                );
+                            } else {
+                                ui.spinner();
+                            }
+                            ui.add_space(8.);
+                            cancel |= ui.button(tr("Cancel")).clicked();
+                        });
                     });
                     ctx.request_repaint_after(Duration::from_millis(50));
-                    return Ok(if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                        Flow::Close
-                    } else {
-                        Flow::Keep
-                    });
+                    return Ok(if cancel { Flow::Close } else { Flow::Keep });
                 }
             }
         }
         let VideoState::Ready(studio) = &mut self.state else {
             unreachable!()
         };
-        egui::CentralPanel::default()
+        if ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key { pressed: true, .. }
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                )
+            })
+        }) {
+            let keys = crate::settings::canvas_shortcuts(&host.prefs);
+            studio.set_command_keys(keys.undo, keys.redo);
+        }
+        let command = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ctx, |ui| studio.show(ui));
-        if let Some(path) = studio.take_export() {
-            host.open(ExportResult {
-                path,
-                sharing: None,
-            });
+            .show(ctx, |ui| studio.show_window(ui))
+            .inner;
+        if let Some(changed) = studio.take_preferences() {
+            host.prefs.merge(changed);
+            host.preferences_changed();
+        }
+        // Save is acknowledged in the title bar. Copy and Upload render an
+        // unsaved edit privately without forcing an extra Save dialog.
+        if let Some(action) = studio.take_action() {
+            ensure!(
+                !host.isolated,
+                "External actions are disabled in isolated mode"
+            );
+            match action {
+                StudioAction::Copy(file) => {
+                    clipboard::copy_file(file.path())?;
+                    file.keep_for_clipboard();
+                    studio.copied();
+                    ctx.request_repaint();
+                }
+                StudioAction::Upload(file) => {
+                    host.upload_media_with_lease(file.path().to_owned(), file)?;
+                }
+                StudioAction::Reveal(path) => platform::reveal(&path)?,
+                StudioAction::Share(path) => {
+                    self.sharing = Some(share::file(&path, host.current_hwnd)?);
+                }
+            }
+        }
+        match command {
+            Some(WindowCommand::Close) if self.close(host) => return Ok(Flow::Close),
+            Some(WindowCommand::Menu) => {
+                let (x, y) = desktop::cursor();
+                let position = ((y as u16 as u32) << 16) | x as u16 as u32;
+                unsafe {
+                    PostMessageW(
+                        host.current_hwnd,
+                        WM_NCRBUTTONUP,
+                        HTCAPTION as usize,
+                        position as isize,
+                    );
+                }
+            }
+            _ => {}
         }
         Ok(Flow::Keep)
     }
     fn can_quit(&self) -> bool {
-        !matches!(&self.state,VideoState::Ready(studio) if studio.is_busy()||studio.is_dirty())
+        !matches!(&self.state, VideoState::Ready(studio) if studio.is_busy() || studio.needs_save())
     }
     fn close(&mut self, host: &mut Host) -> bool {
-        self.can_quit()
-            || host.isolated
-            || platform::ask(&tr(
-                if matches!(&self.state,VideoState::Ready(studio) if studio.is_busy()) {
-                    "Stop the current operation and close the editor?"
-                } else {
-                    "Close without exporting changes?"
-                },
-            ))
+        if let VideoState::Ready(studio) = &mut self.state {
+            if studio.is_busy()
+                && !host.isolated
+                && !platform::ask(&tr("Stop the current operation and close the editor?"))
+            {
+                return false;
+            }
+            if let Err(error) = studio.save_project() {
+                host.show_error(error.into());
+                return false;
+            }
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed};
+            let hwnd = host.current_hwnd;
+            let mut bounds = windows_sys::Win32::Foundation::RECT::default();
+            if !hwnd.is_null()
+                && unsafe {
+                    IsIconic(hwnd) == 0
+                        && IsZoomed(hwnd) == 0
+                        && GetWindowRect(hwnd, &mut bounds) != 0
+                }
+            {
+                let r = Region::from_rect(bounds);
+                host.prefs
+                    .set(STUDIO_FRAME, [r.x, r.y, r.w as i32, r.h as i32]);
+                host.preferences_changed();
+            }
+        }
+        true
     }
 }
-struct ExportResult {
-    path: PathBuf,
-    sharing: Option<share::Share>,
+struct RecordingCountdown {
+    region: Region,
+    scale: f32,
+    until: Instant,
+    job: Option<StartRecording>,
 }
-impl View for ExportResult {
+impl View for RecordingCountdown {
     fn layout(&self) -> Layout {
-        Layout::window(Role::Result, tr("Export Complete"), 432., 185.)
+        crate::capture::countdown_layout(self.region, self.scale, true)
     }
     fn show(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<Flow> {
-        let mut done = ctx.input(|i| i.key_pressed(Key::Escape));
-        egui::CentralPanel::default()
-            .show(ctx, |ui| -> Result<()> {
-                style::heading(ui, "Export Complete");
-                ui.add(
-                    egui::Label::new(self.path.to_string_lossy())
-                        .selectable(true)
-                        .wrap(),
-                );
-                ui.add_space(12.);
-                ui.horizontal(|ui| -> Result<()> {
-                    if icon_button(ui, "doc.on.doc", "Copy", false).clicked() {
-                        clipboard::copy_file(&self.path)?;
-                        done = true;
-                    }
-                    if icon_button(ui, "folder", "Show in Finder", false).clicked() {
-                        platform::reveal(&self.path)?;
-                        done = true;
-                    }
-                    if icon_button(ui, "square.and.arrow.up", "Share", false).clicked() {
-                        self.sharing = Some(share::file(&self.path, host.current_hwnd)?);
-                    }
-                    if icon_button(ui, "icloud.and.arrow.up", "Upload", false).clicked() {
-                        done = host.upload_media(self.path.clone())?;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        done |= style::primary(ui, "Done").clicked();
-                    });
-                    Ok(())
-                })
-                .inner
-            })
-            .inner?;
-        Ok(if done { Flow::Close } else { Flow::Keep })
+        if host.stop_requested
+            || host.is_quitting()
+            || crate::capture::countdown_ui(ctx, self.until)
+        {
+            return Ok(Flow::Close);
+        }
+        if Instant::now() >= self.until {
+            if let Some(job) = self.job.take() {
+                job.begin(host);
+            }
+            return Ok(Flow::Close);
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
+        Ok(Flow::Keep)
     }
 }
+
 struct StartRecording {
     config: Config,
     region: Region,
-    path: PathBuf,
-    until: Instant,
+    directory: PathBuf,
+    delivery: Delivery,
+    border: Option<platform::border::Border>,
+    hidden: bool,
+    highlight: bool,
 }
+
+impl StartRecording {
+    fn begin(self, host: &mut Host) {
+        let Self {
+            config,
+            directory,
+            region,
+            delivery,
+            border,
+            hidden,
+            highlight,
+        } = self;
+        let relative = delivery.relative.clone();
+        host.open(Recording {
+            border,
+            camera: None,
+            effects: None,
+            state: RecordState::Starting(Task::start(move || {
+                session::Active::start(&directory, &relative, config, region)
+            })),
+            region,
+            hidden,
+            delivery,
+            highlight,
+        });
+        host.refresh();
+    }
+}
+
 enum RecordState {
-    Countdown(Box<StartRecording>),
-    Starting(Task<Recorder>),
-    Live(Box<Recorder>),
-    Saving(Task<PathBuf>),
+    Starting(Task<session::Active>),
+    Live(Box<session::Active>),
+    Saving(Task<session::Take>),
     Closed,
 }
 struct Recording {
     border: Option<platform::border::Border>,
     camera: Option<camera::LiveBubble>,
+    effects: Option<overlays::Preview>,
     state: RecordState,
     region: Region,
-    progress: Arc<AtomicU32>,
     hidden: bool,
-    delivery: Destination,
-    gif_export: Option<u32>,
+    delivery: Delivery,
+    highlight: bool,
 }
-fn hud_region(region: Region, work: Region, scale: f32) -> Region {
-    let (w, h) = ((202. * scale) as u32, (50. * scale) as u32);
-    let margin = (14. * scale) as i32;
-    let x = region.center().0 - w as i32 / 2;
-    let y = if region.bottom() + margin + h as i32 <= work.bottom() {
-        region.bottom() + margin
-    } else if region.y - margin - h as i32 >= work.y {
-        region.y - margin - h as i32
-    } else {
-        work.bottom() - h as i32 - margin
-    };
-    Region::new(x, y, w, h).inside(work)
-}
-fn elapsed(time: Duration) -> String {
-    let t = time.as_secs();
-    if t >= 3600 {
-        format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
-    } else {
-        format!("{:02}:{:02}", t / 60, t % 60)
-    }
-}
+
 impl Recording {
     fn advance(&mut self, host: &mut Host) -> Result<Flow> {
         let state = std::mem::replace(&mut self.state, RecordState::Closed);
         self.state = match state {
-            RecordState::Countdown(_) if host.stop_requested => return Ok(Flow::Close),
-            RecordState::Countdown(job) if job.until <= Instant::now() => {
-                let StartRecording {
-                    config,
-                    region: r,
-                    path,
-                    ..
-                } = *job;
-                RecordState::Starting(Task::start(move || {
-                    Recorder::start(config, path, r.x, r.y, r.w, r.h)
-                }))
-            }
             RecordState::Starting(task) => match task.poll() {
                 Some(result) => {
-                    let recorder = result?;
-                    let warnings = recorder.warnings();
-                    if !warnings.is_empty() {
-                        host.notice(warnings.join("\n"), true);
-                    }
-                    if !host.stop_requested
-                        && !host.isolated
-                        && let Some(live) = recorder.live_camera()
-                    {
+                    let active = result?;
+                    if !host.stop_requested && !host.isolated {
                         let scale = desktop::monitor(self.region.center()).scale;
-                        self.camera = Some(camera::LiveBubble::new(live, scale));
+                        self.effects = active
+                            .recorder
+                            .live_effects(self.highlight, scale)
+                            .map(overlays::Preview::new);
+                        if let Some(live) = active.recorder.live_camera() {
+                            self.camera = Some(camera::LiveBubble::new(live, scale));
+                        }
                     }
-                    RecordState::Live(Box::new(recorder))
+                    RecordState::Live(Box::new(active))
                 }
                 None => RecordState::Starting(task),
             },
-            RecordState::Live(rec) if host.stop_requested || rec.is_finished() => {
+            RecordState::Live(rec) if host.stop_requested || rec.recorder.is_finished() => {
                 self.camera = None;
+                self.effects = None;
                 self.border = None;
-                let progress = self.progress.clone();
-                RecordState::Saving(Task::start(move || {
-                    rec.stop_with_progress(|fraction| {
-                        progress.store((fraction * 1000.) as u32, Ordering::Relaxed);
-                    })
-                }))
+                RecordState::Saving(Task::start(move || rec.finish()))
             }
             RecordState::Saving(task) => match task.poll() {
                 Some(result) => {
-                    host.deliver_recording(result?, self.delivery, self.gif_export)?;
+                    self.delivery.start(host, result?)?;
                     return Ok(Flow::Close);
                 }
                 None => RecordState::Saving(task),
@@ -525,6 +569,13 @@ impl Recording {
             RecordState::Closed => return Ok(Flow::Close),
             other => other,
         };
+        if let RecordState::Live(active) = &mut self.state {
+            let warnings = active.recorder.warnings();
+            if warnings.len() > active.reported {
+                host.notice(warnings[active.reported..].join("\n"), true);
+                active.reported = warnings.len();
+            }
+        }
         Ok(Flow::Keep)
     }
 }
@@ -534,9 +585,11 @@ impl View for Recording {
         let bounds = if self.hidden {
             Region::new(-24000, -24000, 16, 16)
         } else {
-            hud_region(self.region, m.work, m.scale)
+            hud::region(self.region, m.work, m.scale)
         };
-        Layout::float(Role::Recording, tr("Recording"), bounds, false).excluded()
+        let mut layout = Layout::float(Role::Recording, tr("Recording"), bounds, false).excluded();
+        layout.builder = layout.builder.with_transparent(true);
+        layout
     }
     fn close(&mut self, host: &mut Host) -> bool {
         host.stop_requested = true;
@@ -564,77 +617,43 @@ impl View for Recording {
                 }
             }
         }
-        if !self.hidden {
-            egui::CentralPanel::default()
-                .frame(style::surface().inner_margin(8))
-                .show(ctx, |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
-                    ui.horizontal_centered(|ui| {
-                        let (rect, drag) =
-                            ui.allocate_exact_size(vec2(16., 28.), egui::Sense::drag());
-                        if drag.drag_started() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                        }
-                        let paused = matches!(&self.state,RecordState::Live(r) if r.is_paused());
-                        ui.painter().circle_filled(
-                            rect.center(),
-                            5.,
-                            if paused { style::SOFT } else { style::RECORD },
-                        );
-                        match &self.state {
-                            RecordState::Live(rec) => {
-                                ui.label(
-                                    RichText::new(elapsed(rec.elapsed())).monospace().size(17.),
-                                );
-                                if paused {
-                                    if icon_button(ui, "play.fill", "Resume", false).clicked() {
-                                        rec.resume();
-                                    }
-                                } else if icon_button(ui, "pause.fill", "Pause", false).clicked() {
-                                    rec.pause();
-                                }
-                            }
-                            RecordState::Starting(_) => {
-                                ui.spinner();
-                                ui.label(tr("Starting..."));
-                            }
-                            RecordState::Countdown(s) => {
-                                let left = s.until.saturating_duration_since(Instant::now());
-                                ui.label(
-                                    RichText::new(format!("{}", left.as_secs_f32().ceil() as u32))
-                                        .monospace()
-                                        .size(18.),
-                                );
-                            }
-                            RecordState::Saving(_) => {
-                                let p = self.progress.load(Ordering::Relaxed);
-                                if p > 0 {
-                                    ui.add(
-                                        egui::ProgressBar::new(p as f32 / 1000.)
-                                            .show_percentage()
-                                            .desired_width(140.),
-                                    );
-                                } else {
-                                    ui.spinner();
-                                    ui.label(tr("Saving..."));
-                                }
-                                return;
-                            }
-                            RecordState::Closed => return,
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, "stop.fill", "Stop Recording", false).clicked() {
-                                host.stop_requested = true;
-                            }
-                        });
-                    });
-                });
+        if let Some(effects) = self.effects.as_mut()
+            && let RecordState::Live(active) = &self.state
+            && let Err(error) = effects.update(active.recorder.is_paused())
+        {
+            self.effects = None;
+            host.notice(format!("{} · {error:#}", tr("Preview unavailable")), true);
         }
-        ctx.request_repaint_after(Duration::from_millis(if self.camera.is_some() {
-            30
-        } else {
-            80
-        }));
+        if !self.hidden {
+            let status = match &self.state {
+                RecordState::Live(active) => hud::Status::Live {
+                    elapsed: active.recorder.elapsed(),
+                    paused: active.recorder.is_paused(),
+                },
+                RecordState::Starting(_) => hud::Status::Starting,
+                RecordState::Saving(_) | RecordState::Closed => hud::Status::Saving,
+            };
+            match hud::show(ctx, &host.prefs, status) {
+                Some(hud::Action::Stop) => host.stop_requested = true,
+                Some(hud::Action::TogglePause) => {
+                    if let RecordState::Live(active) = &self.state {
+                        if active.recorder.is_paused() {
+                            active.recorder.resume();
+                        } else {
+                            active.recorder.pause();
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(
+            if self.camera.is_some() || self.effects.is_some() {
+                30
+            } else {
+                80
+            },
+        ));
         Ok(Flow::Keep)
     }
 }
@@ -642,16 +661,33 @@ impl View for Recording {
 mod tests {
     use super::*;
     #[test]
+    fn studio_restores_a_visible_physical_frame_or_centers_on_the_current_display() {
+        let bounds = Region::new(-2400, 0, 2400, 1400);
+        let screen = desktop::Monitor {
+            bounds,
+            work: bounds,
+            scale: 1.5,
+        };
+        let restored = studio_frame(Some([-2100, 50, 1600, 1050]), screen, |_| screen);
+        assert_eq!(restored, Region::new(-2100, 50, 1600, 1050));
+        for saved in [None, Some([20, 0, 1200, 800]), Some([-1900, 50, -10, 780])] {
+            assert_eq!(
+                studio_frame(saved, screen, |_| screen),
+                bounds.centered(2016, 1204)
+            );
+        }
+    }
+    #[test]
     fn hud_stays_on_screen_and_out_of_the_selected_area() {
         let work = Region::new(-1600, 0, 1600, 900);
         for y in [0, 250, 600] {
             let r = Region::new(-1400, y, 640, 250);
-            let hud = hud_region(r, work, 1.5);
+            let hud = hud::region(r, work, 1.5);
             assert_eq!(hud.clip(work), Some(hud));
             assert!(hud.clip(r).is_none());
         }
-        assert_eq!(elapsed(Duration::from_secs(3842)), "01:04:02");
-        assert_eq!(elapsed(Duration::from_secs(49)), "00:49");
+        assert_eq!(hud::elapsed(Duration::from_secs(3842)), "64:02");
+        assert_eq!(hud::elapsed(Duration::from_secs(49)), "00:49");
     }
     #[test]
     fn recorder_scales_camera_and_gif_only_once() {

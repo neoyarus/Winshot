@@ -23,6 +23,59 @@ fn edited() -> Project {
 }
 
 #[test]
+fn wpf_revision_keeps_every_layer_effect_and_rendered_pixel_when_resaved() -> Result<()> {
+    // The original WPF history writer emitted these four files byte-for-byte
+    // identically to the project fixture. Reuse them without a second archive.
+    let bytes = include_bytes!("../../app/tests/fixtures/wpf-annotations.winshot");
+    let expected = Project::from_bytes(bytes)?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let dir = tempdir()?;
+    let id = "fa625032-0a58-48e9-a3e5-5f8a98f3a71d";
+    let rev = "726f6936-005f-4d00-aa93-56808cf8a601";
+    let folder = dir.path().join(id).join(rev);
+    fs::create_dir_all(&folder)?;
+    for (from, to) in [
+        ("image.png", "raw.png"),
+        ("flattened.png", "image.png"),
+        ("annotations.json", "annotations.json"),
+        ("edit.json", "edit.json"),
+    ] {
+        std::io::copy(
+            &mut archive.by_name(from)?,
+            &mut fs::File::create(folder.join(to))?,
+        )?;
+    }
+    fs::write(
+        dir.path().join("index.json"),
+        serde_json::to_vec(&json!([{
+            "id": id, "fileExtension": "png", "timestamp": "2026-12-24T15:42:59.578023+03:00",
+            "pixelWidth": 940, "pixelHeight": 680, "hasAnnotations": true, "revision": rev
+        }]))?,
+    )?;
+    let history = History::open(dir.path())?;
+    for pass in 0..=1 {
+        let (project, recovered) = history.load_with_recovery(id)?;
+        assert!(!recovered);
+        assert_eq!(project.annotations.as_array().unwrap().len(), 30);
+        assert_eq!(project.annotations, expected.annotations);
+        assert_eq!(project.edit, expected.edit);
+        assert_eq!(project.image, expected.image);
+        assert_eq!(project.flattened, expected.flattened);
+        assert_eq!(history.image(id)?, *expected.composite());
+        let row = &history.list(true)?[0];
+        assert_eq!(row.timestamp.timestamp_micros(), 1_798_116_179_578_023);
+        if pass == 0 {
+            assert_eq!(row.revision.as_deref(), Some(rev));
+            assert_eq!(history.save(&project, Some(id), 10, true)?, id);
+        } else {
+            assert_ne!(row.revision.as_deref(), Some(rev));
+            assert!(row.last_edited_at.is_some());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn reloads_revisions_after_restart_and_bounds_high_dpi_caches() -> Result<()> {
     let dir = tempdir()?;
     let history = History::open(dir.path())?;

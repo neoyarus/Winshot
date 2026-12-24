@@ -2,6 +2,7 @@
 //! command or an explicit search/link action can contact a remote service.
 mod document;
 mod preview;
+pub(crate) use preview::annotations as translation_annotations;
 #[cfg(test)]
 mod tests;
 
@@ -10,26 +11,28 @@ use crate::{
     operations::Task,
     platform::{self, clipboard, desktop},
     preferences::Prefs,
-    style,
+    settings,
 };
 use anyhow::{Context as _, Result};
 use document::Document;
 use egui::{
-    self, Align, Button, Color32, Context, Frame, Id, Key, Label, Margin, Modifiers, RichText,
-    ScrollArea, TextEdit, TextStyle, TopBottomPanel, Ui,
+    self, Align, Button, Color32, Context, Event, FontId, Frame, Id, Key, Label, Margin, Modifiers,
+    RichText, ScrollArea, TextEdit, TextStyle, TopBottomPanel, Ui,
     text::{CCursor, CCursorRange},
-    vec2,
 };
 use image::RgbaImage;
-use preview::Preview;
-use std::time::{Duration, Instant};
+pub(crate) use preview::Preview;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use url::Url;
 use winshot_resources::{icon_button, tr, tr_format};
 use winshot_vision::{self as vision, LANGUAGES};
 
 const EMPTY: &str = "(No text detected in the selected area)";
 const TARGET: &str = "translateTargetLang";
-const WINDOW: [f32; 2] = [780., 492.];
+const WINDOW: [f32; 2] = [720., 460.];
 
 #[derive(Debug, PartialEq)]
 struct Delivery {
@@ -50,36 +53,42 @@ impl Delivery {
 
 impl Host {
     pub fn ocr(&mut self, image: RgbaImage, target: Option<String>) {
-        let delivery = Delivery::from_prefs(&self.prefs, target.is_some());
+        let locale = self.prefs.language().to_owned();
         self.job(
             move || {
-                let scan = vision::scan(&image).with_context(|| tr("Text Recognition"))?;
+                let scan = vision::scan_with_languages(&image, &[&locale])
+                    .with_context(|| tr("Text Recognition"))?;
                 Ok(Preview::new(image, scan))
             },
             move |app, preview| {
-                if app.is_quitting() {
-                    return Ok(());
-                }
-                let mut error = None;
-                if delivery.copy && !app.isolated {
-                    let value = preview.scan.copy_text();
-                    if value.is_empty() && !delivery.show {
-                        app.notice(tr(EMPTY), false);
-                    } else if !value.is_empty()
-                        && let Err(err) = clipboard::copy_text(&value)
-                    {
-                        // Keep the result available if another app owns the clipboard.
-                        error = Some(format!("{err:#}"));
-                    }
-                }
-                if delivery.show || error.is_some() {
-                    let mut view = Results::new(preview, app, target);
-                    view.error = error;
-                    app.open(view);
-                }
+                app.deliver_ocr(preview, target);
                 Ok(())
             },
         );
+    }
+
+    pub(crate) fn deliver_ocr(&mut self, preview: Preview, target: Option<String>) {
+        if self.is_quitting() {
+            return;
+        }
+        let delivery = Delivery::from_prefs(&self.prefs, target.is_some());
+        let mut error = None;
+        if delivery.copy && !self.isolated {
+            let value = preview.scan.copy_text();
+            if value.is_empty() && !delivery.show {
+                self.notice(tr(EMPTY), false);
+            } else if !value.is_empty()
+                && let Err(err) = clipboard::copy_text(&value)
+            {
+                // Keep the result available if another app owns the clipboard.
+                error = Some(format!("{err:#}"));
+            }
+        }
+        if delivery.show || error.is_some() {
+            let mut view = Results::new(preview, self, target);
+            view.error = error;
+            self.open(view);
+        }
     }
 }
 
@@ -112,11 +121,20 @@ struct Results {
     preview: Preview,
     doc: Document,
     target: &'static str,
-    translation: Option<Task<String>>,
+    translation: Option<Translation>,
+    appearance: Option<egui::Theme>,
+    bindings: winshot_canvas::Shortcuts,
     error: Option<String>,
     copied: Option<(usize, Instant)>,
     hovered_code: Option<usize>,
     position: Option<egui::Pos2>,
+}
+
+struct Translation {
+    task: Task<String>,
+    // Dropping this handle cancels future batches and retries, including
+    // when the window closes or the user changes their mind mid-request.
+    _lifetime: Arc<()>,
 }
 
 impl Results {
@@ -136,6 +154,8 @@ impl Results {
             preview,
             target: language(requested).0,
             translation: None,
+            appearance: None,
+            bindings: settings::canvas_shortcuts(&host.prefs),
             error: None,
             copied: None,
             hovered_code: None,
@@ -162,13 +182,19 @@ impl Results {
         self.error = None;
         let source = text.to_owned();
         let target = self.target;
-        // Replacing the receiver discards stale results when switching languages.
-        self.translation = Some(Task::start(move || vision::translate(&source, target)));
+        let lifetime = Arc::new(());
+        let weak = Arc::downgrade(&lifetime);
+        self.translation = Some(Translation {
+            task: Task::start(move || {
+                vision::translate_while(&source, target, || weak.strong_count() > 0)
+            }),
+            _lifetime: lifetime,
+        });
     }
 
     fn poll(&mut self, ctx: &Context) {
         if let Some(task) = &self.translation {
-            if let Some(value) = task.poll() {
+            if let Some(value) = task.task.poll() {
                 self.translation = None;
                 match value {
                     Ok(text) => {
@@ -262,38 +288,70 @@ impl Results {
         ctx.input_mut(|input| {
             let ctrl = Modifiers::COMMAND;
             let shift = Modifiers::SHIFT;
-            if input.consume_key(ctrl, Key::W) {
+            // Leave extra modifiers available to user-defined editor shortcuts.
+            let mut consume = |held: Modifiers, wanted: Key| {
+                let before = input.events.len();
+                input.events.retain(|event| {
+                    !matches!(event, Event::Key {
+                    pressed: true, key, modifiers, ..
+                } if *key == wanted && modifiers.matches_exact(held))
+                });
+                before != input.events.len()
+            };
+            if consume(ctrl, Key::W) {
                 return Flow::Close;
             }
-            if !popup && input.consume_key(Modifiers::NONE, Key::Escape) {
-                if self.doc.find.visible {
-                    self.toggle_find(false);
-                } else {
-                    return Flow::Close;
-                }
+            if !popup && self.doc.find.visible && consume(Modifiers::NONE, Key::Escape) {
+                self.toggle_find(false);
             }
-            if input.consume_key(ctrl, Key::Enter) {
+            if consume(ctrl, Key::Enter) {
                 *command = Some(Command::Copy);
-            } else if input.consume_key(ctrl, Key::F) {
+            } else if consume(ctrl, Key::F) {
                 self.toggle_find(true);
-            } else if input.consume_key(shift, Key::F3)
-                || input.consume_key(ctrl | shift, Key::G)
-                || (finding && input.consume_key(shift, Key::Enter))
+            } else if consume(shift, Key::F3)
+                || consume(ctrl | shift, Key::G)
+                || (finding && consume(shift, Key::Enter))
             {
                 self.doc.find(true);
-            } else if input.consume_key(Modifiers::NONE, Key::F3)
-                || input.consume_key(ctrl, Key::G)
-                || (finding && input.consume_key(Modifiers::NONE, Key::Enter))
+            } else if consume(Modifiers::NONE, Key::F3)
+                || consume(ctrl, Key::G)
+                || (finding && consume(Modifiers::NONE, Key::Enter))
             {
                 self.doc.find(false);
             } else if editing {
-                let redo =
-                    input.consume_key(ctrl | shift, Key::Z) || input.consume_key(ctrl, Key::Y);
-                if (redo || input.consume_key(ctrl, Key::Z)) && self.doc.undo(redo) {
-                    self.translation = None;
-                    self.error = None;
-                    self.preview.invalidate(&self.doc, false);
-                }
+                let held = input.modifiers;
+                input.events.retain(|event| {
+                    let (key, modifiers) = match event {
+                        Event::Key {
+                            key,
+                            modifiers,
+                            pressed: true,
+                            ..
+                        } => (*key, *modifiers),
+                        // egui-winit converts these keys to clipboard events.
+                        Event::Copy => (Key::C, held),
+                        Event::Cut => (Key::X, held),
+                        Event::Paste(_) => (Key::V, held),
+                        _ => return true,
+                    };
+                    let matches = |binding: &egui::KeyboardShortcut| {
+                        key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
+                    };
+                    let undo = self.bindings.undo.iter().any(matches);
+                    if undo || self.bindings.redo.iter().any(matches) {
+                        if self.doc.undo(!undo) {
+                            self.translation = None;
+                            self.error = None;
+                            self.preview.invalidate(&self.doc, false);
+                        }
+                        return false;
+                    }
+                    // Suppress TextEdit's separate undo stack when the default
+                    // command was removed or rebound. It loses translated state.
+                    !(key == Key::Z
+                        && (modifiers.matches_exact(ctrl) || modifiers.matches_exact(ctrl | shift))
+                        || key == Key::Y && modifiers.matches_exact(ctrl))
+                });
             }
             Flow::Keep
         })
@@ -303,18 +361,19 @@ impl Results {
         ui.horizontal(|ui| {
             let width = ui.available_width();
             let label = tr("Translate to:");
+            let secondary = ui.visuals().weak_text_color();
             let label_width = ui
                 .painter()
-                .layout_no_wrap(label.clone(), egui::FontId::proportional(13.), style::SOFT)
+                .layout_no_wrap(label.clone(), FontId::proportional(12.), secondary)
                 .size()
                 .x;
-            if width > 372. + label_width {
-                ui.label(RichText::new(&label).size(13.).color(style::SOFT));
+            if width > 314. + label_width {
+                ui.label(RichText::new(&label).size(12.).color(secondary));
             }
             let last = self.target;
             egui::ComboBox::from_id_salt("translation-language")
                 .selected_text(tr(language(self.target).1))
-                .width((width * 0.34).clamp(104., 168.))
+                .width((ui.available_width() - 218.).clamp(92., 150.))
                 .truncate()
                 .show_ui(ui, |ui| {
                     for &(tag, key) in LANGUAGES {
@@ -338,10 +397,9 @@ impl Results {
             } else {
                 "Translate"
             };
-            let room = (ui.available_width() - 76.).clamp(76., 168.);
             if ui
                 .add_enabled_ui(enabled, |ui| {
-                    ui.add_sized([room, 28.], Button::new(tr(label)).truncate())
+                    ui.add_sized([100., 24.], Button::new(tr(label)).truncate())
                 })
                 .inner
                 .on_hover_text(tr(if self.doc.translated() {
@@ -360,12 +418,21 @@ impl Results {
                 }
             }
             if translating {
-                ui.spinner();
+                ui.add(egui::Spinner::new().size(16.));
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, "magnifyingglass", "Ctrl+F", self.doc.find.visible).clicked() {
-                    self.toggle_find(!self.doc.find.visible);
-                }
+                let [chars, words] = self.doc.counts;
+                let counts = tr_format("%d chars · %d words", &[chars.into(), words.into()]);
+                let gray = if ui.visuals().dark_mode { 115 } else { 114 };
+                ui.add(
+                    Label::new(
+                        RichText::new(&counts)
+                            .size(11.)
+                            .color(Color32::from_gray(gray)),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(counts);
             });
         });
     }
@@ -382,10 +449,11 @@ impl Results {
                     ),
                 );
             }
-            let width = (ui.available_width() - 204.).max(88.);
+            let width = (ui.available_width() - 188.).clamp(78., 180.);
             let query = ui.add(
                 TextEdit::singleline(&mut self.doc.find.query)
                     .id(id)
+                    .font(FontId::proportional(12.))
                     .desired_width(width)
                     .hint_text(tr("Find")),
             );
@@ -402,16 +470,27 @@ impl Results {
                 ui.label(
                     RichText::new(format!("{current}/{}", find.ranges.len()))
                         .small()
-                        .color(style::SOFT),
+                        .color(ui.visuals().weak_text_color()),
                 );
             }
-            if icon_button(ui, "chevron.left", "Shift+F3", false).clicked() {
+            if ui
+                .add_sized([24., 24.], Button::new("‹"))
+                .on_hover_text("Shift+F3")
+                .clicked()
+            {
                 self.doc.find(true);
             }
-            if icon_button(ui, "chevron.right", "F3", false).clicked() {
+            if ui
+                .add_sized([24., 24.], Button::new("›"))
+                .on_hover_text("F3")
+                .clicked()
+            {
                 self.doc.find(false);
             }
-            if ui.add(Button::new(tr("Done")).truncate()).clicked() {
+            if ui
+                .add_sized([50., 24.], Button::new(tr("Done")).truncate())
+                .clicked()
+            {
                 self.toggle_find(false);
             }
         });
@@ -467,78 +546,135 @@ impl Results {
         } else {
             "QR Codes"
         };
-        ui.label(RichText::new(tr(label)).strong().small().color(style::SOFT));
+        ui.label(
+            RichText::new(tr(label))
+                .strong()
+                .size(12.)
+                .color(ui.visuals().weak_text_color()),
+        );
         let mut hovered = None;
-        ScrollArea::vertical().id_salt("qr").show(ui, |ui| {
-            for (index, value) in codes.iter().enumerate() {
-                let row = ui.push_id(index, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            let copied = self.copied.is_some_and(|(i, _)| i == index);
-                            if ui
-                                .button(tr(if copied { "Copied!" } else { "Copy" }))
-                                .clicked()
-                            {
-                                *command = Some(Command::CopyCode(index));
-                            }
-                            if let Some(url) = vision::web_url(value)
-                                && ui
-                                    .button(tr("Open Link"))
-                                    .on_hover_text(url.as_str())
+        ScrollArea::vertical()
+            .id_salt("qr")
+            .max_height(102.)
+            .show(ui, |ui| {
+                for (index, value) in codes.iter().enumerate() {
+                    let row = ui.push_id(index, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(30.);
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                let copied = self.copied.is_some_and(|(i, _)| i == index);
+                                if ui
+                                    .add_sized(
+                                        [56., 24.],
+                                        Button::new(tr(if copied { "Copied!" } else { "Copy" }))
+                                            .truncate(),
+                                    )
                                     .clicked()
-                            {
-                                *command = Some(Command::OpenCode(index));
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(
-                                    Label::new(RichText::new(value).monospace())
-                                        .selectable(true)
-                                        .truncate(),
-                                )
-                                .on_hover_text(value);
+                                {
+                                    *command = Some(Command::CopyCode(index));
+                                }
+                                if let Some(url) = vision::web_url(value)
+                                    && ui
+                                        .add_sized(
+                                            [86., 24.],
+                                            Button::new(tr("Open Link")).truncate(),
+                                        )
+                                        .on_hover_text(url.as_str())
+                                        .clicked()
+                                {
+                                    *command = Some(Command::OpenCode(index));
+                                }
+                                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                    let id = ui.make_persistent_id("code");
+                                    let font = FontId::monospace(12.);
+                                    let width = (ui.available_width() - 6.).max(1.);
+                                    let short;
+                                    let mut shown: &str = if ui.memory(|m| m.has_focus(id)) {
+                                        value
+                                    } else {
+                                        short = settings::truncate_middle(value, |text| {
+                                            ui.painter()
+                                                .layout_no_wrap(
+                                                    text.into(),
+                                                    font.clone(),
+                                                    ui.visuals().text_color(),
+                                                )
+                                                .size()
+                                                .x
+                                                <= width - 4.
+                                        });
+                                        &short
+                                    };
+                                    let field = ui
+                                        .add(
+                                            TextEdit::singleline(&mut shown)
+                                                .id(id)
+                                                .font(font)
+                                                .frame(false)
+                                                .desired_width(width)
+                                                .margin(egui::Margin::symmetric(2, 0)),
+                                        )
+                                        .on_hover_text(value);
+                                    if field.gained_focus() || field.lost_focus() {
+                                        ui.ctx().request_repaint();
+                                    }
+                                });
                             });
                         });
                     });
-                });
-                if row.response.contains_pointer() {
-                    hovered = Some(index);
+                    if row.response.contains_pointer() {
+                        hovered = Some(index);
+                    }
                 }
-            }
-        });
+            });
         if hovered != self.hovered_code {
             self.hovered_code = hovered;
             ui.ctx().request_repaint();
         }
     }
 
-    fn footer(&self, ui: &mut Ui, command: &mut Option<Command>) {
+    fn footer(&mut self, ui: &mut Ui, command: &mut Option<Command>) {
         let has_text = !self.doc.text().trim().is_empty();
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(has_text || !self.preview.scan.codes.is_empty(), |ui| {
-                    if style::primary(ui, "Copy  ⌘↩").clicked() {
-                        *command = Some(Command::Copy);
-                    }
-                });
-                if ui
-                    .add_enabled(
-                        has_text,
-                        Button::new(tr("AI Search")).min_size(vec2(72., 28.)),
-                    )
-                    .on_hover_text("Google")
-                    .clicked()
-                {
-                    *command = Some(Command::Search);
-                }
-                let [chars, words] = self.doc.counts;
-                let counts = tr_format("%d chars · %d words", &[chars.into(), words.into()]);
-                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(
-                        Label::new(RichText::new(&counts).small().color(style::SOFT)).truncate(),
-                    )
-                    .on_hover_text(counts);
-                });
-            });
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.;
+            let copy = tr("Copy  ⌘↩");
+            let copy_width = ui
+                .painter()
+                .layout_no_wrap(copy.clone(), FontId::proportional(12.), Color32::WHITE)
+                .size()
+                .x;
+            let button_width =
+                (copy_width + 16.).clamp(100., ui.available_width().max(246.) - 146.);
+            let label = RichText::new(&copy).size(12.);
+            let button = if ui.input(|i| i.focused) {
+                Button::new(label.color(Color32::WHITE)).fill(ui.visuals().selection.bg_fill)
+            } else {
+                Button::new(label)
+            };
+            if ui
+                .add_enabled_ui(has_text || !self.preview.scan.codes.is_empty(), |ui| {
+                    ui.add_sized([button_width, 24.], button.truncate())
+                        .on_hover_text(copy)
+                })
+                .inner
+                .clicked()
+            {
+                *command = Some(Command::Copy);
+            }
+            if ui
+                .add_enabled_ui(has_text, |ui| {
+                    ui.add_sized([100., 24.], Button::new(tr("AI Search")).truncate())
+                })
+                .inner
+                .on_hover_text("Google")
+                .clicked()
+            {
+                *command = Some(Command::Search);
+            }
+            if icon_button(ui, "magnifyingglass", "Ctrl+F", self.doc.find.visible).clicked() {
+                // Keyboard and mouse both reach Find, including on touch screens.
+                self.toggle_find(!self.doc.find.visible);
+            }
         });
     }
 }
@@ -551,6 +687,10 @@ fn select(ui: &Ui, id: Id, cursor: CCursorRange) {
 }
 
 impl View for Results {
+    fn preferences_changed(&mut self, prefs: &Prefs) {
+        self.bindings = settings::canvas_shortcuts(prefs);
+    }
+
     fn layout(&self) -> Layout {
         let title = if self.preview.scan.codes.is_empty() {
             "Text Recognition"
@@ -558,7 +698,11 @@ impl View for Results {
             "Text & QR Recognition"
         };
         let mut layout = Layout::window(Role::Result, tr(title), WINDOW[0], WINDOW[1]);
-        layout.builder = layout.builder.with_always_on_top().with_taskbar(false);
+        layout.builder = layout
+            .builder
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_min_inner_size([480., 300.]);
         if let Some(position) = self.position {
             layout.builder = layout.builder.with_position(position);
         }
@@ -566,7 +710,41 @@ impl View for Results {
     }
 
     fn show(&mut self, ctx: &Context, host: &mut Host) -> Result<Flow> {
+        let first = self.appearance.is_none();
+        let theme = ctx.system_theme().unwrap_or(egui::Theme::Dark);
+        let dark = theme == egui::Theme::Dark;
+        let gray = |d, l| Color32::from_gray(if dark { d } else { l });
+        let surface = gray(38, 246);
+        if self.appearance != Some(theme) {
+            self.appearance = Some(theme);
+            settings::apply_windows_theme(ctx, theme, host.current_hwnd);
+            ctx.style_mut(|style| {
+                style
+                    .text_styles
+                    .insert(TextStyle::Monospace, FontId::monospace(13.));
+                style.spacing.interact_size.y = 24.;
+                let v = &mut style.visuals;
+                v.panel_fill = surface;
+                v.weak_text_color = Some(gray(160, 94));
+                v.widgets.noninteractive.bg_stroke.color = gray(59, 218);
+                v.widgets.noninteractive.fg_stroke.color = gray(223, 30);
+                v.widgets.inactive.fg_stroke.color = gray(223, 30);
+                v.widgets.inactive.weak_bg_fill = gray(55, 255);
+                v.widgets.inactive.bg_fill = gray(55, 255);
+            });
+        }
         self.poll(ctx);
+        if std::mem::take(&mut self.doc.fonts_dirty) {
+            if first && !self.preview.scan.codes.is_empty() {
+                let mut sample = self.doc.text().to_owned();
+                for code in &self.preview.scan.codes {
+                    sample.push_str(code);
+                }
+                crate::style::ensure_script_fonts(ctx, &sample);
+            } else {
+                crate::style::ensure_script_fonts(ctx, self.doc.text());
+            }
+        }
         let id = Id::new(("ocr", ctx.viewport_id()));
         let text = id.with("text");
         let query = id.with("query");
@@ -577,56 +755,63 @@ impl View for Results {
         let width = ctx.content_rect().width();
         egui::SidePanel::left(id.with("source"))
             .width_range(152.0..=(width - 348.).max(152.))
-            .default_width((width * 0.34).min(380.))
-            .frame(Frame::new().fill(style::STAGE).inner_margin(12))
+            .default_width(240.)
+            .frame(Frame::new().fill(gray(28, 184)).inner_margin(12))
             .show(ctx, |ui| {
                 if self.preview.show(ui, &mut self.doc, self.hovered_code) {
                     command = Some(Command::Edit);
                 }
             });
-        let bar = || {
+        let bar = |padding| {
             Frame::new()
-                .fill(style::BAR)
-                .inner_margin(Margin::symmetric(12, 10))
+                .fill(surface)
+                .inner_margin(Margin::symmetric(12, padding))
         };
         TopBottomPanel::top(id.with("toolbar"))
-            .frame(bar())
-            .show(ctx, |ui| {
-                self.toolbar(ui, host);
-                if self.doc.find.visible {
-                    self.find_bar(ui, query);
-                }
-                if let Some(error) = &self.error {
-                    let mut dismiss = false;
-                    ui.horizontal(|ui| {
-                        dismiss = icon_button(ui, "xmark", "Close", false).clicked();
-                        ui.add(
-                            Label::new(RichText::new(error).color(Color32::LIGHT_RED)).truncate(),
-                        )
-                        .on_hover_text(error);
-                    });
-                    if dismiss {
-                        self.error = None;
+            .frame(bar(14))
+            .exact_height(52.)
+            .show(ctx, |ui| self.toolbar(ui, host));
+        if self.doc.find.visible {
+            TopBottomPanel::top(id.with("find"))
+                .frame(bar(4))
+                .exact_height(32.)
+                .show(ctx, |ui| self.find_bar(ui, query));
+        }
+        if self.error.is_some() {
+            TopBottomPanel::top(id.with("error"))
+                .frame(bar(4))
+                .show(ctx, |ui| {
+                    if let Some(error) = &self.error {
+                        let mut dismiss = false;
+                        ui.horizontal(|ui| {
+                            dismiss = icon_button(ui, "xmark", "Close", false).clicked();
+                            ui.add(
+                                Label::new(RichText::new(error).color(ui.visuals().error_fg_color))
+                                    .truncate(),
+                            )
+                            .on_hover_text(error);
+                        });
+                        if dismiss {
+                            self.error = None;
+                        }
                     }
-                }
-            });
+                });
+        }
         TopBottomPanel::bottom(id.with("actions"))
-            .frame(bar())
+            .frame(bar(12))
+            .exact_height(52.)
             .show(ctx, |ui| self.footer(ui, &mut command));
         if !self.preview.scan.codes.is_empty() {
-            let limit = if ctx.content_rect().height() < 420. {
-                2
-            } else {
-                3
-            };
-            let rows = self.preview.scan.codes.len().min(limit) as f32;
+            // Keep the editor usable at the minimum window height.
+            let limit = (ctx.available_rect().height() - 72.).clamp(72., 168.);
+            let height = 46. + self.preview.scan.codes.len() as f32 * 36.;
             TopBottomPanel::bottom(id.with("codes"))
-                .frame(bar())
-                .exact_height(40. + rows * 34.)
+                .frame(bar(9))
+                .exact_height(height.min(limit))
                 .show(ctx, |ui| self.codes(ui, &mut command));
         }
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(style::PANEL).inner_margin(14))
+            .frame(Frame::new().fill(surface).inner_margin(14))
             .show(ctx, |ui| self.text(ui, text));
         if let Some(command) = command {
             match self.execute(command, host) {

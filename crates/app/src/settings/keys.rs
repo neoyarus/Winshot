@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use egui::{Key, KeyboardShortcut, Modifiers};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use unicode_segmentation::UnicodeSegmentation;
 use winshot_canvas::{Shortcuts, Tool};
 
 const TOOL_KEYS: &str = "overlayToolShortcuts";
@@ -117,9 +118,8 @@ impl ToolAction {
     /// One lowercase character, or nothing.
     pub fn key(self, prefs: &Prefs) -> String {
         let binding = self.binding();
-        let saved = prefs.get::<Map<String, Value>>(TOOL_KEYS);
-        match saved
-            .as_ref()
+        match prefs
+            .object(TOOL_KEYS)
             .and_then(|keys| keys.get(binding.id))
             .and_then(Value::as_str)
         {
@@ -313,11 +313,12 @@ impl Command {
 pub fn canvas_shortcuts(prefs: &Prefs) -> Shortcuts {
     let mut tools: Vec<(Key, Tool)> = vec![];
     for action in ToolAction::all() {
-        if let ToolAction::Tool(tool) = action
-            && let Some(key) = Key::from_name(&action.key(prefs))
-            && tool_action(prefs, key) == Some(action)
-        {
-            tools.push((key, tool));
+        if let Some(key) = Key::from_name(&action.key(prefs)) {
+            // The last action wins duplicate keys in imported settings.
+            tools.retain(|(other, _)| *other != key);
+            if let ToolAction::Tool(tool) = action {
+                tools.push((key, tool));
+            }
         }
     }
     let chords = |command: Command| {
@@ -347,12 +348,11 @@ pub fn with_chord(mut keys: Vec<Chord>, index: usize, chord: Chord) -> Vec<Chord
 }
 
 fn normalize(key: &str) -> Option<String> {
-    let mut chars = key.chars();
-    let only = chars.next().filter(|c| !c.is_control())?;
-    chars
-        .next()
-        .is_none()
-        .then(|| only.to_lowercase().collect())
+    (key.graphemes(true).count() == 1
+        && !key
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
+    .then(|| key.to_lowercase())
 }
 
 /// The lowercase character a key writes, in the form [`Key::from_name`] reads.
@@ -376,12 +376,13 @@ pub fn key_label(key: &str) -> String {
 
 /// `Ctrl+Shift+`, in the order [`Chord::label`] uses.
 pub fn modifier_label(flags: u8) -> String {
-    let names = [(2, "Ctrl+"), (1, "Alt+"), (4, "Shift+"), (8, "Win+")];
-    names
-        .iter()
-        .filter(|(flag, _)| flags & flag != 0)
-        .map(|(_, name)| *name)
-        .collect()
+    winshot_resources::shortcut_display(
+        flags & 2 != 0,
+        flags & 8 != 0,
+        flags & 1 != 0,
+        flags & 4 != 0,
+        "",
+    )
 }
 
 pub fn flags(held: Modifiers) -> u8 {
@@ -508,6 +509,9 @@ mod tests {
 
     #[test]
     fn characters_round_trip() {
+        assert_eq!(normalize("E\u{301}").as_deref(), Some("e\u{301}"));
+        assert_eq!(normalize("\u{2028}"), None);
+        assert_eq!(normalize("\u{2029}"), None);
         for key in [
             Key::A,
             Key::Num5,

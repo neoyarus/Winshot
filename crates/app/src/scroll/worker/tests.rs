@@ -83,6 +83,35 @@ const COPY: Command = Command::Stop { copy: true };
 const STOP: Command = Command::Stop { copy: false };
 
 #[test]
+fn a_slow_animation_must_settle_before_the_reference_is_published() {
+    let mut source = Synthetic::vertical(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9], &[]);
+    let Event::Frame(frame) = sample(&mut source, 0, true).unwrap() else {
+        panic!("missing frame")
+    };
+    assert_eq!(source.captured, 11);
+    assert!(frame == pixels(240, 260, 0, 9));
+}
+
+#[test]
+fn publishing_a_new_strip_wakes_the_separate_preview_viewport() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let ctx = egui::Context::default();
+    let repaint = Arc::new(AtomicBool::new(false));
+    let signal = repaint.clone();
+    ctx.set_request_repaint_callback(move |_| signal.store(true, Ordering::Relaxed));
+    for _ in 0..3 {
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+    }
+    repaint.store(false, Ordering::Relaxed);
+    let updates = Updates::default();
+    updates.lock().unwrap().preview_ctx = Some(ctx);
+    let stitcher = ScrollStitcher::new(pixels(240, 260, 0, 0));
+    publish(&stitcher, options(), &updates, false);
+    assert!(repaint.load(Ordering::Relaxed));
+    assert!(updates.lock().unwrap().thumbnail.is_some());
+}
+
+#[test]
 fn manual_idle_never_stops_and_copy_includes_the_last_substep() {
     let mut steps = vec![0, 0, 56, 122];
     steps.extend([122; 18]);

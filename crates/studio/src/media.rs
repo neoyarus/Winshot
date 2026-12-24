@@ -7,7 +7,7 @@ use crate::raster::Image;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -198,7 +198,9 @@ impl std::fmt::Display for Rate {
 
 #[derive(Clone, Debug)]
 pub struct Media {
+    /// The original path still identifies the project, metadata and sidecars.
     pub path: PathBuf,
+    snapshot: Option<Arc<Snapshot>>,
     /// The upright size in square pixels.
     pub width: f64,
     pub height: f64,
@@ -206,10 +208,138 @@ pub struct Media {
     pub rate: Rate,
     pub audio_streams: usize,
     pub bytes: u64,
+    /// A source bitrate is useful for output budgeting only on H.264 with
+    /// a reliable cadence, as in VideoExportEncodingPlan in Windows Studio.
+    pub comparable_bitrate: Option<f64>,
     untagged_color: bool,
 }
 
+/// The editor may outlive its input file. Give every decoder, thumbnail
+/// job and exporter a lease on the same private copy, just as WPF did. Drop
+/// the Windows read lock before removing the file on the last release.
+#[derive(Debug)]
+struct Snapshot {
+    _lease: std::fs::File,
+    file: Temp,
+    original: Mutex<FileStamp>,
+}
+
+/// Verify that the file chosen in Save As still refers to the same revision
+/// when a potentially long encode finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    length: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: std::fs::Metadata) -> std::io::Result<Self> {
+        Ok(Self {
+            length: meta.len(),
+            modified: meta.modified()?,
+            created: meta.created().ok(),
+        })
+    }
+
+    pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Self::from_metadata(meta).map(Some),
+            Ok(_) => Err(std::io::Error::other(
+                "Choose a regular file, not a folder or link.",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Keep a confirmed export stable across a clipboard or upload handoff.
+    /// On Windows the handle denies replacement and writing until dropped.
+    pub(crate) fn hold(self, path: &Path) -> std::io::Result<std::fs::File> {
+        let file = open_stable(path)?;
+        if Self::from_metadata(file.metadata()?)? != self || Self::read(path)? != Some(self) {
+            return Err(std::io::Error::other("The saved file has changed."));
+        }
+        Ok(file)
+    }
+}
+
+fn open_stable(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ.0);
+    }
+    options.open(path)
+}
+
 impl Media {
+    pub fn prepare(path: &Path, mut progress: impl FnMut(f32) -> bool) -> Result<Self> {
+        let mut input =
+            open_stable(path).with_context(|| format!("Could not open {}", path.display()))?;
+        let original = FileStamp::from_metadata(input.metadata()?)?;
+        let bytes = original.length;
+        anyhow::ensure!(bytes > 0, "The source file is empty.");
+        let ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or("video");
+        let file = Temp::new(&format!("source.{ext}"))?;
+        let mut output = std::fs::File::create_new(&file.0)?;
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut copied = 0;
+        loop {
+            if !progress(copied as f32 / bytes as f32) {
+                return Err(Cancelled.into());
+            }
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count])?;
+            copied += count as u64;
+        }
+        anyhow::ensure!(
+            copied == bytes,
+            "The recording changed while it was being opened."
+        );
+        output.sync_all()?;
+        drop(output);
+        drop(input);
+        let lease = open_stable(&file.0)?;
+        let mut media = Self::open(&file.0)?;
+        media.path = path.into();
+        media.snapshot = Some(Arc::new(Snapshot {
+            _lease: lease,
+            file,
+            original: Mutex::new(original),
+        }));
+        Ok(media)
+    }
+
+    pub fn input_path(&self) -> &Path {
+        self.snapshot
+            .as_ref()
+            .map_or(self.path.as_path(), |s| &s.file.0)
+    }
+
+    pub fn original_stamp(&self) -> Option<FileStamp> {
+        Some(*self.snapshot.as_ref()?.original.lock().ok()?)
+    }
+
+    pub fn remember_replacement(&self) {
+        if let Some(snapshot) = &self.snapshot
+            && let Ok(Some(stamp)) = FileStamp::read(&self.path)
+            && let Ok(mut current) = snapshot.original.lock()
+        {
+            *current = stamp;
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let bytes = std::fs::metadata(path)
             .with_context(|| format!("Could not open {}", path.display()))?
@@ -272,7 +402,7 @@ impl Media {
         if rotation.is_some_and(|r| (r.abs() / 90.0).round() as i64 % 2 == 1) {
             (width, height) = (height, width);
         }
-        if width < 2.0 || height < 2.0 {
+        if !(2.0..=32768.).contains(&width) || !(2.0..=32768.).contains(&height) {
             bail!("The size of this video could not be read.");
         }
         let duration = [&video["duration"], &json["format"]["duration"]]
@@ -283,21 +413,32 @@ impl Media {
             bail!("The length of this video could not be read.");
         }
         let rate = |key: &str| video[key].as_str().and_then(Rate::parse);
+        let (nominal, average) = (rate("r_frame_rate"), rate("avg_frame_rate"));
+        let comparable_bitrate = number(&video["bit_rate"]).filter(|bits| {
+            video["codec_name"] == "h264"
+                && bits.is_finite()
+                && *bits > 0.
+                && nominal.zip(average).is_some_and(|(nominal, average)| {
+                    (0.9..=1.1).contains(&(average.fps() / nominal.fps()))
+                })
+        });
         // The nominal rate of a variable frame rate file can be its time base, thousands of
         // frames a second, so fall back to the average.
-        let rate = [rate("r_frame_rate"), rate("avg_frame_rate")]
+        let rate = [nominal, average]
             .into_iter()
             .flatten()
-            .find(|r| (1.0..=120.0).contains(&r.fps()))
+            .find(|r| (1.0..=240.0).contains(&r.fps()))
             .unwrap_or(Rate { num: 30, den: 1 });
         Ok(Self {
             path: path.into(),
+            snapshot: None,
             width: width.round(),
             height: height.round(),
             duration,
             rate,
             audio_streams: of_type("audio").count(),
             bytes,
+            comparable_bitrate,
             untagged_color: matches!(video["color_space"].as_str(), None | Some("unknown")),
         })
     }
@@ -327,8 +468,9 @@ impl Media {
         }
         command
             .arg("-i")
-            .arg(file_arg(&self.path))
-            .args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
+            .arg(file_arg(self.input_path()))
+            // Uppercase V excludes cover art, matching from_probe above.
+            .args(["-map", "0:V:0", "-an", "-sn", "-dn"]);
         command
     }
 
@@ -393,18 +535,30 @@ impl Media {
         })
     }
 
-    /// Decodes and mixes all sound to 48 kHz stereo 16 bit samples.
-    pub fn extract_audio(&self, to: &Path, cancel: &AtomicBool) -> Result<()> {
+    /// Decode one export track, or mix all tracks for playback and the waveform.
+    pub fn extract_audio(
+        &self,
+        to: &Path,
+        track: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
         let mut command = ffmpeg();
-        command.arg("-i").arg(file_arg(&self.path));
-        let inputs: String = (0..self.audio_streams)
-            .map(|i| format!("[0:a:{i}]"))
-            .collect();
-        // Padding from zero keeps sound that starts late in step with the picture.
-        let mix = format!(
-            "{inputs}amix=inputs={}:normalize=0,aresample=48000:async=1:first_pts=0[a]",
-            self.audio_streams
-        );
+        command.arg("-i").arg(file_arg(self.input_path()));
+        // Pad each track separately, before mixing. For example a microphone
+        // can first become active several seconds into a screen recording.
+        let resample = "aresample=48000:async=1:first_pts=0";
+        let mix = if let Some(i) = track {
+            format!("[0:a:{i}]{resample}[a]")
+        } else {
+            let filters: String = (0..self.audio_streams)
+                .map(|i| format!("[0:a:{i}]{resample}[p{i}];"))
+                .collect();
+            let inputs: String = (0..self.audio_streams).map(|i| format!("[p{i}]")).collect();
+            format!(
+                "{filters}{inputs}amix=inputs={}:normalize=0[a]",
+                self.audio_streams
+            )
+        };
         command
             .args([
                 "-filter_complex",
@@ -471,11 +625,12 @@ impl Stream {
 
 /// Random access to a video's frames. Reading forward is fast; anything else starts a new decoder.
 pub struct Frames {
-    media: Media,
     pub w: usize,
     pub h: usize,
     stream: Option<Stream>,
     standby: Option<Stream>,
+    // Reap both child processes before the last snapshot lease is dropped.
+    media: Media,
     cache: VecDeque<(i64, Arc<Image>)>,
     capacity: usize,
     /// The index after the last frame, once a decoder has reached it.
@@ -602,6 +757,7 @@ impl Frames {
 }
 
 /// A file that goes away with its owner.
+#[derive(Debug)]
 pub struct Temp(pub PathBuf);
 
 impl Temp {
@@ -626,6 +782,32 @@ pub fn sweep_temp() {
             .and_then(|m| m.modified())
             .map(|t| t.elapsed().unwrap_or_default());
         if ours && age.is_ok_and(|age| age > day) {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix("studio-export-")
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                // One temporary clipboard file per uniquely named directory.
+                // Never follow links or recursively remove other data.
+                for file in std::fs::read_dir(entry.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    if file.file_type().is_ok_and(|t| t.is_file())
+                        && file
+                            .path()
+                            .extension()
+                            .is_some_and(|e| e == "mp4" || e == "gif")
+                    {
+                        let _ = std::fs::remove_file(file.path());
+                    }
+                }
+                let _ = std::fs::remove_dir(entry.path());
+                continue;
+            }
             // A file another Studio still uses cannot be deleted, which is just as well.
             let _ = std::fs::remove_file(entry.path());
         }
@@ -784,6 +966,57 @@ mod tests {
                 .contains("not a video")
         );
         assert!(Media::open(Path::new("no such file.mp4")).is_err());
+    }
+
+    #[test]
+    fn snapshots_keep_the_original_frames_until_the_last_reader_closes() {
+        let input = video(1);
+        let mut progress = vec![];
+        let media = Media::prepare(&input.0, |value| {
+            progress.push(value);
+            true
+        })
+        .unwrap();
+        assert_eq!(progress.first(), Some(&0.));
+        assert_eq!(progress.last(), Some(&1.));
+        let snapshot = media.input_path().to_owned();
+        assert_ne!(snapshot, input.0);
+        assert_eq!(media.path, input.0);
+        std::fs::write(&input.0, b"replacement input").unwrap();
+        let mut frames = Frames::new(media.clone(), 160, 90, 1);
+        drop(media);
+        assert_eq!(number(&frames.at(0.4).unwrap()), 12);
+        assert!(snapshot.exists());
+        drop(frames);
+        assert!(!snapshot.exists());
+        assert_eq!(std::fs::read(&input.0).unwrap(), b"replacement input");
+        assert!(
+            Media::prepare(&input.0, |_| false)
+                .unwrap_err()
+                .is::<Cancelled>()
+        );
+    }
+
+    #[test]
+    fn output_budget_requires_a_stable_h264_stream_and_ignores_cover_art() {
+        let mut json = serde_json::json!({
+            "streams": [
+                {"codec_type":"video","disposition":{"attached_pic":1},"width":128,"height":128},
+                {"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
+                 "duration":"3","r_frame_rate":"240/1","avg_frame_rate":"240/1","bit_rate":"250000"}
+            ]
+        });
+        let read =
+            |value: &serde_json::Value| Media::from_probe(Path::new("a.mp4"), 1, value).unwrap();
+        let media = read(&json);
+        assert_eq!(media.size(), (1920., 1080.));
+        assert_eq!(media.rate.fps(), 240.);
+        assert_eq!(media.comparable_bitrate, Some(250_000.));
+        json["streams"][1]["avg_frame_rate"] = "2/1".into();
+        assert_eq!(read(&json).comparable_bitrate, None);
+        json["streams"][1]["avg_frame_rate"] = "240/1".into();
+        json["streams"][1]["codec_name"] = "hevc".into();
+        assert_eq!(read(&json).comparable_bitrate, None);
     }
 
     #[test]

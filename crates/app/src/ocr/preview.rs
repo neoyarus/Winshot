@@ -49,31 +49,43 @@ struct Translated {
     annotations: serde_json::Value,
 }
 
-fn render(image: &RgbaImage, scan: &Scan, text: &str) -> Result<Translated> {
+pub(crate) fn annotations(
+    image: &RgbaImage,
+    scan: &Scan,
+    text: &str,
+    scale: f64,
+) -> Result<Vec<Annotation>> {
     let overlays = translation_overlays(image, scan, text)?;
     ensure!(!overlays.is_empty(), "{}", tr(super::EMPTY));
+    Ok(overlays
+        .into_iter()
+        .map(|overlay| {
+            let [r, g, b] = overlay.background;
+            let [x, y, w, h] = overlay.source_bounds.xywh().map(|n| f64::from(n) / scale);
+            let mut annotation = Annotation::new(
+                Tool::TranslateOverlay,
+                pt(x - 1., y - 1.),
+                pt(x + w + 1., y + h + 1.),
+                Color::rgb(r, g, b),
+                0.,
+            );
+            annotation.text = Some(overlay.text);
+            annotation.font_size = ((h + 2.) * 0.65).max(8.);
+            annotation
+        })
+        .collect())
+}
+
+fn render(image: &RgbaImage, scan: &Scan, text: &str) -> Result<Translated> {
     let mut canvas = Canvas::new(image.clone());
-    for overlay in overlays {
-        let [r, g, b] = overlay.background;
-        let [x, y, w, h] = overlay.bounds.xywh().map(f64::from);
-        let mut annotation = Annotation::new(
-            Tool::TranslateOverlay,
-            pt(x, y),
-            pt(x + w, y + h),
-            Color::rgb(r, g, b),
-            0.,
-        );
-        annotation.text = Some(overlay.text);
-        annotation.font_size = overlay.font_size.into();
-        canvas.add(annotation);
-    }
+    canvas.set_translation(annotations(image, scan, text, 1.)?);
     Ok(Translated {
         thumbnail: Thumbnail::new(&canvas.render()),
         annotations: canvas.annotations_json()?,
     })
 }
 
-pub(super) struct Preview {
+pub(crate) struct Preview {
     image: Arc<RgbaImage>,
     pub scan: Arc<Scan>,
     original: Thumbnail,
@@ -109,7 +121,7 @@ impl Preview {
         }
     }
 
-    pub fn invalidate(&mut self, doc: &Document, typing: bool) {
+    pub(super) fn invalidate(&mut self, doc: &Document, typing: bool) {
         self.translated = None;
         self.rendering = None;
         self.refresh_at = doc
@@ -117,7 +129,7 @@ impl Preview {
             .then(|| Instant::now() + Duration::from_millis(if typing { 300 } else { 0 }));
     }
 
-    pub fn poll(&mut self, ctx: &Context, doc: &Document) -> Result<()> {
+    pub(super) fn poll(&mut self, ctx: &Context, doc: &Document) -> Result<()> {
         if let Some(when) = self.refresh_at {
             if Instant::now() >= when {
                 self.refresh_at = None;
@@ -147,7 +159,7 @@ impl Preview {
         project
     }
 
-    pub fn show(&mut self, ui: &mut Ui, doc: &mut Document, code: Option<usize>) -> bool {
+    pub(super) fn show(&mut self, ui: &mut Ui, doc: &mut Document, code: Option<usize>) -> bool {
         let (w, h) = self.image.dimensions();
         let size = vec2(ui.available_width(), (ui.available_height() - 40.).max(1.));
         let (area, response) = ui.allocate_exact_size(size, Sense::click());
@@ -261,6 +273,12 @@ mod tests {
             }],
             ..Default::default()
         };
+        let scaled = annotations(&image, &scan, "bonjour", 2.).unwrap();
+        assert_eq!(scaled[0].start, pt(4., 5.));
+        assert_eq!(scaled[0].end, pt(58., 21.));
+        assert_eq!(scaled[0].font_size, 10.4);
+        let small = annotations(&image, &scan, "bonjour", 4.).unwrap();
+        assert_eq!(small[0].font_size, 8.);
         let mut preview = Preview::new(image, scan);
         preview.translated = Some(render(&preview.image, &preview.scan, "bonjour").unwrap());
         let project = preview.project();

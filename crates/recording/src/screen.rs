@@ -36,6 +36,8 @@ pub trait Notify: Send + Sync + 'static {
 pub trait FrameSource {
     fn gpu(&self) -> Option<&Gpu>;
     fn start(&mut self, notify: std::sync::Arc<dyn Notify>) -> Result<()>;
+    /// If separate pointer recording fails the captured picture must include it.
+    fn restore_cursor(&mut self) -> Result<()>;
     /// Copies the newest frame into the canvas and returns when it was shown, if there is one.
     fn latest(&mut self, canvas: &mut Canvas) -> Result<Option<i64>>;
 }
@@ -302,6 +304,14 @@ impl ScreenSource {
 impl FrameSource for ScreenSource {
     fn gpu(&self) -> Option<&Gpu> {
         Some(&self.gpu)
+    }
+
+    fn restore_cursor(&mut self) -> Result<()> {
+        self.show_cursor = true;
+        if let Some(capture) = &self.capture {
+            capture.session.SetIsCursorCaptureEnabled(true)?;
+        }
+        Ok(())
     }
 
     fn start(&mut self, notify: std::sync::Arc<dyn Notify>) -> Result<()> {

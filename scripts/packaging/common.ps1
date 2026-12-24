@@ -5,6 +5,8 @@ $RepositoryRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $Triple = "x86_64-pc-windows-msvc"
 $ElevatedProgram = "WinshotRust-Elevated"
 $ElevatedFileName = "$ElevatedProgram.exe"
+$VisionModels = "isnet-general-use.onnx", "ppocr_v5_mobile_det.onnx", "retinaface_mv2.onnx", "yolox_s.onnx", "yunet_n_dynamic.onnx"
+$VisualCRuntime = "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"
 $VersionPattern = '^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-([a-z]+(?:\.(?:0|[1-9]\d*))?))?$'
 
 function Write-Step([string]$Text) { Write-Host "==> $Text" }
@@ -34,6 +36,39 @@ function Get-CargoVersion {
 
 function Assert-Version([string]$Version) {
     if ($Version -cnotmatch $VersionPattern) { throw "The version must look like 1.2.3 or 1.2.3-beta.1, not '$Version'." }
+}
+
+# Checking every hash alone misses a file left out of both the package and its
+# inventory. The updater also needs the app, helper and models in the right parts.
+function Assert-PayloadComponents([object[]]$Files, [switch]$WithoutFfmpeg) {
+    $required = @{
+        "Winshot.exe" = "app"
+        $ElevatedFileName = "app"
+        "WinshotRust-Apply.exe" = "updater"
+        "onnxruntime.dll" = "libraries"
+        "DirectML.dll" = "libraries"
+    }
+    foreach ($name in $VisualCRuntime) { $required[$name] = "libraries" }
+    foreach ($model in $VisionModels) {
+        $stem = [IO.Path]::GetFileNameWithoutExtension($model)
+        $required["Resources/Models/$model"] = "model-" + ($stem -replace '[_. ]', '-')
+    }
+    if (-not $WithoutFfmpeg) {
+        $required["ffmpeg/ffmpeg.exe"] = "ffmpeg"
+        $required["ffmpeg/ffprobe.exe"] = "ffmpeg"
+    }
+    $seen = @{}
+    foreach ($file in $Files) {
+        $name = [string]$file.path
+        if (-not $name -or $seen.ContainsKey($name)) { throw "Missing or repeated payload path '$name'." }
+        $seen[$name] = $true
+        if ($WithoutFfmpeg -and $name -like "ffmpeg/*") { throw "Unexpected FFmpeg file $name in a build without FFmpeg." }
+        if (-not $required.ContainsKey($name)) { continue }
+        if ($file.component -cne $required[$name]) { throw "Expected $name in the $($required[$name]) component." }
+        if ($file.size -le 0) { throw "Empty package file $name." }
+        $required.Remove($name)
+    }
+    if ($required.Count) { throw "Missing package files: $(@($required.Keys | Sort-Object) -join ', ')" }
 }
 
 # A string that sorts, by character code, the way SemVer orders the versions Assert-Version accepts.

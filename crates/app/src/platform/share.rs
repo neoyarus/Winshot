@@ -27,6 +27,9 @@ use winshot_storage::{DEFAULT_TEMPLATE, Export, Format, NameContext};
 
 /// Share targets may read a file well after the sheet and its owner are gone.
 const SCRATCH_AGE: Duration = Duration::from_secs(60 * 60);
+const CLIPBOARD_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const SHARE_PREFIX: &str = "share-";
+const RECORDING_PREFIX: &str = "recording-";
 
 /// Keeps one share request alive. Dropping it detaches from the window and
 /// deletes the temporary image, unless a target was chosen and may still be
@@ -65,7 +68,7 @@ pub fn file(path: &Path, hwnd: HWND) -> Result<Share> {
 pub fn image(image: &RgbaImage, hwnd: HWND) -> Result<Share> {
     check_owner(hwnd)?;
     let root = scratch_root();
-    sweep(&root, SCRATCH_AGE);
+    sweep(&root, SHARE_PREFIX, SCRATCH_AGE);
     let (scratch, path) = write_scratch(&root, image)?;
     start(&path, hwnd, Some(scratch))
 }
@@ -148,9 +151,25 @@ fn scratch_root() -> PathBuf {
     std::env::temp_dir().join("Winshot").join("winshot-share")
 }
 
-fn write_scratch(root: &Path, image: &RgbaImage) -> Result<(TempDir, PathBuf)> {
+/// A file-drop clipboard entry must stay readable after the recording UI
+/// closes. Keep only successfully published GIFs until a later launch.
+pub(crate) fn recording_scratch() -> std::io::Result<TempDir> {
+    scratch_folder(&scratch_root(), RECORDING_PREFIX)
+}
+
+fn scratch_folder(root: &Path, prefix: &str) -> std::io::Result<TempDir> {
     std::fs::create_dir_all(root)?;
-    let folder = tempfile::Builder::new().prefix("share-").tempdir_in(root)?;
+    tempfile::Builder::new().prefix(prefix).tempdir_in(root)
+}
+
+pub(crate) fn clean_scratch(winshot: &Path) {
+    let root = winshot.join("winshot-share");
+    sweep(&root, SHARE_PREFIX, SCRATCH_AGE);
+    sweep(&root, RECORDING_PREFIX, CLIPBOARD_AGE);
+}
+
+fn write_scratch(root: &Path, image: &RgbaImage) -> Result<(TempDir, PathBuf)> {
+    let folder = scratch_folder(root, SHARE_PREFIX)?;
     let name = NameContext::default().filename(DEFAULT_TEMPLATE);
     let path = folder.path().join(format!("{name}.png"));
     let options = Export {
@@ -167,13 +186,17 @@ fn release(scratch: TempDir, delivered: bool) {
     }
 }
 
-fn sweep(root: &Path, age: Duration) {
+fn sweep(root: &Path, prefix: &str, age: Duration) {
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
         // Directory entries do not follow links, so a planted junction is skipped.
-        let stale = entry.file_type().is_ok_and(|kind| kind.is_dir())
+        let stale = entry.file_name().to_string_lossy().starts_with(prefix)
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
             && entry
                 .metadata()
                 .and_then(|data| data.modified())
@@ -183,7 +206,26 @@ fn sweep(root: &Path, age: Duration) {
                         .is_ok_and(|elapsed| elapsed >= age)
                 });
         if stale {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let ext = if prefix == RECORDING_PREFIX {
+                "gif"
+            } else {
+                "png"
+            };
+            for file in std::fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if file.file_type().is_ok_and(|kind| kind.is_file())
+                    && file
+                        .path()
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+            let _ = std::fs::remove_dir(entry.path());
         }
     }
 }
@@ -212,13 +254,36 @@ mod tests {
         assert!(!path.exists());
 
         let (sent, path) = write_scratch(root.path(), &pixels).unwrap();
+        let unrelated = root.path().join("other");
+        std::fs::create_dir(&unrelated).unwrap();
         release(sent, true);
         assert!(path.exists());
-        sweep(root.path(), Duration::from_secs(3600));
+        sweep(root.path(), SHARE_PREFIX, Duration::from_secs(3600));
         assert!(path.exists());
-        sweep(root.path(), Duration::ZERO);
+        sweep(root.path(), SHARE_PREFIX, Duration::ZERO);
         assert!(!path.exists());
+        assert!(unrelated.exists());
         assert!(root.path().exists());
+    }
+
+    #[test]
+    fn launch_cleanup_separates_clipboard_recordings_from_shared_images() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("winshot-share");
+        let folder = scratch_folder(&root, RECORDING_PREFIX).unwrap().keep();
+        let recording = folder.join("Capture.GIF");
+        let unrelated = folder.join("other.txt");
+        std::fs::write(&recording, b"GIF89a").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let (image, png) = write_scratch(&root, &RgbaImage::new(1, 1)).unwrap();
+        release(image, true);
+        clean_scratch(temp.path());
+        assert!(recording.is_file() && png.is_file());
+        sweep(&root, SHARE_PREFIX, Duration::ZERO);
+        assert!(recording.is_file() && !png.exists());
+        sweep(&root, RECORDING_PREFIX, Duration::ZERO);
+        assert!(!recording.exists() && unrelated.is_file());
+        assert!(CLIPBOARD_AGE > SCRATCH_AGE);
     }
 
     #[test]

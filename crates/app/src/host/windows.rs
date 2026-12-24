@@ -45,10 +45,14 @@ impl Host {
             device: Device::new(),
             error: None,
             refresh: true,
+            focused_document: None,
         };
         let result = event_loop.run_app_on_demand(&mut session);
         let error = session.error.take();
         drop(session);
+        if let Some(tray) = &self.tray {
+            tray.document_focused(false);
+        }
         winshot_canvas::release_thread_resources();
         *self.bus.current.lock().unwrap() = None;
         self.event_loop = Some(event_loop);
@@ -67,6 +71,7 @@ struct Session<'a> {
     device: Device,
     error: Option<anyhow::Error>,
     refresh: bool,
+    focused_document: Option<u64>,
 }
 
 struct Surface {
@@ -76,6 +81,7 @@ struct Surface {
     input: egui_winit::State,
     textures: HashSet<TextureId>,
     software: Option<Raster>,
+    layered: Option<platform::layered::Dib>,
     repaint: Option<Instant>,
     first: bool,
 }
@@ -119,10 +125,28 @@ impl Device {
         true
     }
     fn clean(&mut self, windows: &HashMap<WindowId, Surface>) {
-        if let Some(p) = &mut self.painter {
-            p.gc_viewports(&windows.values().map(Surface::id).collect());
+        if windows.values().all(|s| s.software.is_some()) {
+            // A timed thumbnail, countdown or HUD can easily outlive a
+            // multi-monitor capture. Release the swap chains *and* device.
+            self.painter = None;
+        } else if let Some(p) = &mut self.painter {
+            p.gc_viewports(
+                &windows
+                    .values()
+                    .filter(|s| s.software.is_none())
+                    .map(Surface::id)
+                    .collect(),
+            );
         }
     }
+}
+
+// Small transient windows don't justify retaining a full Direct3D device.
+fn prefer_software(role: super::Role) -> bool {
+    matches!(
+        role,
+        super::Role::Preview | super::Role::Notice | super::Role::Progress
+    )
 }
 
 impl Surface {
@@ -168,7 +192,11 @@ impl Surface {
                     .with_inner_size(winit::dpi::PhysicalSize::new(size.w, size.h))
                     .with_position(winit::dpi::PhysicalPosition::new(
                         size.x,
-                        size.y.saturating_sub((16. * m.scale) as i32),
+                        if builder.decorations == Some(false) {
+                            size.y
+                        } else {
+                            size.y.saturating_sub((16. * m.scale) as i32)
+                        },
                     ))
             } else {
                 attributes
@@ -181,6 +209,12 @@ impl Surface {
         };
         let hwnd = handle.hwnd.get() as HWND;
         panel.hwnd = hwnd;
+        if matches!(spec.role, super::Role::Editor | super::Role::Studio)
+            && builder.decorations == Some(false)
+            && !crate::editor::resize::install(hwnd)
+        {
+            window.set_decorations(true);
+        }
         platform::dark_title(hwnd);
         if let Some(r) = spec.placement {
             unsafe {
@@ -198,7 +232,22 @@ impl Surface {
                 );
             }
         }
-        let gpu = device.attach(&ctx, window.clone(), ViewportId::from_hash_of(uid));
+        // DXGI swap chains are opaque. Use the small software renderer only
+        // for windows that opt in to per-pixel transparency.
+        let layered = if let Some(r) = spec.placement
+            && builder.transparent == Some(true)
+        {
+            unsafe {
+                let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                SetWindowLongW(hwnd, GWL_EXSTYLE, (style | WS_EX_LAYERED) as i32);
+            }
+            Some(platform::layered::Dib::new(r.w as usize, r.h as usize)?)
+        } else {
+            None
+        };
+        let gpu = layered.is_none()
+            && !prefer_software(spec.role)
+            && device.attach(&ctx, window.clone(), ViewportId::from_hash_of(uid));
         let max = device
             .painter
             .as_ref()
@@ -218,7 +267,12 @@ impl Surface {
             ctx,
             input,
             textures: Default::default(),
-            software: (!gpu).then(Raster::default),
+            software: if layered.is_some() {
+                Some(Raster::transparent())
+            } else {
+                (!gpu).then(Raster::default)
+            },
+            layered,
             repaint: None,
             first: true,
         })
@@ -235,14 +289,16 @@ impl Surface {
         let mut info = input.viewports.entry(ViewportId::ROOT).or_default().clone();
         egui_winit::update_viewport_info(&mut info, &self.ctx, &self.window, self.first);
         input.viewports.insert(ViewportId::ROOT, info.clone());
-        for item in input.dropped_files.drain(..) {
-            if let Some(path) = item.path {
-                app.post(Request::Open(path));
-            }
-        }
         let Some(mut view) = app.panels[idx].view.take() else {
             return Ok(());
         };
+        for item in input.dropped_files.drain(..) {
+            if let Some(path) = item.path
+                && view.accepts_drop(&path)
+            {
+                app.post(Request::Open(path));
+            }
+        }
         let hwnd = app.panels[idx].hwnd;
         app.current_hwnd = hwnd;
         let mut flow = Ok(Flow::Keep);
@@ -277,7 +333,30 @@ impl Surface {
         }
         if let Some(raster) = self.software.as_mut() {
             if let Some(image) = raster.frame(&self.ctx, output, [size.width, size.height], true)? {
-                blit(hwnd, image)?;
+                if let Some(layer) = &mut self.layered
+                    && let Some(r) = panel.spec.placement
+                {
+                    let (w, h) = (size.width as usize, size.height as usize);
+                    if (layer.width, layer.height) != (w, h) {
+                        *layer = platform::layered::Dib::new(w, h)?;
+                    }
+                    // Recording and scroll previews can be moved during a session.
+                    let mut rect = windows_sys::Win32::Foundation::RECT::default();
+                    let (x, y) = if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+                        (rect.left, rect.top)
+                    } else {
+                        (r.x, r.y)
+                    };
+                    layer.present(hwnd, x, y, |dst| {
+                        dst.copy_from_slice(image.as_raw());
+                        for pixel in dst.as_chunks_mut::<4>().0 {
+                            pixel.swap(0, 2);
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    blit(hwnd, image)?;
+                }
             }
         } else if let Some(painter) = device.painter.as_mut() {
             let ppp = output.pixels_per_point;
@@ -383,6 +462,15 @@ impl Session<'_> {
     fn synchronize(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.host.tick();
         let panels = &mut self.host.panels;
+        if self
+            .focused_document
+            .is_some_and(|uid| !panels.iter().any(|p| p.uid == uid && !p.hidden))
+        {
+            self.focused_document = None;
+            if let Some(tray) = &self.host.tray {
+                tray.document_focused(false);
+            }
+        }
         let old = self.windows.len();
         self.windows.retain(|_, s| {
             if panels.iter().any(|p| p.uid == s.uid) {
@@ -391,9 +479,7 @@ impl Session<'_> {
             s.free(&self.device);
             false
         });
-        if old != self.windows.len() {
-            self.device.clean(&self.windows);
-        }
+        let removed = old != self.windows.len();
         if panels.is_empty() {
             events.exit();
             return Ok(());
@@ -405,6 +491,10 @@ impl Session<'_> {
             let surface = Surface::new(events, self.proxy.clone(), panel, &mut self.device)
                 .with_context(|| format!("Cannot open {}", panel.spec.title))?;
             self.windows.insert(surface.window.id(), surface);
+        }
+        // Open any replacement editor before dropping its shared device.
+        if removed {
+            self.device.clean(&self.windows);
         }
         // Draw a first frame before revealing the window. Some virtual
         // desktops suppress WM_PAINT for invisible windows.
@@ -419,7 +509,7 @@ impl Session<'_> {
         let now = Instant::now();
         // An idle overlay or pin can cover several monitors. Wake the host
         // for housekeeping without forcing every window to paint.
-        let all = std::mem::take(&mut self.refresh) || old != self.windows.len();
+        let all = std::mem::take(&mut self.refresh) || removed || old != self.windows.len();
         let mut next = now + Duration::from_secs(60);
         let mut offscreen = Vec::new();
         for surface in self.windows.values_mut() {
@@ -441,7 +531,19 @@ impl Session<'_> {
         if let Some(deadline) = self.host.save_at {
             next = next.min(deadline);
         }
-        events.set_control_flow(ControlFlow::WaitUntil(next));
+        // The first draw or an offscreen paint can close its own window
+        // or request a replacement. Neither guarantees another WM_PAINT.
+        // Process those transitions before starting the idle wait.
+        if self
+            .host
+            .panels
+            .iter()
+            .any(|p| p.closing || p.hwnd.is_null())
+        {
+            events.set_control_flow(ControlFlow::Poll);
+        } else {
+            events.set_control_flow(ControlFlow::WaitUntil(next));
+        }
         Ok(())
     }
     fn render(&mut self, id: WindowId) -> Result<()> {
@@ -469,6 +571,29 @@ impl ApplicationHandler<Wake> for Session<'_> {
             return;
         };
         match event {
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    self.focused_document = self
+                        .host
+                        .panels
+                        .iter()
+                        .find(|p| {
+                            p.uid == surface.uid
+                                && matches!(
+                                    p.spec.role,
+                                    super::Role::Overlay
+                                        | super::Role::Editor
+                                        | super::Role::Studio
+                                )
+                        })
+                        .map(|p| p.uid);
+                } else if self.focused_document == Some(surface.uid) {
+                    self.focused_document = None;
+                }
+                if let Some(tray) = &self.host.tray {
+                    tray.document_focused(self.focused_document.is_some());
+                }
+            }
             WindowEvent::CloseRequested => {
                 if let Some(i) = self.host.panels.iter().position(|p| p.uid == surface.uid)
                     && let Some(mut view) = self.host.panels[i].view.take()
@@ -548,6 +673,14 @@ fn recover_paste(raw: &mut egui::RawInput, before: usize, key: winit::keyboard::
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thumbnails_and_notices_do_not_retain_the_captures_gpu_device() {
+        use super::super::Role;
+        assert!(prefer_software(Role::Preview) && prefer_software(Role::Notice));
+        for role in [Role::Overlay, Role::Editor, Role::Studio] {
+            assert!(!prefer_software(role));
+        }
+    }
     #[test]
     fn paste_reaches_canvas_exactly_once_even_without_text() {
         use winit::keyboard::KeyCode;

@@ -3,7 +3,6 @@ use rayon::prelude::*;
 
 const MIN_STRENGTH: f32 = 28.0;
 const MIN_FRACTION: f32 = 0.55;
-const SCALE: f32 = 128.0;
 
 /// A detected boundary is the first pixel on the right or below the edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -13,12 +12,12 @@ pub struct Hit {
     pub strength: f32,
 }
 
-/// Query strong edges in the frozen screenshot. Each direction uses a
-/// fixed-point distance so the index uses one extra RGBA image of memory.
+/// Keep only RGB and compute the original floating-point distances on the
+/// candidate rows or columns. Quantizing them can turn a weak edge into a snap.
 pub struct BoundarySnapIndex {
     width: usize,
     height: usize,
-    differences: Vec<[u16; 2]>,
+    colors: Vec<[u8; 3]>,
 }
 
 impl BoundarySnapIndex {
@@ -29,29 +28,18 @@ impl BoundarySnapIndex {
         }
         let width = w as usize;
         let height = h as usize;
-        let mut differences = Vec::new();
-        differences.try_reserve_exact(width * height).ok()?;
-        differences.resize(width * height, [0, 0]);
-        let src = image.as_raw();
-        differences
-            .par_chunks_exact_mut(width)
-            .with_min_len(8)
-            .enumerate()
-            .for_each(|(y, row)| {
-                for (x, entry) in row.iter_mut().enumerate() {
-                    let i = (y * width + x) * 4;
-                    if x > 0 {
-                        entry[0] = distance(src, i - 4, i);
-                    }
-                    if y > 0 {
-                        entry[1] = distance(src, i - width * 4, i);
-                    }
-                }
-            });
+        let mut colors = Vec::new();
+        colors.try_reserve_exact(width * height).ok()?;
+        colors.resize(width * height, [0; 3]);
+        colors
+            .par_iter_mut()
+            .zip(image.as_raw().as_chunks::<4>().0.par_iter())
+            .with_min_len(16384)
+            .for_each(|(rgb, p)| rgb.copy_from_slice(&p[..3]));
         Some(Self {
             width,
             height,
-            differences,
+            colors,
         })
     }
 
@@ -116,13 +104,13 @@ impl BoundarySnapIndex {
         Some(hit)
     }
     fn find(&self, vertical: bool, at: f32, from: f32, to: f32, radius: f32) -> Option<Hit> {
-        if ![at, from, to, radius].iter().all(|n| n.is_finite()) || radius < 0.0 {
+        if ![at, from, to, radius].iter().all(|n| n.is_finite()) {
             return None;
         }
-        let (size, span_size, step, channel) = if vertical {
-            (self.width, self.height, self.width, 0)
+        let (size, span_size, step, neighbor) = if vertical {
+            (self.width, self.height, self.width, 1)
         } else {
-            (self.height, self.width, 1, 1)
+            (self.height, self.width, 1, self.width)
         };
         let center = (at.round() as usize).min(size);
         let radius = (radius.round() as usize).clamp(1, size);
@@ -143,15 +131,15 @@ impl BoundarySnapIndex {
                 } else {
                     boundary * self.width + first
                 };
-                let mut sum: u64 = 0;
+                let mut sum = 0.;
                 let mut support = 0;
                 for _ in first..=last {
-                    let diff = self.differences[i][channel];
-                    sum += u64::from(diff);
-                    support += (diff >= (MIN_STRENGTH * SCALE) as u16) as u32;
+                    let diff = color_distance(self.colors[i], self.colors[i - neighbor]);
+                    sum += diff;
+                    support += (diff >= MIN_STRENGTH) as u32;
                     i += step;
                 }
-                let mean = sum as f32 / (SCALE * count);
+                let mean = sum / count;
                 if mean >= MIN_STRENGTH && support as f32 / count >= MIN_FRACTION {
                     return Some(Hit {
                         pixel_boundary: boundary as u32,
@@ -168,9 +156,9 @@ impl BoundarySnapIndex {
     }
 }
 
-fn distance(src: &[u8], i: usize, j: usize) -> u16 {
-    let r = src[i] as f32 - src[j] as f32;
-    let g = src[i + 1] as f32 - src[j + 1] as f32;
-    let b = src[i + 2] as f32 - src[j + 2] as f32;
-    ((r * r + g * g + b * b).sqrt() * SCALE).round() as u16
+fn color_distance(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let r = f32::from(a[0]) - f32::from(b[0]);
+    let g = f32::from(a[1]) - f32::from(b[1]);
+    let b = f32::from(a[2]) - f32::from(b[2]);
+    (r * r + g * g + b * b).sqrt()
 }

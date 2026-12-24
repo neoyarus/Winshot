@@ -5,19 +5,26 @@ The Studio video editor for recordings: preview, timeline, inspector and export,
 ## API
 
 ```rust
-let mut studio = winshot_studio::Studio::open(path)?;   // reads the video with ffprobe
+let mut studio = winshot_studio::Studio::open(path)?;   // prepares a stable copy and probes it
 studio.show(ui);                                        // every frame, fills the available space
-if let Some(file) = studio.take_export() { /* offer copy, upload, reveal */ }
+if let Some(action) = studio.take_action() { /* handle copy, upload, reveal or share */ }
 studio.is_busy();    // an export or a transcription is running
 studio.is_dirty();   // edited since it was opened or last exported
 ```
 
-- `open` blocks for as long as ffprobe takes, usually about 0.1 s. Its error text can be shown to the user.
+- `open` copies and probes the input. The Winshot host runs `prepare_with_progress` on a worker and
+  attaches the result with `from_prepared`. Returning false from the callback cancels the copy.
 - `show` starts the background work on its first call and asks for repaints itself.
-- `take_export` returns each finished export once.
+- `show_window` adds the integrated Windows caption controls. Send its Close request through the same
+  project-save and cancellation checks as a native close, and forward Menu to the Windows system menu.
+- `configure` reads Studio defaults and the recording destination from the app. Merge the changed keys
+  from `take_preferences` back into the user's current settings. Use `set_command_keys` for editor undo and redo.
+- `take_export` reports finished saves. `take_action` delivers clipboard and upload files individually.
+  Hold the `StudioFile` until the upload finishes, or call `keep_for_clipboard` after a successful copy.
 - Dropping a `Studio` cancels an export, ends its child processes and saves the project. Its threads can hold the
   video open for a moment longer.
-- `is_dirty` is about exporting, not about losing work: edits are saved on their own after 1.2 s and on drop.
+- Edits autosave after 1.2 seconds. Call `save_project` when closing so write errors can be reported.
+  `needs_save` tracks unsaved edits and `is_dirty` tracks changes since opening or the last successful export.
 
 The parent owns the window: size (980×640 or more works best), title bar, and closing. Studio uses the context's
 proportional and monospace fonts and does not change any global style. Dialogs run on their own thread, without a
@@ -29,7 +36,9 @@ parent window.
 app, and on the `PATH`. MP4 export uses libx264, or the Media Foundation software encoder when FFmpeg was built
 without it. Hardware encoders are avoided on purpose, because a faulty driver would take the export down.
 
-Captions use the speech recognizer built into Windows, and need a speech language to be installed.
+Captions use the speech recognizer built into Windows and need a speech language to be installed.
+Recognition works on local 50-second chunks. Edited MP4 exports preserve separate audio tracks.
+The export panel shows a size estimate for Medium and Low when H.264 source bitrate and cadence permit it.
 
 ## Recording files
 
@@ -65,13 +74,27 @@ longer gaps the camera stays in place until the next sample. Adjusting Size or P
 sets a fixed placement. Turn on **Original** under Camera to restore the recording's movement. **Starts at**
 shifts the recorded video and its movement together. A replacement camera video uses the fixed placement.
 
-Studio saves edits under `%LOCALAPPDATA%\Winshot\VideoProjects`. Exports go beside the recording as
-`name edited.mp4` unless the user picks a place. Studio leaves the recording and the session files unchanged.
+Studio first checks its private `VideoProjects` directory. If there is no matching saved project, it can
+open `name.project.json` from a validated WPF recording session. On the first edit it saves a private
+project and copies any session-owned background it needs. Original session metadata stays in place.
+
+## Saving and copying
+
+Winshot saves into the configured recording directory as `name.mp4` or `name.gif`, numbering collisions
+from 2. It offers Save As when the folder is unavailable. Standalone widgets without application settings
+retain the `name edited.mp4` fallback. Copy and Upload reuse a current saved export or render a temporary
+file. These commands do not mark the project as exported.
+
+Only a confirmed Save As can replace an existing file. Saving over the original keeps an unedited copy
+in `Editor Sources\<UUID>\<filename>` beside the recording. If the file changed while it was open or
+while the export ran, choose another name. A separate camera track cannot be overwritten by an export.
 
 ## Keys
 
 Space play, arrows step a frame, Shift+arrows or J a second, K pause, L play, Home and End, I and O trim, Z zoom,
-C cut, T text, Delete, Escape, Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+E export.
+C cut, T text, Delete, Escape, Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z, Ctrl+C copy, Ctrl+S save, Ctrl+Shift+S save as,
+Ctrl+E export, plus and minus zoom the timeline. Double-click a selected title to edit on the preview.
+Enter commits, Shift+Enter adds a line and Escape cancels.
 
 ## Tests
 

@@ -544,6 +544,10 @@ impl Annotation {
     }
 
     /// The text to draw, from either the styled runs or the plain text.
+    pub(crate) fn has_text(&self) -> bool {
+        self.rich_text.is_some() || self.text.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
     pub(crate) fn styled_text(&self) -> Option<RichText> {
         self.rich_text.clone().or_else(|| {
             let text = self.text.as_deref().filter(|t| !t.is_empty())?;

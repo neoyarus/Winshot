@@ -7,6 +7,95 @@
 use image::RgbaImage;
 use rayon::prelude::*;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Linear {
+    first: u32,
+    second: u32,
+    weight: u32,
+}
+
+impl Linear {
+    /// Coordinates are relative to the top-left edge of the first pixel.
+    pub(crate) fn at(position: f64, extent: u32) -> Self {
+        let index = (position - 0.5).clamp(0., f64::from(extent - 1));
+        let first = index as u32;
+        Self {
+            first,
+            second: (first + 1).min(extent - 1),
+            weight: (index.fract() * 256.) as u32,
+        }
+    }
+
+    fn taps(self) -> [(u32, u32); 2] {
+        [(self.first, 256 - self.weight), (self.second, self.weight)]
+    }
+}
+
+/// Interpolate in premultiplied alpha. Fully transparent neighbors must never
+/// contribute their hidden colors to a visible edge or photograph.
+pub(crate) fn bilinear(source: &RgbaImage, x: Linear, y: Linear) -> [u8; 4] {
+    let mut rgb = [0u32; 3];
+    let mut alpha = 0;
+    for (row, wy) in y.taps() {
+        for (col, wx) in x.taps() {
+            let p = source[(col, row)];
+            let weight = wx * wy * u32::from(p[3]);
+            alpha += weight;
+            for c in 0..3 {
+                rgb[c] += weight * u32::from(p[c]);
+            }
+        }
+    }
+    let [r, g, b] = rgb.map(|v| ((v + alpha / 2) / alpha.max(1)) as u8);
+    [r, g, b, ((alpha + 32768) >> 16) as u8]
+}
+
+/// Fill a destination from an exact, possibly fractional source rectangle.
+/// Keep the bounded area sampler for large reductions such as tall scrolls.
+pub(crate) fn resample(
+    source: &RgbaImage,
+    (w, h): (u32, u32),
+    [x, y, width, height]: [f64; 4],
+) -> RgbaImage {
+    let dx = width / f64::from(w);
+    let dy = height / f64::from(h);
+    if dx >= 2. && dy >= 2. {
+        if x == 0.
+            && y == 0.
+            && width == f64::from(source.width())
+            && height == f64::from(source.height())
+        {
+            return thumbnail(source.as_raw(), source.dimensions(), (w, h));
+        }
+        // Reduce only the visible crop. An extreme panorama never requires
+        // allocating its entire width just to sample the center.
+        let left = x.floor().max(0.) as u32;
+        let top = y.floor().max(0.) as u32;
+        let cw = ((x + width).ceil() as u32).min(source.width()) - left;
+        let ch = ((y + height).ceil() as u32).min(source.height()) - top;
+        let patch = image::imageops::crop_imm(source, left, top, cw, ch).to_image();
+        return thumbnail(patch.as_raw(), patch.dimensions(), (w, h));
+    }
+    let positions = |i: u32| Linear::at(x + (f64::from(i) + 0.5) * dx, source.width());
+    let columns: Vec<_> = (0..w.min(16384)).map(positions).collect();
+    let mut out = RgbaImage::new(w, h);
+    out.as_mut()
+        .par_chunks_exact_mut(w as usize * 4)
+        .with_min_len(8)
+        .enumerate()
+        .for_each(|(row, line)| {
+            let vertical = Linear::at(y + (row as f64 + 0.5) * dy, source.height());
+            for (i, p) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let horizontal = columns
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| positions(i as u32));
+                *p = bilinear(source, horizontal, vertical);
+            }
+        });
+    out
+}
+
 #[derive(Clone, Copy, Default)]
 struct Weights {
     taps: [(u32, u32); 8],

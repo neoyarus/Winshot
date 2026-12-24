@@ -11,7 +11,7 @@ use std::{
     mem::ManuallyDrop,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -154,6 +154,59 @@ impl Drop for AudioCapture {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// The recording setup bar reads the endpoint's existing peak meter. It
+/// never opens an audio client or requests any microphone samples.
+pub struct EndpointMeter {
+    _lifetime: mpsc::Sender<()>,
+    peak: Arc<AtomicU32>,
+}
+
+impl EndpointMeter {
+    pub fn start(id: Option<String>) -> Result<Self> {
+        let (lifetime, stopped) = mpsc::channel();
+        let peak = Arc::new(AtomicU32::new(0));
+        let display = peak.clone();
+        thread::Builder::new()
+            .name("winshot meter".into())
+            .spawn(move || {
+                let _com = Com::new();
+                let run = || -> Result<()> {
+                    let devices = enumerator()?;
+                    let meter: Endpoints::IAudioMeterInformation = unsafe {
+                        let input = match id.as_deref().filter(|value| !value.is_empty()) {
+                            Some(id) => devices.GetDevice(&HSTRING::from(id))?,
+                            None => devices.GetDefaultAudioEndpoint(eCapture, eMultimedia)?,
+                        };
+                        input.Activate(CLSCTX_ALL, None)?
+                    };
+                    loop {
+                        let peak = unsafe { meter.GetPeakValue()? };
+                        if peak.is_finite() {
+                            display.store(peak.clamp(0., 1.).to_bits(), Ordering::Relaxed);
+                        }
+                        if !matches!(
+                            stopped.recv_timeout(Duration::from_millis(100)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            break;
+                        }
+                    }
+                    Ok(())
+                };
+                let _ = run();
+                display.store(0, Ordering::Relaxed);
+            })?;
+        Ok(Self {
+            _lifetime: lifetime,
+            peak,
+        })
+    }
+
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.peak.load(Ordering::Relaxed))
     }
 }
 

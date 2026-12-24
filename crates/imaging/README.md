@@ -25,12 +25,13 @@ fn export(image: &RgbaImage, pixels_per_point: f32) -> Result<RgbaImage, RenderE
 - `Beautify::dimensions` and `content_origin` calculate the frame layout in physical pixels. Padding, title bar and radii scale with pixels per point. Pass `1.0` for 96 DPI or the capture DPI divided by 96. A snapped window keeps its own outline. The original background always extends to the edge of the canvas.
 - Supply a custom background instead of `None` for a centered crop that fills the canvas. For a transparent canvas, disable `background_enabled`. Shadows use the source alpha in Rounded mode.
 - `preview` and `render` assume 96 DPI. The infallible methods omit the frame if it would exceed 128 megapixels. Use `try_render_at_scale` for export to report this condition instead.
-- Image and scrolling previews use alpha-weighted area filtering to avoid color fringes along transparent edges. A bounded sample count keeps long capture updates proportional to the thumbnail size.
+- Small reductions and fractional frame origins interpolate in premultiplied alpha. Larger reductions and scrolling previews use bounded area sampling to avoid color fringes and keep long capture updates proportional to the thumbnail size.
+- For an editable frame use `preview_layers` under the live source and apply its corner patches above the marks. For a full-resolution frame with a fractional origin use `preview_with_source` instead. It includes the sampled screenshot in its backdrop, so only draw annotations between the two layers.
 - Serialize `Effects` with serde to read and write Winshot's flat `CaptureEditState` keys. Invalid fields fall back independently. Preserve the separate `customBeautifyBackgroundPNG` and `measureCalibration` properties on the containing project when updating the effect keys. Only pass a decoded image to the renderer.
 
 ## Snapping
 
-Build `BoundarySnapIndex::new(&screen)` once per frozen desktop. `vertical(x, y_min, y_max, radius)` and `horizontal(y, x_min, x_max, radius)` work in physical image pixels. The nearest qualifying coordinate is returned. The origin-aware `nearest_vertical` and `nearest_horizontal` accept a display-space rectangle and return both display and pixel coordinates. The index costs four bytes per pixel and declines screens over 40 megapixels.
+Build `BoundarySnapIndex::new(&screen)` once per frozen desktop. `vertical(x, y_min, y_max, radius)` and `horizontal(y, x_min, x_max, radius)` work in physical image pixels. The nearest qualifying coordinate is returned. The origin-aware `nearest_vertical` and `nearest_horizontal` accept a display-space rectangle and return both display and pixel coordinates. The index stores three bytes per pixel and declines screens over 40 megapixels.
 
 ## Scroll capture
 

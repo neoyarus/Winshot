@@ -224,8 +224,29 @@ fn a_loupe_does_not_uncover_a_censor() {
 fn the_wpf_sheet_still_renders_the_same() {
     let json = include_bytes!("fixtures/wpf-annotations.json");
     let mut c = Canvas::with_scale(page(1410, 1020), 1.5);
-    c.load_annotations(serde_json::from_slice(json).unwrap()).unwrap();
-    let (image, expected) = (c.render(), sheet().render());
+    let source: serde_json::Value = serde_json::from_slice(json).unwrap();
+    c.load_annotations(source.clone()).unwrap();
+    // The WPF writer preserved the original low-resolution Rust masks here.
+    // New masks use WPF's larger sampling grid. Check that the old bytes survive
+    // and compare both documents with the same saved masks at the same places.
+    let saved = c.annotations_json().unwrap();
+    let mut expected = sheet();
+    let mut rows = expected.annotations_json().unwrap();
+    assert_eq!(source.as_array().unwrap().len(), rows.as_array().unwrap().len());
+    let mut masks = 0;
+    for (i, row) in rows.as_array_mut().unwrap().iter_mut().enumerate() {
+        if let Some(png) = source[i].get("bakedBlurPNG") {
+            assert_eq!(&saved[i]["bakedBlurPNG"], png);
+            for field in ["tool", "startX", "startY", "endX", "endY", "censorMode"] {
+                assert_eq!(row[field].as_f64(), source[i][field].as_f64());
+            }
+            row["bakedBlurPNG"] = png.clone();
+            masks += 1;
+        }
+    }
+    assert_eq!(masks, 4);
+    expected.load_annotations(rows).unwrap();
+    let (image, expected) = (c.render(), expected.render());
     save(&image, "sheet-loaded.png");
     let different = image.pixels().zip(expected.pixels()).filter(|(a, b)| difference(a, b) > 8).count();
     assert!(different < 200, "{different} pixels differ");

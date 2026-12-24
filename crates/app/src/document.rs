@@ -1,6 +1,6 @@
 //! The same editable document backs the overlay, detached editor, history
-//! and project files. Keep an unmodified base for adjustable effects, render
-//! censors against the adjusted base, and apply the surrounding frame last.
+//! and project files. Preview the adjustments under editable marks. For output,
+//! composite the marks onto the original pixels, adjust once and frame last.
 use crate::settings::{ToolAction, ToolbarAction, tool_action};
 use crate::{
     host::Host,
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use winshot_canvas::{Canvas, CanvasEvent, RedactKind};
 use winshot_imaging::{Beautify, Effects};
-use winshot_resources::{icon_button, tr};
+use winshot_resources::tr;
 use winshot_storage::{Export, Project, encode_image, load_image};
 use winshot_vision as vision;
 
@@ -28,6 +28,7 @@ pub enum Edit {
     Output(Output),
     Ocr,
     Translate,
+    Retranslate,
     Share,
     Close,
     Detach,
@@ -38,23 +39,24 @@ pub enum Edit {
     ProjectAs,
     Done,
     Crop,
+    CropOptions,
     FlipH,
     FlipV,
     AddCapture,
     Paste,
     Adjust,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Popover {
-    Adjust,
-    Frame,
-    Redact,
+pub(crate) enum Completion {
+    Background(Project),
+    Ocr(Box<crate::ocr::Preview>),
 }
-
 enum Change {
     Text(Vec<[f32; 4]>),
     Redact(Vec<[f32; 4]>),
     Background(RgbaImage),
+    Ocr(Box<crate::ocr::Preview>),
+    Picture(RgbaImage, String),
+    Translation(Vec<winshot_canvas::Annotation>),
 }
 struct Pending {
     key: usize,
@@ -64,27 +66,69 @@ struct Pending {
 
 use frame::Preview;
 
+struct WindowImage {
+    key: usize,
+    pixels: RgbaImage,
+    inverted: std::sync::OnceLock<RgbaImage>,
+}
+
+fn inverted(pixels: &RgbaImage) -> RgbaImage {
+    Effects {
+        invert: true,
+        ..Default::default()
+    }
+    .adjust(pixels)
+}
+
+/// The exact edit revision that a pending save represents. Background pixels
+/// are immutable and shared, so this stays small even for a large project.
+#[derive(Clone, Default)]
+pub(crate) struct SavedState {
+    revision: u64,
+    effects: Effects,
+    inactive_frame: Option<Beautify>,
+    picture: Option<Arc<RgbaImage>>,
+}
+
+impl PartialEq for SavedState {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.effects == other.effects
+            && self.inactive_frame == other.inactive_frame
+            && match (&self.picture, &other.picture) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
 pub struct Document {
     pub canvas: Canvas,
     pub source: Source,
     pub effects: Effects,
     pub background: Option<Arc<RgbaImage>>,
-    pub panel: Option<Popover>,
+    pub frame_options: bool,
     pub swatches: Vec<TextureHandle>,
+    pub effect_swatches: Vec<TextureHandle>,
+    pub appearance: appearance::Appearance,
     pub is_window: bool,
     pub fallback: bool,
-    pub dirty_start: u64,
-    original: Effects,
+    original: SavedState,
     extra_edit: serde_json::Map<String, Value>,
-    original_bg: Option<Arc<RgbaImage>>,
-    window_image: Option<(usize, RgbaImage)>,
+    window_image: Option<WindowImage>,
     adjusted: Option<(usize, Effects)>,
     preview: Option<Preview>,
     pending: Option<Pending>,
+    removal_requested: bool,
     sharing: Option<share::Share>,
 }
 
+pub(crate) mod appearance;
+pub mod buttons;
 mod frame;
+#[cfg(test)]
+mod tests;
 
 impl Document {
     pub fn from_project(project: Project, prefs: &Prefs, editor: bool) -> Result<Self> {
@@ -93,17 +137,28 @@ impl Document {
             scale,
             flattened,
             annotations,
-            edit,
+            mut edit,
         } = project;
         let mut canvas = Canvas::with_scale(image, f64::from(scale));
         let mut effects = Effects::default();
         let mut extra_edit = serde_json::Map::new();
         let mut fallback = false;
         let mut background = None;
+        // Extract a potentially large background before cloning the small
+        // settings object. Keep the original PNG for lossless project saves.
+        let background_png = match edit.get_mut("customBeautifyBackgroundPNG").map(Value::take) {
+            Some(Value::String(png)) => Some(png),
+            _ => None,
+        };
         let restore = (|| -> Result<()> {
             if !edit.is_null() {
                 ensure!(edit.is_object(), "Invalid edit settings");
                 effects = serde_json::from_value::<Effects>(edit.clone())?.normalized();
+                // Older Rust projects stored inversion in a Rust-only field.
+                // WPF represents it in the image, like a flip or a crop.
+                if std::mem::take(&mut effects.invert) {
+                    canvas = Canvas::with_scale(inverted(canvas.base()), f64::from(scale));
+                }
                 // Forward-compatible metadata should survive a load/save round trip.
                 let known = serde_json::to_value(&effects)?;
                 for (key, value) in edit.as_object().unwrap() {
@@ -123,10 +178,7 @@ impl Document {
             if let Some(value) = edit.get("measureCalibration").filter(|v| !v.is_null()) {
                 canvas.restore_calibration(serde_json::from_value(value.clone())?);
             }
-            if let Some(raw) = edit
-                .get("customBeautifyBackgroundPNG")
-                .and_then(Value::as_str)
-            {
+            if let Some(raw) = &background_png {
                 ensure!(
                     raw.len() <= 128 * 1024 * 1024,
                     "Background picture is too large"
@@ -147,56 +199,95 @@ impl Document {
         }
         configure_canvas(&mut canvas, prefs);
         canvas.config.grow_to_fit = editor;
-        let dirty_start = canvas.revision();
-        let is_window = effects.beautify.as_ref().is_some_and(|b| b.is_window_snap);
-        Ok(Self {
+        let saved_frame = if fallback {
+            None
+        } else {
+            Beautify::from_edit_state(&edit)
+        };
+        let is_window = saved_frame.as_ref().is_some_and(|b| b.is_window_snap);
+        let appearance = appearance::Appearance::for_editor(
+            prefs,
+            saved_frame,
+            background.as_ref(),
+            background_png,
+        );
+        if effects.beautify.is_none() {
+            background = None;
+        }
+        let mut document = Self {
             canvas,
             source: Source::default(),
-            effects: effects.clone(),
-            original: effects,
+            effects,
+            original: SavedState::default(),
             extra_edit,
-            original_bg: background.clone(),
             background,
             window_image: None,
-            panel: None,
+            frame_options: false,
             swatches: vec![],
+            effect_swatches: vec![],
+            appearance,
             adjusted: None,
             preview: None,
             pending: None,
+            removal_requested: false,
             sharing: None,
-            dirty_start,
             is_window,
             fallback,
-        })
+        };
+        document.saved();
+        Ok(document)
     }
     pub fn capture(image: RgbaImage, scale: f32, source: Source, prefs: &Prefs) -> Result<Self> {
         let mut project = Project::new(image);
         project.scale = scale;
         let mut doc = Self::from_project(project, prefs, false)?;
-        if prefs.flag("rememberLastTool", true) {
-            if let Some(effects) = prefs.get("rustEffects") {
-                doc.effects = effects;
-            } else if prefs.flag("beautifyEnabled", false) {
-                doc.effects = serde_json::from_value(prefs.json()).unwrap_or_default();
-            }
-        }
+        doc.restore_defaults(prefs);
         doc.source = source;
         Ok(doc)
     }
+    /// A plain file or clipboard image starts with the current capture look.
+    /// Loading a project or history entry uses its own saved edits instead.
+    pub fn import(project: Project, prefs: &Prefs) -> Result<Self> {
+        let mut doc = Self::from_project(project, prefs, true)?;
+        doc.restore_defaults(prefs);
+        doc.saved();
+        Ok(doc)
+    }
     pub fn dirty(&self) -> bool {
-        self.canvas.is_editing_text()
-            || self.canvas.revision() != self.dirty_start
-            || self.effects != self.original
-            || !match (&self.original_bg, &self.background) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
+        self.canvas.is_editing_text() || self.save_state() != self.original
+    }
+    pub(crate) fn save_state(&self) -> SavedState {
+        SavedState {
+            revision: self.canvas.revision(),
+            effects: self.effects.clone(),
+            inactive_frame: self
+                .effects
+                .beautify
+                .is_none()
+                .then(|| self.inactive_frame()),
+            picture: self.frame_picture().cloned(),
+        }
+    }
+    pub(crate) fn mark_saved(&mut self, snapshot: SavedState) {
+        self.original = snapshot;
     }
     pub fn saved(&mut self) {
-        self.dirty_start = self.canvas.revision();
-        self.original = self.effects.clone();
-        self.original_bg = self.background.clone();
+        self.mark_saved(self.save_state());
+    }
+    fn inactive_frame(&self) -> Beautify {
+        let mut frame = self.appearance.frame.clone();
+        // A reselected area can cease to be a window while the controls are off.
+        frame.is_window_snap = self.is_window;
+        frame
+    }
+    fn frame_picture(&self) -> Option<&Arc<RgbaImage>> {
+        if self.effects.beautify.is_some() {
+            self.background.as_ref()
+        } else if self.appearance.owns_frame && self.appearance.custom {
+            self.appearance.picture.as_ref()
+        } else {
+            None
+        }
     }
     pub fn size(&self) -> (u32, u32) {
         let size = self.canvas.base().dimensions();
@@ -209,40 +300,35 @@ impl Document {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
-    /// A resized or moved screen selection replaces the base pixels. Retain
-    /// each annotation at the same position relative to the selected area.
+    /// Keep active tools and undo history anchored to the frozen desktop.
     pub fn reselect(&mut self, image: RgbaImage, dx: i32, dy: i32) {
-        self.canvas.commit_text();
-        let scale = self.canvas.scale();
-        let mut canvas = Canvas::with_scale(image, scale);
-        canvas.restore_calibration(self.canvas.calibration());
-        canvas.config = self.canvas.config.clone();
-        canvas.set_settings(self.canvas.settings().clone());
-        let delta = winshot_canvas::pt(dx as f64 / scale, dy as f64 / scale);
-        for mut a in self.canvas.annotations().cloned() {
-            a.translate(delta);
-            a.baked = None;
-            canvas.add(a);
-        }
-        self.canvas = canvas;
+        self.cancel_pending();
+        self.canvas.reselect(image, dx, dy);
         self.adjusted = None;
         self.preview = None;
-        self.pending = None;
         self.window_image = None;
     }
     pub fn set_window_image(&mut self, pixels: RgbaImage) {
         if self.canvas.base().dimensions() == pixels.dimensions() {
-            self.window_image = Some((self.canvas.base_id(), pixels));
+            self.window_image = Some(WindowImage {
+                key: self.canvas.source_id(),
+                pixels,
+                inverted: Default::default(),
+            });
             self.adjusted = None;
             self.preview = None;
         }
     }
     fn source_pixels(&self) -> &RgbaImage {
         if self.effects.beautify.is_some()
-            && let Some((key, pixels)) = &self.window_image
-            && *key == self.canvas.base_id()
+            && let Some(window) = &self.window_image
+            && window.key == self.canvas.source_id()
         {
-            return pixels;
+            return if self.canvas.is_inverted() {
+                window.inverted.get_or_init(|| inverted(&window.pixels))
+            } else {
+                &window.pixels
+            };
         }
         self.canvas.base()
     }
@@ -250,11 +336,20 @@ impl Document {
         self.canvas.reset_view();
         self.preview = None;
         self.swatches.clear();
+        self.effect_swatches.clear();
         self.sharing = None;
-        if let Some((key, pixels)) = self.window_image.take()
-            && key == self.canvas.base_id()
+        if let Some(window) = self.window_image.take()
+            && window.key == self.canvas.source_id()
             && self.effects.beautify.is_some()
         {
+            let pixels = if self.canvas.is_inverted() {
+                window
+                    .inverted
+                    .into_inner()
+                    .unwrap_or_else(|| inverted(&window.pixels))
+            } else {
+                window.pixels
+            };
             self.canvas.replace_base(pixels);
             self.adjusted = None;
         }
@@ -283,34 +378,65 @@ impl Document {
         self.adjusted = Some((base, colors));
         Ok(())
     }
+    fn snapped_source(&self) -> Option<&RgbaImage> {
+        let source = self.source_pixels();
+        (!std::ptr::eq(source, self.canvas.base())).then_some(source)
+    }
+
+    fn processed_image(&self) -> Result<RgbaImage> {
+        let mut image = self.canvas.render_source(self.snapped_source());
+        if self.effects.has_adjustments() {
+            self.effects.adjust_in_place(&mut image);
+        }
+        if let Some(frame) = &self.effects.beautify {
+            return Ok(frame.render(
+                &image,
+                self.background.as_deref(),
+                self.canvas.scale() as f32,
+            )?);
+        }
+        Ok(image)
+    }
+
     pub fn project(&mut self) -> Result<Project> {
         self.canvas.commit_text();
-        self.adjust()?;
         let scale = self.canvas.scale() as f32;
-        let mut edit = serde_json::to_value(&self.effects)?;
+        let dormant = self.effects.beautify.is_none() && self.appearance.owns_frame;
+        let mut edit = if dormant {
+            let mut settings = self.effects.clone();
+            settings.beautify = Some(self.inactive_frame());
+            let mut saved = serde_json::to_value(settings)?;
+            saved["beautifyEnabled"] = json!(false);
+            saved
+        } else {
+            serde_json::to_value(&self.effects)?
+        };
+        if self.effects.beautify.is_none() && self.is_window {
+            edit["beautifyIsWindowSnap"] = Value::Bool(true);
+        }
         if let Some(fields) = edit.as_object_mut() {
             fields.extend(self.extra_edit.clone());
         }
         if let Some(calibration) = self.canvas.calibration() {
             edit["measureCalibration"] = json!(calibration);
         }
-        if let Some(background) = self.background.as_ref()
-            && self.effects.beautify.is_some()
-        {
+        if let Some(background) = self.frame_picture() {
+            edit["beautifyStyleIndex"] = json!(-1);
             edit["customBeautifyBackgroundPNG"] =
-                json!(STANDARD.encode(encode_image(background, &Export::default())?));
+                Value::String(self.appearance.encoded_picture(background)?);
         }
         if self.effects.is_identity()
+            && !dormant
             && self.extra_edit.is_empty()
             && edit.get("measureCalibration").is_none()
         {
             edit = Value::Null;
         }
-        let annotations = self.canvas.annotations_json()?;
-        let rendered = if let Some(frame) = &self.effects.beautify {
-            Some(frame.render(&self.canvas.render(), self.background.as_deref(), scale)?)
-        } else if !edit.is_null() || annotations.as_array().is_some_and(|a| !a.is_empty()) {
-            Some(self.canvas.render())
+        let annotations = self
+            .canvas
+            .annotations_json_for_source(self.snapped_source())?;
+        let rendered = if !edit.is_null() || annotations.as_array().is_some_and(|a| !a.is_empty()) {
+            Some(self.processed_image()?)
         } else {
             None
         };
@@ -324,18 +450,18 @@ impl Document {
     }
     pub fn paste(&mut self) -> Result<()> {
         if !self.canvas.paste() {
-            self.canvas.add_image(clipboard::image(false)?);
+            self.canvas.paste_image(clipboard::image(false)?);
         }
         Ok(())
     }
-    pub fn share(&mut self, host: &Host) -> Result<()> {
-        self.sharing = Some(share::image(
-            self.project()?.composite(),
-            host.current_hwnd,
-        )?);
-        Ok(())
+    pub fn share(&mut self, host: &Host) -> Result<Project> {
+        ensure!(!host.isolated, "Sharing is disabled during a self-test");
+        let project = self.project()?;
+        self.sharing = Some(share::image(project.composite(), host.current_hwnd)?);
+        Ok(project)
     }
     pub fn begin_redaction(&mut self, kind: RedactKind, prefs: &Prefs) {
+        self.cancel_pending();
         let mode = match kind {
             RedactKind::AllText => vision::Redaction::Text,
             RedactKind::SensitiveText => vision::Redaction::Pii,
@@ -344,7 +470,8 @@ impl Document {
         };
         let img = self.canvas.render();
         let enabled = prefs.get::<Vec<String>>("enabledRedactTypes");
-        let locale = winshot_resources::language();
+        let locale = prefs.language().to_owned();
+        let scale = self.canvas.scale();
         self.pending = Some(Pending {
             key: self.canvas.base_id(),
             message: "Auto-Redact",
@@ -352,22 +479,112 @@ impl Document {
                 let filter = enabled
                     .as_ref()
                     .map(|v| v.iter().map(String::as_str).collect::<Vec<_>>());
-                let boxes = vision::redact_with_options(&img, mode, filter.as_deref(), &[&locale])?;
+                let boxes = vision::redact_with_options_scaled(
+                    &img,
+                    mode,
+                    filter.as_deref(),
+                    &[&locale],
+                    scale,
+                )?;
                 Ok(Change::Redact(
                     boxes.into_iter().map(|r| r.xywh()).collect(),
                 ))
             }),
         });
     }
-    pub fn remove_background(&mut self) {
-        let img = self.source_pixels().clone();
+    pub fn raw_composite(&mut self) -> RgbaImage {
+        self.canvas.commit_text();
+        self.canvas.render_source(None)
+    }
+
+    pub fn recognize(&mut self, prefs: &Prefs) {
+        self.cancel_pending();
+        let image = self.raw_composite();
+        let locale = prefs.language().to_owned();
+        self.pending = Some(Pending {
+            key: self.canvas.base_id(),
+            message: "Recognizing text...",
+            task: Task::start(move || {
+                let scan = vision::scan_with_languages(&image, &[&locale])
+                    .with_context(|| tr("Text Recognition"))?;
+                Ok(Change::Ocr(Box::new(crate::ocr::Preview::new(image, scan))))
+            }),
+        });
+    }
+
+    fn removal_input(&mut self, overlay: bool) -> Result<RgbaImage> {
+        if overlay {
+            self.canvas.commit_text();
+            self.processed_image()
+        } else {
+            Ok(self.raw_composite())
+        }
+    }
+
+    fn remove_background(&mut self, overlay: bool) -> Result<()> {
+        self.cancel_pending();
+        let img = self.removal_input(overlay)?;
         self.pending = Some(Pending {
             key: self.canvas.base_id(),
             message: "Remove Background",
             task: Task::start(move || Ok(Change::Background(vision::remove_background(&img)?))),
         });
+        Ok(())
     }
-    pub fn update(&mut self, ctx: &egui::Context, app: &mut Host) -> Result<()> {
+    fn cancel_pending(&mut self) -> bool {
+        if self.pending.take().is_none() {
+            return false;
+        }
+        self.canvas.cancel_text_recognition();
+        true
+    }
+
+    /// The Translate tool edits the image in place. The OCR tool has its own
+    /// text window. Preserve censors when re-reading a translated selection.
+    pub fn translate(&mut self, host: &Host, target: String, replace: bool) -> Result<()> {
+        self.cancel_pending();
+        if !replace && self.canvas.has_translation() {
+            self.canvas.set_translation(vec![]);
+            return Ok(());
+        }
+        ensure!(
+            !host.isolated,
+            "Online translation is disabled in isolated mode"
+        );
+        self.canvas.commit_text();
+        self.adjust()?;
+        let img = self.canvas.render_without_translation();
+        let locale = host.prefs.language().to_owned();
+        let scale = self.canvas.scale();
+        self.pending = Some(Pending {
+            key: self.canvas.base_id(),
+            message: "Translating...",
+            task: Task::start(move || {
+                let scan = vision::scan_with_languages(&img, &[&locale])?;
+                ensure!(
+                    !scan.text.trim().is_empty(),
+                    "{}",
+                    tr("(No text detected in the selected area)")
+                );
+                let text = vision::translate(&scan.text, &target)?;
+                Ok(Change::Translation(crate::ocr::translation_annotations(
+                    &img, &scan, &text, scale,
+                )?))
+            }),
+        });
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        ctx: &egui::Context,
+        app: &mut Host,
+        overlay: bool,
+    ) -> Result<Option<Completion>> {
+        if std::mem::take(&mut self.removal_requested) {
+            self.remove_background(overlay)?;
+        }
+        let mut completed = None;
         for event in self.canvas.take_events() {
             match event {
                 CanvasEvent::RecognizeText => {
@@ -381,6 +598,8 @@ impl Document {
                                 Ok(Change::Text(vision::text_boxes(&img, &[&locale])?))
                             }),
                         });
+                    } else {
+                        self.canvas.cancel_text_recognition();
                     }
                 }
                 CanvasEvent::Redact(kind) => self.begin_redaction(kind, &app.prefs),
@@ -397,18 +616,30 @@ impl Document {
             if let Some(result) = work.task.poll() {
                 let key = work.key;
                 self.pending = None;
+                if result.is_err() || key != self.canvas.base_id() {
+                    self.canvas.cancel_text_recognition();
+                }
                 if key != self.canvas.base_id() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 match result? {
                     Change::Text(lines) => self.canvas.set_text_lines(&lines),
+                    Change::Translation(lines) => self.canvas.set_translation(lines),
                     Change::Redact(boxes) => {
                         if boxes.is_empty() {
                             app.notice(tr("Nothing found"), false);
                         }
                         self.canvas.redact_all(&boxes);
                     }
-                    Change::Background(pixels) => self.canvas.replace_base(pixels),
+                    Change::Background(pixels) => {
+                        // A cutout is an independent output. Do not reattach the clear
+                        // source or any of its editable layers to this new image.
+                        let mut project = Project::new(pixels);
+                        project.scale = self.canvas.scale() as f32;
+                        completed = Some(Completion::Background(project));
+                    }
+                    Change::Ocr(preview) => completed = Some(Completion::Ocr(preview)),
+                    Change::Picture(pixels, png) => self.apply_picture(app, pixels, png),
                 }
                 ctx.request_repaint();
             } else {
@@ -426,14 +657,17 @@ impl Document {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
-        Ok(())
+        self.appearance.remember(&mut app.prefs, &self.effects);
+        self.appearance.adjustments_changed = false;
+        self.appearance.frame_changed = false;
+        Ok(completed)
     }
     pub fn invalidate_preview(&mut self) {
         self.preview = None;
     }
     pub fn remember(&self, app: &mut Host) {
+        self.appearance.remember(&mut app.prefs, &self.effects);
         if app.prefs.flag("rememberLastTool", true) {
-            app.prefs.set("rustEffects", &self.effects);
             app.prefs.merge(self.canvas.settings().to_json());
         }
     }
@@ -446,7 +680,7 @@ impl Document {
         }
         let pressed = |key: Key| ctx.input(|i| i.key_pressed(key));
         if pressed(Key::Escape) {
-            if self.pending.take().is_some() || self.panel.take().is_some() {
+            if self.cancel_pending() || std::mem::take(&mut self.frame_options) {
                 return None;
             }
             return Some(Edit::Close);
@@ -470,11 +704,16 @@ impl Document {
             return Some(Edit::Paste);
         }
         if cmd && pressed(Key::S) {
-            return Some(if shift {
+            return Some(if shift && !overlay {
+                if alt { Edit::ProjectAs } else { Edit::Project }
+            } else if shift {
                 Edit::Output(Output::SaveAs)
             } else {
                 Edit::Output(Output::Save)
             });
+        }
+        if cmd && !overlay && !shift && !alt && pressed(Key::Q) {
+            return Some(Edit::Close);
         }
         if cmd && pressed(Key::P) {
             return Some(if shift {
@@ -486,7 +725,7 @@ impl Document {
         if cmd || alt {
             return None;
         }
-        if pressed(Key::Enter) {
+        if !shift && pressed(Key::Enter) {
             return Some(Edit::Output(Output::Confirm));
         }
         let key = ctx.input(|i| {
@@ -513,23 +752,17 @@ impl Document {
                 ToolAction::ScrollCapture if overlay => Some(Edit::Scroll),
                 ToolAction::Translate => Some(Edit::Translate),
                 ToolAction::Beautify => {
-                    self.effects.beautify = if self.effects.beautify.is_some() {
-                        None
-                    } else {
-                        Some(Beautify {
-                            is_window_snap: self.is_window,
-                            ..Default::default()
-                        })
-                    };
-                    self.panel = None;
+                    self.canvas.commit_text();
+                    self.frame_options = true;
                     None
                 }
                 ToolAction::InvertColors => {
-                    self.effects.invert = !self.effects.invert;
+                    self.canvas.invert_colors();
                     None
                 }
                 ToolAction::RemoveBackground => {
-                    self.remove_background();
+                    self.removal_requested = true;
+                    ctx.request_repaint();
                     None
                 }
                 _ => None,
@@ -542,151 +775,89 @@ impl Document {
     }
 
     pub fn toolbar(&mut self, ui: &mut Ui, prefs: &Prefs) -> egui::Response {
+        let theme = self.canvas.config.theme;
+        let framed = self.effects.beautify.is_some();
+        let frame_options = self.frame_options;
         let mut selected = None;
-        let mut clear_frame = false;
-        let response = self.canvas.toolbar_with(ui, |canvas, ui| {
-            let theme = &canvas.config.theme;
-            for (n, icon, label, on) in [
-                (0, "circle-half", "Invert Colors", self.effects.invert),
+        let mut adjustment_button = None;
+        let adjusted = self.effects.has_adjustments();
+        let extra = |canvas: &mut Canvas, ui: &mut Ui| {
+            use ToolbarAction::*;
+            for (tag, icon, label, on, highlight) in [
                 (
-                    1,
+                    InvertColors,
+                    "circle-half",
+                    "Invert Colors",
+                    false,
+                    canvas.is_inverted(),
+                ),
+                (
+                    Effects,
                     "sliders-horizontal",
                     "Adjust (Image Effects)",
-                    self.panel == Some(Popover::Adjust) || self.effects.has_adjustments(),
+                    false,
+                    adjusted,
                 ),
-                (2, "sparkle", "Beautify", self.effects.beautify.is_some()),
-                (3, "user-circle-dashed", "Remove Background", false),
+                (Beautify, "sparkle", "Beautify", frame_options, framed),
                 (
-                    4,
-                    "shield-check",
-                    "Auto-Redact sensitive data",
-                    self.panel == Some(Popover::Redact),
+                    RemoveBackground,
+                    "user-circle-dashed",
+                    "Remove Background",
+                    false,
+                    false,
                 ),
             ] {
-                let tag = match n {
-                    0 => ToolbarAction::InvertColors,
-                    1 => ToolbarAction::Effects,
-                    2 => ToolbarAction::Beautify,
-                    3 => ToolbarAction::RemoveBackground,
-                    _ => ToolbarAction::AutoRedact,
-                };
                 if !tag.enabled(prefs) {
                     continue;
                 }
-                let response = winshot_canvas::strip_button(ui, theme, icon, &tr(label), on, None);
+                let tint = highlight.then_some(winshot_canvas::Color::rgb(255, 204, 51));
+                let response = winshot_canvas::strip_button(ui, &theme, icon, &tr(label), on, tint);
                 if response.clicked() {
-                    selected = Some(n);
+                    selected = Some(tag);
                 }
-                if n == 2 && response.secondary_clicked() {
-                    clear_frame = true;
+                if tag == Effects {
+                    adjustment_button = Some(response);
                 }
             }
-        });
-        if clear_frame {
-            self.effects.beautify = None;
-            self.panel = None;
+        };
+        let mut pick = false;
+        let response = if frame_options {
+            self.canvas.toolbar_with_options(ui, extra, 0., |ui| {
+                pick = self.appearance.controls(
+                    ui,
+                    prefs,
+                    &mut self.effects,
+                    &mut self.background,
+                    &mut self.swatches,
+                    self.is_window,
+                );
+            })
+        } else {
+            self.canvas.toolbar_with(ui, extra)
+        };
+        self.frame_options = self.canvas.custom_options_active();
+        if let Some(button) = adjustment_button
+            && crate::palette::adjustments(
+                &button,
+                theme,
+                &mut self.effects,
+                &mut self.effect_swatches,
+            )
+        {
+            self.appearance.adjustments_changed = true;
+        }
+        if pick && let Some(path) = image_dialog().pick_file() {
+            self.pick_frame_picture(path);
         }
         match selected {
-            Some(0) => self.effects.invert = !self.effects.invert,
-            Some(1) => self.toggle(Popover::Adjust),
-            Some(2) => {
-                if self.panel == Some(Popover::Frame) {
-                    self.panel = None;
-                } else {
-                    self.effects.beautify.get_or_insert_with(|| Beautify {
-                        is_window_snap: self.is_window,
-                        ..Default::default()
-                    });
-                    self.panel = Some(Popover::Frame);
-                }
+            Some(ToolbarAction::InvertColors) => self.canvas.invert_colors(),
+            Some(ToolbarAction::Beautify) => {
+                self.canvas.commit_text();
+                self.frame_options = true;
             }
-            Some(3) => self.remove_background(),
-            Some(4) => self.toggle(Popover::Redact),
+            Some(ToolbarAction::RemoveBackground) => self.removal_requested = true,
             _ => {}
         }
         response
-    }
-    fn toggle(&mut self, panel: Popover) {
-        self.panel = if self.panel == Some(panel) {
-            None
-        } else {
-            Some(panel)
-        };
-    }
-    pub fn outputs(
-        &mut self,
-        ui: &mut Ui,
-        overlay: bool,
-        moving: bool,
-        prefs: &Prefs,
-    ) -> Option<Edit> {
-        let mut action = None;
-        for (cmd, icon, text) in [
-            (Edit::Close, "xmark", "Cancel"),
-            (
-                Edit::Move,
-                "arrow.up.and.down.and.arrow.left.and.right",
-                "Move Selection",
-            ),
-            (Edit::Detach, "arrow.up.forward.app", "Open in Editor"),
-            (Edit::Output(Output::Copy), "doc.on.doc", "Copy"),
-            (
-                Edit::Output(Output::Save),
-                "square.and.arrow.down.fill",
-                "Save",
-            ),
-            (Edit::Share, "square.and.arrow.up", "Share"),
-            (
-                Edit::Output(Output::Upload),
-                "icloud.and.arrow.up",
-                "Upload",
-            ),
-            (Edit::Output(Output::Pin), "pin.fill", "Pin"),
-            (Edit::Ocr, "text.viewfinder", "OCR & QR"),
-            (Edit::Translate, "translate", "Translate"),
-            (Edit::Scroll, "scroll", "Scroll Capture"),
-            (Edit::Record, "video.fill", "Record screen"),
-        ] {
-            if !overlay
-                && matches!(
-                    cmd,
-                    Edit::Move | Edit::Detach | Edit::Close | Edit::Scroll | Edit::Record
-                )
-            {
-                continue;
-            }
-            let tag = match cmd {
-                Edit::Share => Some(ToolbarAction::Share),
-                Edit::Output(Output::Pin) => Some(ToolbarAction::Pin),
-                Edit::Output(Output::Upload) => Some(ToolbarAction::Upload),
-                Edit::Ocr => Some(ToolbarAction::Ocr),
-                Edit::Translate => Some(ToolbarAction::Translate),
-                Edit::Scroll => Some(ToolbarAction::ScrollCapture),
-                Edit::Record => Some(ToolbarAction::Record),
-                _ => None,
-            };
-            if tag.is_some_and(|tag| !tag.enabled(prefs)) {
-                continue;
-            }
-            let b = icon_button(ui, icon, text, cmd == Edit::Move && moving);
-            if b.clicked() {
-                action = Some(cmd);
-            }
-            if cmd == Edit::Output(Output::Save) {
-                b.context_menu(|ui| {
-                    for (label, cmd) in [
-                        ("Save As...", Edit::Output(Output::SaveAs)),
-                        ("Save Project...", Edit::Project),
-                        ("Save Project As...", Edit::ProjectAs),
-                    ] {
-                        if ui.button(tr(label)).clicked() {
-                            action = Some(cmd);
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        }
-        action
     }
 }

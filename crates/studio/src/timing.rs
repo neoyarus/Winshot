@@ -102,6 +102,9 @@ impl TimeMap {
     }
 
     pub fn index_at(&self, out: f64) -> usize {
+        if !out.is_finite() {
+            return 0;
+        }
         self.pieces
             .partition_point(|p| p.out_end <= out)
             .min(self.pieces.len().saturating_sub(1))
@@ -112,12 +115,21 @@ impl TimeMap {
         let Some(piece) = self.pieces.get(self.index_at(out)) else {
             return out;
         };
+        if !out.is_finite() {
+            return piece.src_start;
+        }
         piece.src_start
             + (out.clamp(piece.out_start, piece.out_end) - piece.out_start) * piece.factor
     }
 
     /// The first output time that shows `source`, or the next kept moment if it was cut.
     pub fn output(&self, source: f64) -> f64 {
+        let Some(first) = self.pieces.first() else {
+            return source;
+        };
+        if !source.is_finite() {
+            return first.out_start;
+        }
         for piece in &self.pieces {
             if source <= piece.src_start {
                 return piece.out_start;
@@ -195,6 +207,23 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(TimeMap::new(&p).duration(), 0.0);
-        assert_eq!(TimeMap::new(&p).source(0.0), 0.0);
+        assert_eq!(TimeMap::new(&p).source(2.5), 2.5);
+        assert_eq!(TimeMap::new(&p).output(2.5), 2.5);
+    }
+
+    #[test]
+    fn invalid_times_resolve_to_the_first_kept_frame() {
+        let mut p = project();
+        p.trim_start = 1.5;
+        p.cuts.push(Cut {
+            start_time: 4.,
+            end_time: 5.,
+            ..Default::default()
+        });
+        let map = TimeMap::new(&p);
+        for value in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            assert_eq!(map.source(value), 1.5);
+            assert_eq!(map.output(value), 0.);
+        }
     }
 }

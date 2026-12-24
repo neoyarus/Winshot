@@ -20,7 +20,9 @@ pub use barcode::{Barcode, detect_codes, web_url};
 pub use geometry::{Line, Rect, Word};
 pub use inference::{Model, model_available, remove_background};
 pub use pii::{PII_TYPES, pii_areas};
-pub use translate::{LANGUAGES, TranslationOverlay, translate, translation_overlays};
+pub use translate::{
+    LANGUAGES, TranslationOverlay, translate, translate_while, translation_overlays,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct Scan {
@@ -126,7 +128,7 @@ pub fn text_boxes(image: &RgbaImage, preferred: &[&str]) -> Result<Vec<[f32; 4]>
         .collect())
 }
 
-/// Preferred OCR language tags, then the Windows user's languages and English.
+/// Windows profile languages, additional application choices, then English.
 /// QR recognition is independent of the installed OCR language packs.
 pub fn scan_with_languages(image: &RgbaImage, preferred: &[&str]) -> Result<Scan> {
     check_image(image)?;
@@ -164,26 +166,33 @@ pub fn redact_with_options(
     enabled: Option<&[&str]>,
     preferred: &[&str],
 ) -> Result<Vec<Rect>> {
+    redact_with_options_scaled(image, mode, enabled, preferred, 1.)
+}
+
+/// Censor margins in the Windows editor are specified in DIPs. Return
+/// outward-rounded, clipped pixel rectangles for the canvas at its own scale.
+pub fn redact_with_options_scaled(
+    image: &RgbaImage,
+    mode: Redaction,
+    enabled: Option<&[&str]>,
+    preferred: &[&str],
+    scale: f64,
+) -> Result<Vec<Rect>> {
     check_image(image)?;
-    let (boxes, padding) = match mode {
+    let padding = redaction_padding(mode, scale);
+    let boxes = match mode {
         Redaction::Pii => {
             if enabled == Some(&[]) {
                 return Ok(Vec::new());
             }
-            (
-                pii_areas(&ocr::recognize(image, preferred, true)?, enabled),
-                2,
-            )
+            pii_areas(&ocr::recognize(image, preferred, true)?, enabled)
         }
-        Redaction::Text => (
-            ocr::recognize(image, preferred, false)?
-                .into_iter()
-                .map(|line| line.bounds)
-                .collect(),
-            2,
-        ),
-        Redaction::Faces => (faces::detect(image)?, 4),
-        Redaction::People => (faces::people(image)?, 4),
+        Redaction::Text => ocr::recognize(image, preferred, false)?
+            .into_iter()
+            .map(|line| line.bounds)
+            .collect(),
+        Redaction::Faces => faces::detect(image)?,
+        Redaction::People => faces::people(image)?,
     };
     Ok(boxes
         .into_iter()
@@ -192,9 +201,36 @@ pub fn redact_with_options(
         .collect())
 }
 
+fn redaction_padding(mode: Redaction, scale: f64) -> u32 {
+    let scale = if scale.is_finite() && scale > 0. {
+        scale
+    } else {
+        1.
+    };
+    let margin = match mode {
+        Redaction::Text | Redaction::Pii => 2.,
+        Redaction::Faces | Redaction::People => 4.,
+    };
+    (scale * margin).ceil() as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn censor_margins_follow_source_dpi_and_round_outward() {
+        assert_eq!(redaction_padding(Redaction::Text, 1.), 2);
+        assert_eq!(redaction_padding(Redaction::Pii, 1.25), 3);
+        assert_eq!(redaction_padding(Redaction::Faces, 1.5), 6);
+        assert_eq!(redaction_padding(Redaction::People, 2.), 8);
+        assert_eq!(redaction_padding(Redaction::People, f64::NAN), 4);
+        assert!(
+            redact_with_options_scaled(&RgbaImage::new(2, 2), Redaction::Pii, Some(&[]), &[], 2.)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn copy_prefers_ocr_and_falls_back_to_code_payloads() {

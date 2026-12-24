@@ -38,7 +38,6 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 . (Join-Path $PSScriptRoot "packaging\common.ps1")
 
-$models = "isnet-general-use.onnx", "ppocr_v5_mobile_det.onnx", "retinaface_mv2.onnx", "yolox_s.onnx", "yunet_n_dynamic.onnx"
 # What nuget.org serves for exactly these versions. crates\vision needs ONNX Runtime 1.24 or later.
 $onnxRuntime = @{
     Id = "microsoft.ml.onnxruntime.directml"; Version = "1.24.4"
@@ -146,7 +145,7 @@ function Copy-Ffmpeg([string]$Folder) {
 function Copy-VisualCRuntime {
     $folder = Split-Path -Parent (Find-VisualStudioFile "VC\Redist\MSVC\**\x64\Microsoft.VC*.CRT\vcruntime140.dll")
     # onnxruntime.dll needs all four, Winshot.exe the third.
-    foreach ($name in "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
+    foreach ($name in $VisualCRuntime) {
         Copy-New (Join-Path $folder $name) (Join-Path $publish $name)
     }
 }
@@ -231,9 +230,9 @@ $publish = Join-Path $OutDir "publish"
 New-EmptyFolder $publish
 $ffmpegVersion = $null
 if ($SyntheticPayload) {
-    $placeholders = @("Winshot.exe", "WinshotRust-Apply.exe", $ElevatedFileName, "onnxruntime.dll", "DirectML.dll",
-        "ffmpeg\ffmpeg.exe", "ffmpeg\ffprobe.exe") +
-        @($models | ForEach-Object { "Resources\Models\$_" })
+    $placeholders = @("Winshot.exe", "WinshotRust-Apply.exe", $ElevatedFileName, "onnxruntime.dll", "DirectML.dll") +
+        $VisualCRuntime + @($VisionModels | ForEach-Object { "Resources\Models\$_" })
+    if (-not $WithoutFfmpeg) { $placeholders += "ffmpeg\ffmpeg.exe", "ffmpeg\ffprobe.exe" }
     foreach ($name in $placeholders) {
         $path = Join-Path $publish $name
         New-Item -ItemType Directory -Force (Split-Path -Parent $path) | Out-Null
@@ -244,7 +243,7 @@ else {
     Copy-New $app (Join-Path $publish "Winshot.exe")
     Copy-New $applier (Join-Path $publish "WinshotRust-Apply.exe")
     Copy-New $elevated (Join-Path $publish $ElevatedFileName)
-    foreach ($model in $models) {
+    foreach ($model in $VisionModels) {
         Copy-New (Join-Path $RepositoryRoot "src\Winshot\Resources\Models\$model") (Join-Path $publish "Resources\Models\$model")
     }
     Expand-NuGetPackage $onnxRuntime @{
@@ -268,6 +267,8 @@ Copy-New (Join-Path $PSScriptRoot "packaging\THIRD-PARTY-NOTICES.txt") (Join-Pat
 
 Write-Step "Listing files for component updates"
 Invoke-Native $signer @("files", $publish, $Version)
+$inventory = Get-Content -LiteralPath (Join-Path $publish "winshot-rust-files.json") -Encoding UTF8 -Raw | ConvertFrom-Json
+Assert-PayloadComponents $inventory.files -WithoutFfmpeg:$WithoutFfmpeg
 if ($StageOnly) { Write-Step "Done: $publish"; return }
 
 Write-Step "Building the installer"

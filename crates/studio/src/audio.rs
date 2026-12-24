@@ -20,9 +20,28 @@ pub struct Track {
 }
 
 impl Track {
+    #[cfg(all(test, windows))]
+    pub fn silent_fixture(seconds: usize) -> Self {
+        let file = Temp::new("silent.pcm").unwrap();
+        let handle = std::fs::File::create_new(&file.0).unwrap();
+        handle.set_len((seconds * RATE * 4) as u64).unwrap();
+        drop(handle);
+        let handle = std::fs::File::open(&file.0).unwrap();
+        // SAFETY: a private fixture, never written while mapped.
+        let samples = unsafe { memmap2::Mmap::map(&handle).unwrap() };
+        Self {
+            samples,
+            _file: file,
+        }
+    }
+
     pub fn load(media: &Media, cancel: &AtomicBool) -> Result<Self> {
+        Self::decode(media, None, cancel)
+    }
+
+    pub fn decode(media: &Media, track: Option<usize>, cancel: &AtomicBool) -> Result<Self> {
         let file = Temp::new("sound.pcm")?;
-        media.extract_audio(&file.0, cancel)?;
+        media.extract_audio(&file.0, track, cancel)?;
         let handle = std::fs::File::open(&file.0)?;
         anyhow::ensure!(
             handle.metadata()?.len() > 0,
@@ -58,14 +77,23 @@ impl Track {
         [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
     }
 
-    /// Writes a 16 kHz mono copy, which is what speech recognizers are made for.
-    pub fn write_speech(&self, path: &Path) -> Result<()> {
+    /// Write one bounded 16 kHz mono chunk for the Windows recognizer.
+    pub fn write_speech(
+        &self,
+        path: &Path,
+        start: usize,
+        length: usize,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
         const STEP: usize = RATE / 16_000;
-        let frames = self.len() / STEP;
+        let frames = self.len().saturating_sub(start).min(length).div_ceil(STEP);
         wav_at_rate(path, frames, 1, 16_000, |sink| {
             for i in 0..frames {
+                if i % 16_000 == 0 {
+                    crate::media::check(cancel)?;
+                }
                 let sum: f32 = (0..STEP)
-                    .map(|k| self.frame(i * STEP + k))
+                    .map(|k| self.frame(start + i * STEP + k))
                     .map(|s| s[0] + s[1])
                     .sum();
                 sink.write_all(&((sum / (2 * STEP) as f32 * 32_767.0) as i16).to_le_bytes())?;

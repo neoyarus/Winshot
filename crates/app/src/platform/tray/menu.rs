@@ -21,6 +21,7 @@ use crate::{
 pub enum Kind {
     Command(Request),
     Submenu(Vec<Item>),
+    Recent,
     /// Plain text that can't be chosen.
     Label,
     Separator,
@@ -122,7 +123,7 @@ pub fn items(state: &MenuState) -> Vec<Item> {
     menu.push(Item::new(
         tr("Recent Captures"),
         "clock.arrow.circlepath",
-        Kind::Submenu(recent(state, command(Action::ClearHistory))),
+        Kind::Recent,
     ));
     menu.push(command(Action::History));
     menu.push(Item::separator());
@@ -156,21 +157,6 @@ pub fn items(state: &MenuState) -> Vec<Item> {
     menu
 }
 
-fn recent(state: &MenuState, mut clear: Item) -> Vec<Item> {
-    if state.recent.is_empty() {
-        return vec![Item::new(tr("No recent captures"), "", Kind::Label)];
-    }
-    let mut items: Vec<Item> = state
-        .recent
-        .iter()
-        .map(|(id, label)| Item::new(label.clone(), "", Kind::Command(Request::Edit(id.clone()))))
-        .collect();
-    clear.shortcut.clear();
-    items.push(Item::separator());
-    items.push(clear);
-    items
-}
-
 /// A menu's text: `&` would underline a letter, and a tab starts the shortcut.
 fn text(item: &Item) -> String {
     let mut text = item
@@ -189,6 +175,9 @@ struct Popup {
     commands: Vec<Request>,
     /// Menus don't own their images.
     images: Vec<icon::Bitmap>,
+    recent: HMENU,
+    size: u32,
+    color: [u8; 4],
 }
 
 impl Popup {
@@ -197,6 +186,9 @@ impl Popup {
             menu: unsafe { CreatePopupMenu() },
             commands: vec![],
             images: vec![],
+            recent: null_mut(),
+            size,
+            color,
         };
         popup.fill(popup.menu, items, size, color);
         popup
@@ -215,9 +207,14 @@ impl Popup {
                         let id = self.commands.len();
                         AppendMenuW(menu, MF_STRING | checked, id, text.as_ptr())
                     }
-                    Kind::Submenu(children) => {
+                    Kind::Submenu(_) | Kind::Recent => {
                         let submenu = CreatePopupMenu();
-                        self.fill(submenu, children, size, color);
+                        if let Kind::Submenu(children) = &item.kind {
+                            self.fill(submenu, children, size, color);
+                        } else {
+                            self.recent = submenu;
+                            AppendMenuW(submenu, MF_STRING | MF_GRAYED, 0, wide("…").as_ptr());
+                        }
                         let added = AppendMenuW(menu, MF_POPUP, submenu as usize, text.as_ptr());
                         if added == 0 {
                             DestroyMenu(submenu);
@@ -230,15 +227,76 @@ impl Popup {
                 && !item.symbol.is_empty()
                 && let Some(image) = icon::menu(item.symbol, size, color)
             {
-                unsafe {
-                    let mut info: MENUITEMINFOW = std::mem::zeroed();
-                    info.cbSize = size_of::<MENUITEMINFOW>() as u32;
-                    info.fMask = MIIM_BITMAP;
-                    info.hbmpItem = image.0;
-                    SetMenuItemInfoW(menu, GetMenuItemCount(menu) as u32 - 1, 1, &info);
-                }
+                self.last_image(menu, image);
+            }
+        }
+    }
+
+    fn last_image(&mut self, menu: HMENU, image: icon::Bitmap) {
+        unsafe {
+            let count = GetMenuItemCount(menu);
+            if count <= 0 {
+                return;
+            }
+            let info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP,
+                hbmpItem: image.0,
+                ..Default::default()
+            };
+            if SetMenuItemInfoW(menu, count as u32 - 1, 1, &info) != 0 {
                 self.images.push(image);
             }
+        }
+    }
+
+    fn initialize_recent(
+        &mut self,
+        menu: HMENU,
+        store: Option<&winshot_storage::History>,
+        by_edit: bool,
+    ) {
+        if menu.is_null() || menu != self.recent {
+            return;
+        }
+        self.recent = null_mut();
+        unsafe {
+            DeleteMenu(menu, 0, MF_BYPOSITION);
+        }
+        let mut any = false;
+        if let Some(store) = store
+            && let Ok(entries) = store.menu_previews(by_edit)
+        {
+            for (entry, pixels) in entries {
+                let title = format!(
+                    "{} × {}  ·  {}",
+                    entry.width,
+                    entry.height,
+                    crate::gallery::time_ago(&entry)
+                );
+                let command = Request::CopyHistory(entry.id);
+                let label = wide(text(&Item::new(title, "", Kind::Label)));
+                let id = self.commands.len() + 1;
+                if unsafe { AppendMenuW(menu, MF_STRING, id, label.as_ptr()) } == 0 {
+                    continue;
+                }
+                self.commands.push(command);
+                any = true;
+                if let Some(image) = pixels.as_ref().and_then(|p| icon::preview(p, self.size)) {
+                    self.last_image(menu, image);
+                }
+            }
+        }
+        if any {
+            let clear = Item::new(
+                tr("Clear History"),
+                "",
+                Kind::Command(Request::Action(Action::ClearHistory)),
+            );
+            self.fill(menu, &[Item::separator(), clear], self.size, self.color);
+        } else {
+            let empty = Item::new(tr("No recent captures"), "", Kind::Label);
+            self.fill(menu, &[empty], self.size, self.color);
         }
     }
 
@@ -264,18 +322,45 @@ struct Keys {
 
 thread_local! {
     static KEYS: RefCell<Option<Keys>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<ActiveMenu>> = const { RefCell::new(None) };
+}
+
+struct ActiveMenu {
+    popup: Popup,
+    history: Option<winshot_storage::History>,
+    by_edit: bool,
+}
+
+/// Called on WM_INITMENUPOPUP, inside the native modal menu loop.
+pub(super) fn initialize(menu: HMENU) {
+    ACTIVE.with(|slot| {
+        if let Ok(mut active) = slot.try_borrow_mut()
+            && let Some(active) = active.as_mut()
+        {
+            active
+                .popup
+                .initialize_recent(menu, active.history.as_ref(), active.by_edit);
+        }
+    });
 }
 
 /// Shows the menu above `anchor` and waits for a choice. Messages of the thread's windows are still
 /// dispatched in the meantime.
-pub fn show(owner: HWND, items: &[Item], anchor: POINT) -> Option<Request> {
+pub fn show(owner: HWND, state: &MenuState, anchor: POINT) -> Option<Request> {
+    let items = items(state);
     icon::allow_dark_menus(owner);
     let color = if icon::apps_dark() {
         [0xF2, 0xF2, 0xF2, 255]
     } else {
         [0x1A, 0x1A, 0x1A, 255]
     };
-    let popup = Popup::new(items, icon::small_size(Some(anchor)), color);
+    let popup = Popup::new(&items, icon::small_size(Some(anchor)), color);
+    let root = popup.menu;
+    ACTIVE.set(Some(ActiveMenu {
+        popup,
+        history: state.history.clone(),
+        by_edit: state.prefs.by_edit(),
+    }));
     let keys = items
         .iter()
         .filter_map(|item| match &item.kind {
@@ -299,7 +384,7 @@ pub fn show(owner: HWND, items: &[Item], anchor: POINT) -> Option<Request> {
         // Otherwise a click elsewhere doesn't close the menu.
         SetForegroundWindow(owner);
         let command = TrackPopupMenuEx(
-            popup.menu,
+            root,
             TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
             anchor.x,
             anchor.y,
@@ -313,7 +398,7 @@ pub fn show(owner: HWND, items: &[Item], anchor: POINT) -> Option<Request> {
         command
     };
     let pressed = KEYS.take().and_then(|keys| keys.pressed);
-    popup.request(command as u32).or(pressed)
+    ACTIVE.take()?.popup.request(command as u32).or(pressed)
 }
 
 /// Sees only messages of the open menu, as this thread has no other window that takes keys.
@@ -367,7 +452,7 @@ mod tests {
         MenuState {
             prefs: Prefs::default(),
             recording: false,
-            recent: vec![],
+            history: None,
             suspended: false,
         }
     }
@@ -419,7 +504,7 @@ mod tests {
             ]
         );
         assert!(matches!(items[6].kind, Kind::Submenu(_)));
-        assert!(matches!(items[12].kind, Kind::Submenu(_)));
+        assert_eq!(items[12].kind, Kind::Recent);
         for index in [7, 11, 14, 20, 23] {
             assert_eq!(items[index].kind, Kind::Separator);
         }
@@ -432,8 +517,14 @@ mod tests {
     fn shortcuts_and_delay_follow_the_settings() {
         let mut state = state();
         let menu = items(&state);
-        assert_eq!(find(&menu, Action::Area).shortcut, "Ctrl+Shift+X");
-        assert_eq!(find(&menu, Action::Screen).shortcut, "Ctrl+Shift+F");
+        assert_eq!(
+            find(&menu, Action::Area).shortcut,
+            Action::Area.defaults()[0].label()
+        );
+        assert_eq!(
+            find(&menu, Action::Screen).shortcut,
+            Action::Screen.defaults()[0].label()
+        );
         assert_eq!(find(&menu, Action::Scroll).shortcut, "");
         assert_eq!(find(&menu, Action::Clipboard).shortcut, "Ctrl+V");
         assert_eq!(find(&menu, Action::OpenImage).shortcut, "Ctrl+O");
@@ -460,42 +551,57 @@ mod tests {
     }
 
     #[test]
-    fn recent_captures() {
-        let mut state = state();
-        let children = |state: &MenuState| match items(state).swap_remove(12).kind {
-            Kind::Submenu(children) => children,
-            _ => panic!(),
-        };
-        let empty = children(&state);
-        assert_eq!((empty.len(), &empty[0].kind), (1, &Kind::Label));
-
-        state.recent = vec![("id-1".into(), "1 × 2\tR&D\n".into())];
-        let filled = children(&state);
-        assert_eq!(filled[0].kind, Kind::Command(Request::Edit("id-1".into())));
-        assert_eq!(text(&filled[0]), "1 × 2 R&&D ");
-        assert_eq!(filled[1].kind, Kind::Separator);
-        assert_eq!(filled[2].kind, Kind::Command(Run(Action::ClearHistory)));
+    fn history_is_empty_and_labels_escape_accelerators() {
+        let mut popup = Popup::new(&items(&state()), 16, [255; 4]);
+        let recent = popup.recent;
+        popup.initialize_recent(recent, None, true);
+        unsafe {
+            assert_eq!(GetMenuItemCount(recent), 1);
+            assert_ne!(GetMenuState(recent, 0, MF_BYPOSITION) & MF_GRAYED, 0);
+        }
+        assert_eq!(
+            text(&Item::new("1 × 2\tR&D\n".into(), "", Kind::Label)),
+            "1 × 2 R&&D "
+        );
     }
 
     #[test]
-    fn native_menu_commands() {
-        let mut state = state();
-        state.recent = vec![("one".into(), "1".into()), ("two".into(), "2".into())];
-        let popup = Popup::new(&items(&state), 20, [255; 4]);
+    fn native_menu_commands_and_lazy_history_previews() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history = winshot_storage::History::open(tmp.path()).unwrap();
+        let mut popup = Popup::new(&items(&state()), 20, [255; 4]);
+        let initial = popup.images.len();
         unsafe {
             assert_eq!(GetMenuItemCount(popup.menu), 25);
             let recent = GetSubMenu(popup.menu, 12);
-            assert_eq!(GetMenuItemCount(recent), 4);
+            assert_eq!(GetMenuItemCount(recent), 1);
+            let project = winshot_storage::Project::new(image::RgbaImage::new(56, 40));
+            for _ in 0..12 {
+                history.save(&project, None, 50, true).unwrap();
+            }
+            let expected = history.list(true).unwrap();
+            popup.initialize_recent(GetSubMenu(popup.menu, 6), Some(&history), true);
+            assert_eq!(GetMenuItemCount(recent), 1);
+            for _ in 0..2 {
+                popup.initialize_recent(recent, Some(&history), true);
+            }
+            assert_eq!(GetMenuItemCount(recent), 14);
             let request = |menu, index| popup.request(GetMenuItemID(menu, index));
             assert_eq!(request(popup.menu, 0), Some(Run(Action::Area)));
             assert_eq!(request(popup.menu, 24), Some(Run(Action::Quit)));
-            assert_eq!(request(recent, 1), Some(Request::Edit("two".into())));
-            assert_eq!(request(recent, 3), Some(Run(Action::ClearHistory)));
+            for (i, entry) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    request(recent, i as i32),
+                    Some(Request::CopyHistory(entry.id))
+                );
+            }
+            assert_eq!(request(recent, 13), Some(Run(Action::ClearHistory)));
             let delay = GetSubMenu(popup.menu, 6);
             assert_eq!(request(delay, 1), Some(Request::Delay(3)));
         }
         assert_eq!(popup.request(0), None);
         assert_eq!(popup.request(1000), None);
-        assert!(popup.images.len() >= 18);
+        assert!(initial >= 18);
+        assert_eq!(popup.images.len(), initial + 12);
     }
 }

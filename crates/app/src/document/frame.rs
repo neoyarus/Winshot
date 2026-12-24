@@ -4,6 +4,7 @@ use egui::{Color32, Painter, emath::RectTransform, pos2, vec2};
 #[derive(PartialEq)]
 struct PreviewKey {
     source: usize,
+    backdrop_source: Option<winshot_canvas::Picture>,
     size: (u32, u32),
     background: Option<usize>,
     frame: Beautify,
@@ -26,9 +27,13 @@ impl Preview {
         background: Option<&RgbaImage>,
     ) -> Result<Self> {
         let [r, g, b, _] = style::CANVAS.to_array();
-        let layers =
+        let layers = if let Some(base) = &key.backdrop_source {
             key.frame
-                .preview_layers(source, background, key.scale, key.limit, [r, g, b])?;
+                .preview_with_source(base.image(), background, key.scale, [r, g, b])?
+        } else {
+            key.frame
+                .preview_layers(source, background, key.scale, key.limit, [r, g, b])?
+        };
         let corners = layers
             .corners
             .into_iter()
@@ -108,30 +113,89 @@ impl Preview {
 }
 
 impl Document {
-    /// Only the live canvas paints the source. Colors, annotations and zoom
-    /// can change without rerendering the background or blurring shadows.
+    /// The capture selection is the source, excluding any added padding.
+    /// This reverses paint_backdrop's mapping, including the window title.
+    pub fn frame_rect(&self, inner: Rect) -> Rect {
+        let Some(frame) = &self.effects.beautify else {
+            return inner;
+        };
+        let (w, h) = self.source_pixels().dimensions();
+        let (fw, fh) = self.size();
+        let (x, y) = frame.content_origin(self.canvas.scale() as f32);
+        let k = inner.size() / vec2(w as f32, h as f32);
+        Rect::from_min_size(
+            inner.min - vec2(x as f32, y as f32) * k,
+            vec2(fw as f32, fh as f32) * k,
+        )
+    }
+
+    /// Annotations always stay live. At full resolution a fractional inset
+    /// requires filtering the source and backdrop together at the frame edge.
     pub fn show(&mut self, ui: &mut Ui, outer: Rect, interactive: bool) -> Result<egui::Response> {
+        self.show_view(ui, outer, interactive, None)
+    }
+    pub fn show_view(
+        &mut self,
+        ui: &mut Ui,
+        outer: Rect,
+        interactive: bool,
+        view: Option<Rect>,
+    ) -> Result<egui::Response> {
+        let was_custom = self.canvas.custom_options_active();
+        let response = self.paint_view(ui, outer, interactive, view)?;
+        if was_custom && !self.canvas.custom_options_active() {
+            self.frame_options = false;
+        }
+        Ok(response)
+    }
+
+    fn paint_view(
+        &mut self,
+        ui: &mut Ui,
+        outer: Rect,
+        interactive: bool,
+        view: Option<Rect>,
+    ) -> Result<egui::Response> {
         self.adjust()?;
         self.canvas.config.interactive = interactive && self.pending.is_none();
+        let paint = |ui: &mut Ui, canvas: &mut winshot_canvas::Canvas, inner: Rect| {
+            let Some(zoomed) = view else {
+                return canvas.show(ui, inner);
+            };
+            let clip = ui.clip_rect();
+            ui.set_clip_rect(clip.intersect(inner));
+            let response = canvas.show(ui, zoomed);
+            ui.set_clip_rect(clip);
+            response
+        };
         let Some(frame) = &self.effects.beautify else {
-            return Ok(self.canvas.show(ui, outer));
+            return Ok(paint(ui, &mut self.canvas, outer));
         };
         let source = self.source_pixels();
         let background = self.background.as_deref();
+        let scale = self.canvas.scale() as f32;
+        let limit = ui.input(|i| i.max_texture_side.min(1600)) as u32;
+        let (w, h) = frame.dimensions(source.dimensions(), scale);
+        let filtered = view.is_none() && frame.fractional_origin(scale) && w.max(h) <= limit;
         let key = PreviewKey {
             source: source.as_ptr() as usize,
+            backdrop_source: filtered.then(|| self.canvas.shown_base().clone()),
             size: source.dimensions(),
             background: background.map(|pixels| pixels.as_ptr() as usize),
             frame: frame.clone(),
-            scale: self.canvas.scale() as f32,
-            limit: ui.input(|i| i.max_texture_side.min(1600)) as u32,
+            scale,
+            limit,
         };
         if self.preview.as_ref().is_none_or(|p| p.key != key) {
             self.preview = Some(Preview::new(ui.ctx(), key, source, background)?);
         }
         let preview = self.preview.as_ref().unwrap();
         let inner = preview.paint_backdrop(ui.painter(), outer);
-        let response = self.canvas.show(ui, inner);
+        let response = if filtered {
+            self.canvas.show_with_backdrop(ui, inner)
+        } else {
+            paint(ui, &mut self.canvas, inner)
+        };
         preview.paint_corners(ui.painter(), inner);
         Ok(response)
     }
@@ -228,6 +292,43 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_preview_keeps_annotations_live_and_refreshes_on_adjustments() -> Result<()> {
+        use winshot_canvas::{Annotation, Color, Tool, pt};
+        let ctx = Context::default();
+        let mut doc = document((93, 65), 1.5);
+        doc.effects.beautify = Some(Beautify {
+            mode: BeautifyMode::Rounded,
+            padding: 11.,
+            shadow_radius: 0.,
+            ..Default::default()
+        });
+        let (w, h) = doc.size();
+        let mut renderer = Raster::default();
+        let mut next = |doc: &mut Document| -> Result<_> {
+            let (output, _) = paint(&ctx, doc, [w, h]);
+            let image = renderer.frame(&ctx, output, [w, h], true)?.unwrap();
+            Ok((doc.preview.as_ref().unwrap().backdrop.id(), image))
+        };
+        let (id, plain) = next(&mut doc)?;
+        doc.canvas.add(Annotation::new(
+            Tool::FilledRectangle,
+            pt(20., 10.),
+            pt(48., 34.),
+            Color::RED,
+            2.,
+        ));
+        let (with_mark, marked) = next(&mut doc)?;
+        assert_eq!(with_mark, id);
+        assert_ne!(plain[(66, 46)], marked[(66, 46)]);
+        doc.effects.invert = false;
+        let (new_id, changed) = next(&mut doc)?;
+        assert_ne!(new_id, id);
+        assert_eq!(changed[(66, 46)], marked[(66, 46)]);
+        assert_ne!(changed[(90, 40)], marked[(90, 40)]);
         Ok(())
     }
 

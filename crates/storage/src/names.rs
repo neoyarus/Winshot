@@ -32,6 +32,26 @@ impl Default for NameContext<'_> {
 }
 
 impl NameContext<'_> {
+    /// The fixed example shown while editing filename templates in Settings.
+    pub fn preview(recording: bool) -> Self {
+        use chrono::TimeZone;
+        Self {
+            app: "Safari",
+            window: if recording { "" } else { "Example Window" },
+            index: Some(1),
+            date: Local
+                .with_ymd_and_hms(2026, 4, 17, 14, 22, 5)
+                .earliest()
+                .unwrap_or_else(Local::now),
+            no_app_template: "",
+            fallback: if recording {
+                DEFAULT_RECORDING_TEMPLATE
+            } else {
+                DEFAULT_TEMPLATE
+            },
+        }
+    }
+
     fn app_name(&self) -> &str {
         let name = self.app.trim();
         if name.eq_ignore_ascii_case("winshot") {
@@ -172,6 +192,19 @@ fn fit(value: &str, max: usize) -> &str {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn settings_preview_uses_the_original_example_for_both_output_types() {
+        let screenshot = NameContext::preview(false);
+        let recording = NameContext::preview(true);
+        assert_eq!(screenshot.filename(""), "Screenshot 2026-04-17 at 14-22-05");
+        assert_eq!(recording.filename(""), "Recording 2026-04-17 at 14-22-05");
+        assert_eq!(
+            screenshot.filename("{app} {index} {window}"),
+            "Safari 1 Example Window"
+        );
+        assert_eq!(recording.filename("{app} {index} {window}"), "Safari 1");
+    }
 
     #[test]
     fn tokens_are_expanded_once() {

@@ -1,7 +1,7 @@
 use crate::{NameContext, files};
 use anyhow::{Context, Result, anyhow, ensure};
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
-use image::codecs::jpeg::JpegEncoder;
+use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -89,9 +89,9 @@ impl Format {
             };
             *cached.get_or_init(|| {
                 let probe = RgbaImage::from_pixel(256, 256, image::Rgba([255; 4]));
-                crate::wic::encode(&probe, self, 85, None)
+                crate::wic::encode(&probe, self, 85, None, 96.)
                     .and_then(|data| crate::wic::decode(&data))
-                    .is_ok_and(|image| image.dimensions() == probe.dimensions())
+                    .is_ok_and(|(image, _)| image.dimensions() == probe.dimensions())
             })
         }
         #[cfg(not(windows))]
@@ -109,6 +109,8 @@ pub struct Export {
     pub quality: u8,
     /// Divide dimensions by this factor for a 1x export. Use 1 to keep all pixels.
     pub scale: f32,
+    /// Physical pixels per DIP of the original capture, independent of resizing.
+    pub source_scale: f32,
     pub embed_srgb: bool,
 }
 
@@ -118,7 +120,19 @@ impl Default for Export {
             format: Format::Png,
             quality: 85,
             scale: 1.0,
+            source_scale: 1.0,
             embed_srgb: true,
+        }
+    }
+}
+
+impl Export {
+    fn output_scale(self) -> f32 {
+        if (self.scale > 1. && self.scale.is_finite()) || !(0.25..=8.).contains(&self.source_scale)
+        {
+            1.
+        } else {
+            self.source_scale
         }
     }
 }
@@ -134,13 +148,70 @@ pub(crate) fn check_dimensions(width: u32, height: u32) -> Result<()> {
 
 /// Decode an image by signature, applying EXIF orientation to imported images.
 pub fn load_image(path: impl AsRef<Path>) -> Result<RgbaImage> {
+    load_image_with_scale(path).map(|(image, _)| image)
+}
+
+/// Keep physical size on mixed-DPI displays when reopening a saved screenshot.
+pub fn load_image_with_scale(path: impl AsRef<Path>) -> Result<(RgbaImage, f32)> {
     let data = files::read_file(path.as_ref(), MAX_PIXELS * 4)?;
+    decode_image_with_scale(&data)
+}
+
+/// The same decoder is used for file imports and encoded clipboard data.
+pub fn decode_image_with_scale(data: &[u8]) -> Result<(RgbaImage, f32)> {
+    ensure!(
+        data.len() as u64 <= MAX_PIXELS * 4,
+        "Encoded image is too large."
+    );
     #[cfg(windows)]
     // ISO-BMFF (HEIC/AVIF) and JPEG XR (.jxr or .wdp) use Windows codecs.
     if data.get(4..8) == Some(b"ftyp") || data.starts_with(b"II\xbc\x01") {
-        return crate::wic::decode(&data).context("Install the Windows image codec for this file.");
+        return crate::wic::decode(data).context("Install the Windows image codec for this file.");
     }
-    decode(&data, true)
+    Ok((decode(data, true)?, encoded_scale(data).unwrap_or(1.)))
+}
+
+pub(crate) fn dpi_scale(dpi: f64) -> Option<f32> {
+    let scale = dpi / 96.;
+    (0.25..=8.)
+        .contains(&scale)
+        .then(|| ((scale * 1000.).round() / 1000.) as f32)
+}
+
+/// PNG pHYs and JPEG JFIF densities. Walk only metadata before the image data.
+fn encoded_scale(data: &[u8]) -> Option<f32> {
+    if let Some(mut rest) = data.strip_prefix(b"\x89PNG\r\n\x1a\n") {
+        while rest.len() >= 12 {
+            let len = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
+            let (chunk, tail) = rest.split_at_checked(len.checked_add(12)?)?;
+            match &chunk[4..8] {
+                b"pHYs" if len == 9 && chunk[16] == 1 => {
+                    let x = u32::from_be_bytes(chunk[8..12].try_into().ok()?);
+                    return dpi_scale(f64::from(x) * 0.0254);
+                }
+                b"IDAT" | b"IEND" => break,
+                _ => rest = tail,
+            }
+        }
+    } else if let Some(mut rest) = data.strip_prefix(b"\xff\xd8") {
+        while let [0xff, marker, a, b, ..] = rest {
+            if !matches!(marker, 0xe0..=0xef | 0xfe) {
+                break;
+            }
+            let len = usize::from(u16::from_be_bytes([*a, *b]));
+            let (chunk, tail) = rest[2..].split_at_checked(len)?;
+            if *marker == 0xe0 && chunk.get(2..7) == Some(b"JFIF\0") {
+                let x = f64::from(u16::from_be_bytes(chunk.get(10..12)?.try_into().ok()?));
+                return match chunk[9] {
+                    1 => dpi_scale(x),
+                    2 => dpi_scale(x * 2.54),
+                    _ => None,
+                };
+            }
+            rest = tail;
+        }
+    }
+    None
 }
 
 fn decode(bytes: &[u8], orient: bool) -> Result<RgbaImage> {
@@ -183,7 +254,6 @@ pub(crate) fn decode_png_bounded(bytes: &[u8], max_pixels: u64) -> Result<(RgbaI
     );
     let mut rest = &bytes[8..];
     let mut has_data = false;
-    let mut scale = 1.;
     loop {
         ensure!(rest.len() >= 12, "Unterminated PNG.");
         let len = number(rest) as usize;
@@ -191,14 +261,6 @@ pub(crate) fn decode_png_bounded(bytes: &[u8], max_pixels: u64) -> Result<(RgbaI
         match &rest[4..8] {
             b"acTL" => anyhow::bail!("Animated PNGs are not supported in projects."),
             b"IDAT" => has_data = true,
-            b"pHYs" if len == 9 && rest[16] == 1 => {
-                let x = number(&rest[8..]);
-                let y = number(&rest[12..]);
-                let factor = x as f32 * 0.0254 / 96.;
-                if x == y && (0.25..=8.).contains(&factor) {
-                    scale = (factor * 1000.).round() / 1000.;
-                }
-            }
             b"IEND" => {
                 ensure!(
                     has_data && len == 0 && rest.len() == 12,
@@ -212,7 +274,7 @@ pub(crate) fn decode_png_bounded(bytes: &[u8], max_pixels: u64) -> Result<(RgbaI
     }
     let image = decode(bytes, false)?;
     ensure!(image.dimensions() == (w, h), "Inconsistent PNG dimensions.");
-    Ok((image, scale))
+    Ok((image, encoded_scale(bytes).unwrap_or(1.)))
 }
 
 pub(crate) fn encode_png(image: &RgbaImage, scale: f32, profile: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -291,10 +353,13 @@ fn encode(image: &RgbaImage, options: Export) -> Result<Vec<u8>> {
     let quality = options.quality.clamp(10, 100);
     let (width, height) = image.dimensions();
     match options.format {
-        Format::Png => encode_png(image, 1., profile),
+        Format::Png => encode_png(image, options.output_scale(), profile),
         Format::Jpeg => {
             let mut data = Vec::new();
             let mut encoder = JpegEncoder::new_with_quality(&mut data, quality);
+            encoder.set_pixel_density(PixelDensity::dpi(
+                (options.output_scale() * 96.).round() as u16
+            ));
             if let Some(icc) = profile {
                 encoder.set_icc_profile(icc.to_vec())?;
             }
@@ -323,8 +388,14 @@ fn encode(image: &RgbaImage, options: Export) -> Result<Vec<u8>> {
         }
         Format::Heic | Format::Avif => {
             #[cfg(windows)]
-            return crate::wic::encode(image, options.format, quality, profile)
-                .context("The requested Windows image codec is unavailable.");
+            return crate::wic::encode(
+                image,
+                options.format,
+                quality,
+                profile,
+                96. * f64::from(options.output_scale()),
+            )
+            .context("The requested Windows image codec is unavailable.");
             #[cfg(not(windows))]
             anyhow::bail!("This format requires Windows image codecs.");
         }
@@ -471,8 +542,9 @@ pub fn clipboard_formats(
     field(12, 1 | (32 << 16));
     field(16, 3); // BI_BITFIELDS
     field(20, u32::try_from(pixels.len())?);
-    field(24, 3780); // 96 dpi, in pixels per meter
-    field(28, 3780);
+    let density = (options.output_scale() * 96. / 0.0254).round() as u32;
+    field(24, density);
+    field(28, density);
     field(40, 0x00ff_0000);
     field(44, 0x0000_ff00);
     field(48, 0x0000_00ff);

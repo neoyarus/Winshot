@@ -22,10 +22,10 @@ use winit::event_loop::{EventLoop, EventLoopProxy};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
-use winshot_resources::{select_language, tr};
+use winshot_resources::select_language;
 use winshot_storage::History;
 use winshot_upload::{FileSecretStore, Uploader};
 
@@ -45,6 +45,7 @@ pub enum Role {
     Pin,
     Preview,
     Progress,
+    UploadToast,
     Result,
     Update,
     Notice,
@@ -114,6 +115,20 @@ pub trait View {
     fn can_quit(&self) -> bool {
         true
     }
+    fn pending_writes(&self) -> bool {
+        false
+    }
+    fn poll_write(&mut self, _host: &mut Host) -> Result<Flow> {
+        Ok(Flow::Keep)
+    }
+    fn accepts_drop(&mut self, _path: &Path) -> bool {
+        true
+    }
+    fn needs_shutdown_wait(&self) -> bool {
+        !self.can_quit()
+    }
+    fn restored_after_capture(&mut self) {}
+    fn preferences_changed(&mut self, _prefs: &Prefs) {}
     fn edits(&self, _file: Option<&Path>, _history: Option<&str>) -> bool {
         false
     }
@@ -161,6 +176,8 @@ pub struct Host {
     pub stop_requested: bool,
     pub update_busy: bool,
     pub pending_update: Option<winshot_update::PreparedUpdate>,
+    pub(crate) restart_requested: bool,
+    pub(crate) settings_session: crate::settings::Session,
     pub current_hwnd: HWND,
     pub isolated: bool,
     tray: Option<Tray>,
@@ -171,8 +188,9 @@ pub struct Host {
     next_id: u64,
     jobs: usize,
     quitting: bool,
+    quit_after_writes: bool,
     armed: bool,
-    last_check: SystemTime,
+    pub(crate) update_schedule: crate::operations::Schedule,
 }
 
 impl Host {
@@ -190,12 +208,7 @@ impl Host {
         let uploader = Uploader::new(Arc::new(FileSecretStore::new(
             paths.settings.with_file_name("credentials.json"),
         )));
-        let last_check = UNIX_EPOCH
-            .checked_add(Duration::from_secs(
-                prefs.get("rustUpdateCheckTime").unwrap_or_default(),
-            ))
-            .unwrap_or(UNIX_EPOCH);
-        Ok(Self {
+        let mut host = Self {
             admin: administrator::Admin::new(&prefs, isolated),
             paths,
             saved,
@@ -209,6 +222,8 @@ impl Host {
             stop_requested: false,
             update_busy: false,
             pending_update: None,
+            restart_requested: false,
+            settings_session: Default::default(),
             current_hwnd: std::ptr::null_mut(),
             tray: None,
             bus,
@@ -218,27 +233,30 @@ impl Host {
             next_id: 1,
             jobs: 0,
             quitting: false,
+            quit_after_writes: false,
             armed: false,
             save_at: None,
-            last_check,
-        })
+            update_schedule: Default::default(),
+        };
+        // A changed retention setting can also arrive from a backup or an
+        // older build. Enforce it before the next capture, in queue order.
+        let limit = host.prefs.limit();
+        let by_edit = host.prefs.by_edit();
+        if limit != usize::MAX
+            && host
+                .history
+                .list(by_edit)
+                .is_ok_and(|rows| rows.len() > limit)
+        {
+            host.prune_history(limit, by_edit);
+        }
+        Ok(host)
     }
     fn menu(&self) -> MenuState {
-        let recent = self
-            .history
-            .list(self.prefs.by_edit())
-            .unwrap_or_default()
-            .into_iter()
-            .take(10)
-            .map(|e| {
-                let text = format!("{} × {}    {}", e.width, e.height, e.time_ago());
-                (e.id, text)
-            })
-            .collect();
         MenuState {
             prefs: self.prefs.clone(),
             recording: self.has(Role::Recording),
-            recent,
+            history: Some(self.history.clone()),
             suspended: self.suspended,
         }
     }
@@ -278,11 +296,27 @@ impl Host {
         }
         false
     }
-    pub fn count(&self, role: Role) -> usize {
+    /// The editor just opened for an entry, or the newest detached editor
+    /// when opening an unsaved or recovered capture.
+    pub(crate) fn editor_uid(&self, history: Option<&str>) -> Option<u64> {
+        let mut editors = self
+            .panels
+            .iter()
+            .rev()
+            .filter(|w| w.spec.role == Role::Editor && !w.closing);
+        if let Some(id) = history
+            && let Some(panel) = editors
+                .clone()
+                .find(|w| w.view.as_ref().is_some_and(|v| v.edits(None, Some(id))))
+        {
+            return Some(panel.uid);
+        }
+        editors.next().map(|w| w.uid)
+    }
+    pub(crate) fn editor_is_open(&self, uid: u64) -> bool {
         self.panels
             .iter()
-            .filter(|w| w.spec.role == role && !w.closing)
-            .count()
+            .any(|w| w.uid == uid && w.spec.role == Role::Editor && !w.closing)
     }
     pub fn dismiss(&mut self, role: Role) {
         for w in &mut self.panels {
@@ -374,6 +408,9 @@ impl Host {
             } else if !hide && window.hidden {
                 platform::show_inactive(window.hwnd);
                 window.hidden = false;
+                if let Some(view) = window.view.as_mut() {
+                    view.restored_after_capture();
+                }
             }
         }
     }
@@ -408,24 +445,96 @@ impl Host {
         if self.saved.language() != self.prefs.language() {
             select_language(self.prefs.language());
         }
+        for panel in &mut self.panels {
+            if let Some(view) = panel.view.as_mut() {
+                view.preferences_changed(&self.prefs);
+            }
+        }
+        if let Some(proxy) = self.bus.current.lock().unwrap().as_ref() {
+            let _ = proxy.send_event(Wake::Inbox);
+        }
         self.saved = self.prefs.clone();
         self.refresh();
         Ok(())
     }
+    fn writing(&self) -> bool {
+        self.panels
+            .iter()
+            .any(|p| !p.closing && p.view.as_ref().is_some_and(|v| v.pending_writes()))
+    }
+
+    fn cancel_quit(&mut self) {
+        self.quit_after_writes = false;
+        self.pending_update = None;
+        self.restart_requested = false;
+    }
+
+    // Save acknowledgements must also reach minimized editors and editors
+    // hidden by a capture. Neither can rely on a redraw to finish the save.
+    fn poll_writes(&mut self) {
+        for i in 0..self.panels.len() {
+            if self.panels[i].closing
+                || !self.panels[i]
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| v.pending_writes())
+            {
+                continue;
+            }
+            let mut view = self.panels[i].view.take().unwrap();
+            let owner = std::mem::replace(&mut self.current_hwnd, self.panels[i].hwnd);
+            let result = view.poll_write(self);
+            self.current_hwnd = owner;
+            self.panels[i].view = Some(view);
+            match result {
+                Ok(Flow::Close) => self.panels[i].closing = true,
+                Ok(Flow::Keep) => {}
+                Err(err) => {
+                    if self.quit_after_writes {
+                        self.cancel_quit();
+                    }
+                    self.show_error(err);
+                }
+            }
+        }
+        if self.quit_after_writes && !self.writing() {
+            self.quit_after_writes = false;
+            self.quit();
+        }
+    }
+
     pub fn quit(&mut self) {
         if self.quitting {
             return;
         }
-        if !self.isolated
-            && self
-                .panels
-                .iter()
-                .filter_map(|p| p.view.as_ref())
-                .any(|v| !v.can_quit())
-            && !platform::ask(&tr("Close Winshot and discard unsaved changes?"))
-        {
-            self.pending_update = None;
+        if self.writing() {
+            self.quit_after_writes = true;
             return;
+        }
+        // Run each editor's usual save flow. A cancelled save or a failed
+        // Studio sidecar write leaves every open window available for retry.
+        if !self.isolated {
+            for i in 0..self.panels.len() {
+                if self.panels[i].closing
+                    || self.panels[i].view.as_ref().is_none_or(|v| v.can_quit())
+                {
+                    continue;
+                }
+                let mut view = self.panels[i].view.take().unwrap();
+                let owner = std::mem::replace(&mut self.current_hwnd, self.panels[i].hwnd);
+                platform::focus(self.current_hwnd);
+                let close = view.close(self);
+                self.current_hwnd = owner;
+                self.panels[i].view = Some(view);
+                if !close {
+                    if self.writing() {
+                        self.quit_after_writes = true;
+                    } else {
+                        self.cancel_quit();
+                    }
+                    return;
+                }
+            }
         }
         self.quitting = true;
         self.stop_requested = true;
@@ -497,6 +606,14 @@ impl Host {
         self.armed
     }
 
+    fn needs_shutdown_wait(&self) -> bool {
+        self.history_queue.has_pending_saves()
+            || self
+                .panels
+                .iter()
+                .any(|p| !p.closing && p.view.as_ref().is_some_and(|v| v.needs_shutdown_wait()))
+    }
+
     pub(crate) fn tick(&mut self) {
         for _ in 0..32 {
             let Ok(next) = self.inbox.try_recv() else {
@@ -504,7 +621,11 @@ impl Host {
             };
             self.receive(next);
         }
+        self.poll_writes();
         self.cleanup();
+        if let Some(tray) = &self.tray {
+            tray.protect_pending_work(self.needs_shutdown_wait());
+        }
         self.preferences_changed();
         if (self.panels.is_empty() || self.save_at.is_some_and(|t| Instant::now() >= t))
             && let Err(e) = self.flush()
@@ -512,21 +633,8 @@ impl Host {
             self.save_at = Some(Instant::now() + Duration::from_secs(10));
             self.show_error(e);
         }
-        if self.armed
-            && !self.quitting
-            && !self.capture_busy()
-            && self.prefs.flag("SUEnableAutomaticChecks", true)
-            && winshot_update::until_next_check(Some(self.last_check), SystemTime::now()).is_zero()
-        {
-            self.last_check = SystemTime::now();
-            self.prefs.set(
-                "rustUpdateCheckTime",
-                self.last_check
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            );
-            self.check_updates(false);
+        if self.armed && !self.quitting && !self.isolated {
+            self.schedule_updates();
         }
     }
     fn run(&mut self) -> Result<()> {
@@ -547,6 +655,12 @@ impl Host {
         self.admin.stop();
         if let Some(update) = self.pending_update.take() {
             update.launch()?;
+        } else if self.restart_requested && !self.isolated {
+            // The replacement reads its preferences before waiting for our
+            // instance mutex. Launch only after pending work and flush().
+            std::process::Command::new(std::env::current_exe()?)
+                .arg("--relaunch-handoff")
+                .spawn()?;
         }
         Ok(())
     }
@@ -659,7 +773,7 @@ pub fn launch(args: Vec<String>) -> Result<()> {
     let state = MenuState {
         prefs: prefs.clone(),
         recording: false,
-        recent: vec![],
+        history: None,
         suspended: false,
     };
     let Some(tray) = Tray::start(args, state, move |r| send.send(move |app| app.request(r)))?
@@ -675,7 +789,7 @@ pub fn launch(args: Vec<String>) -> Result<()> {
     app.start_administrator_if_enabled();
     app.refresh();
     if !app.prefs.flag("rustUploadMigrated", false) {
-        match app.uploader.import_credentials(&app.prefs.json()) {
+        match app.uploader.import_credentials(app.prefs.as_json()) {
             Ok(_) => app.prefs.set("rustUploadMigrated", true),
             Err(error) => app.show_error(error.into()),
         }
@@ -692,6 +806,7 @@ pub fn launch(args: Vec<String>) -> Result<()> {
     app.run()
 }
 fn clean_scratch(dir: &Path) {
+    platform::share::clean_scratch(dir);
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();

@@ -42,10 +42,11 @@ pub use geom::{Pt, Rect, pt};
 pub use icons::paint_icon;
 pub use measure::{MeasureCalibration, MeasureUnit};
 pub use model::*;
+pub use popovers::popover as toolbar_popover;
 pub use settings::{Config, Settings, Shortcuts, Theme, Translate};
 pub use text::{font_families, release_thread_resources};
 pub use toolbar::{BUTTON_SIZE, OPTIONS_HEIGHT, STRIP_HEIGHT};
-pub use widgets::strip_button;
+pub use widgets::{Row as OptionsRow, Segment, strip_button};
 
 use document::{Document, History, Restore};
 use input::Gesture;
@@ -105,7 +106,6 @@ pub struct Canvas {
     text_style: TextStyle,
     text_align: TextAlign,
     stamp: Option<Picture>,
-    stamp_emoji: Option<String>,
 
     selection: Vec<u64>,
     gesture: Gesture,
@@ -132,7 +132,13 @@ impl Canvas {
     pub fn with_scale(image: RgbaImage, scale: f64) -> Self {
         let settings = Settings::default();
         let mut canvas = Canvas {
-            doc: Document { base: image.into(), annotations: Vec::new(), calibration: None, revision: 0 },
+            doc: Document {
+                base: image.into(),
+                before_invert: None,
+                annotations: Vec::new(),
+                calibration: None,
+                revision: 0,
+            },
             history: History::default(),
             display_base: None,
             scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 },
@@ -143,7 +149,6 @@ impl Canvas {
             text_style: TextStyle::default(),
             text_align: TextAlign::Left,
             stamp: None,
-            stamp_emoji: None,
             settings,
             selection: Vec::new(),
             gesture: Gesture::None,
@@ -190,6 +195,18 @@ impl Canvas {
         self.rebake_all();
     }
 
+    /// Move or resize the capture selection on the same frozen desktop.
+    /// Offsets are old origin minus new origin, in physical pixels. Like WPF
+    /// this preserves the current tool, selection and editing history.
+    pub fn reselect(&mut self, image: RgbaImage, dx: i32, dy: i32) {
+        self.commit_text();
+        self.cancel_gesture();
+        self.input = Default::default();
+        self.history.reselect(&mut self.doc, image.into(), pt(dx as f64, dy as f64) / self.scale);
+        self.base_changed();
+        self.reveal_censors();
+    }
+
     /// Cuts the image to a pixel rectangle and moves the annotations along. One undo step.
     ///
     /// Annotations outside the new edges are kept, so undoing or growing the image brings them back.
@@ -218,6 +235,27 @@ impl Canvas {
         self.flip(image::imageops::flip_vertical(self.doc.base.image()), |p| pt(p.x, bottom - p.y));
     }
 
+    /// Invert only source RGB channels as one undoable operation. Text,
+    /// drawing colors, added pictures and the source alpha remain intact.
+    pub fn invert_colors(&mut self) {
+        self.commit_text();
+        self.cancel_gesture();
+        self.history.checkpoint(&mut self.doc);
+        if let Some(original) = self.doc.before_invert.take() {
+            self.doc.base = original;
+        } else {
+            let inverted = self.doc.base.inverted();
+            self.doc.before_invert = Some(std::mem::replace(&mut self.doc.base, inverted));
+        }
+        self.base_changed();
+        self.rebake_all();
+    }
+
+    /// Whether the current capture is showing its negative.
+    pub fn is_inverted(&self) -> bool {
+        self.doc.before_invert.is_some()
+    }
+
     fn flip(&mut self, image: RgbaImage, map: impl Fn(Pt) -> Pt) {
         self.commit_text();
         self.history.checkpoint(&mut self.doc);
@@ -241,7 +279,9 @@ impl Canvas {
         }
         self.display_base = image.map(Into::into);
         self.composites.clear();
-        self.rebake_all();
+        // A WPF project includes its rendered censor pixels. Applying the
+        // project's color adjustments on open must not replace that image.
+        self.refresh_display_censors();
         Ok(())
     }
 
@@ -250,8 +290,15 @@ impl Canvas {
         self.doc.base.image().as_raw().as_ptr() as usize
     }
 
+    /// Identity of the capture for a matching window bitmap. Unlike
+    /// [`Canvas::base_id`], it remains stable when toggling Invert Colors.
+    pub fn source_id(&self) -> usize {
+        self.doc.before_invert.as_ref().unwrap_or(&self.doc.base).image().as_raw().as_ptr() as usize
+    }
+
     fn set_base(&mut self, base: Picture) {
         self.doc.base = base;
+        self.doc.before_invert = None;
         self.base_changed();
     }
 
@@ -259,7 +306,7 @@ impl Canvas {
         self.display_base = None;
         self.composites.clear();
         self.text_lines = None;
-        self.waiting.clear();
+        self.cancel_text_recognition();
     }
 
     /// Grows the image so every annotation is inside it. The new area is transparent. One undo step.
@@ -337,10 +384,12 @@ impl Canvas {
         self.doc.annotations.last().map_or(0, |a| a.id)
     }
 
-    fn add_all(&mut self, annotations: Vec<Annotation>) {
+    /// Add an operation's results as one undo step, also after saving and reopening.
+    pub fn add_all(&mut self, mut annotations: Vec<Annotation>) {
         if annotations.is_empty() {
             return;
         }
+        Self::group_batch(&mut annotations);
         self.history.checkpoint(&mut self.doc);
         let layers = annotations.iter().any(|a| a.is_image_layer);
         let start = self.doc.annotations.len();
@@ -348,17 +397,56 @@ impl Canvas {
         if layers { self.rebake_all() } else { self.bake_matching(start, |_| true) }
     }
 
+    fn group_batch(annotations: &mut [Annotation]) {
+        if annotations.len() > 1 {
+            let group = windows_core::GUID::new().ok().map(|id| format!("{id:?}").to_ascii_lowercase());
+            for annotation in annotations {
+                annotation.group.clone_from(&group);
+            }
+        }
+    }
+
+    pub fn has_translation(&self) -> bool {
+        self.annotations().any(|a| a.tool == Tool::TranslateOverlay)
+    }
+
+    /// Replace the translated lines as one edit. An empty list turns off
+    /// translation without removing drawings made after it.
+    pub fn set_translation(&mut self, mut overlays: Vec<Annotation>) {
+        overlays.retain(|a| a.tool == Tool::TranslateOverlay);
+        if overlays.is_empty() && !self.has_translation() {
+            return;
+        }
+        self.commit_text();
+        self.cancel_gesture();
+        self.history.checkpoint(&mut self.doc);
+        self.doc.annotations.retain(|a| a.tool != Tool::TranslateOverlay);
+        self.selection.retain(|id| self.doc.get(*id).is_some());
+        Self::group_batch(&mut overlays);
+        self.doc.annotations.extend(overlays.into_iter().map(Arc::new));
+    }
+
     /// Puts a picture in the middle of the image, selected and ready to be moved.
     ///
     /// It keeps its size when the image grows to fit ([`Config::grow_to_fit`]), and is scaled down to fit otherwise.
     pub fn add_image(&mut self, image: RgbaImage) {
+        self.insert_image(image, false)
+    }
+
+    /// Paste a clipboard image into the current selection, keeping the current
+    /// tool and fitting the image even in an expandable editor document.
+    pub fn paste_image(&mut self, image: RgbaImage) {
+        self.insert_image(image, true)
+    }
+
+    fn insert_image(&mut self, image: RgbaImage, from_clipboard: bool) {
         self.commit_text();
         let area = self.canvas_rect();
         let (mut w, mut h) = (image.width() as f64 / self.scale, image.height() as f64 / self.scale);
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        if !self.config.grow_to_fit {
+        if from_clipboard || !self.config.grow_to_fit {
             let fit = (area.w / w).min(area.h / h).min(1.0);
             (w, h) = (w * fit, h * fit);
         }
@@ -367,9 +455,11 @@ impl Canvas {
         a.stamp = Some(image.into());
         a.is_image_layer = true;
         let id = self.add(a);
-        self.set_tool(Tool::Select);
+        if !from_clipboard {
+            self.set_tool(Tool::Select);
+        }
         self.select(&[id]);
-        if self.config.grow_to_fit {
+        if !from_clipboard && self.config.grow_to_fit {
             self.grow();
         }
     }
@@ -424,6 +514,10 @@ impl Canvas {
         self.bake_matching(0, |_| true);
     }
 
+    fn refresh_display_censors(&mut self) {
+        self.bake_matching(0, |a| a.baked.as_ref().and_then(Picture::original_png).is_none());
+    }
+
     /// Gives censors without finished pixels, such as ones from older files, their effect.
     fn reveal_censors(&mut self) {
         self.bake_matching(0, |a| a.baked.is_none());
@@ -451,6 +545,14 @@ impl Canvas {
         }
     }
 
+    /// A canceled or failed recognition must not suppress the next request or
+    /// apply pending text-only censors after a later, unrelated gesture.
+    pub fn cancel_text_recognition(&mut self) {
+        self.input.asked_for_text = None;
+        self.waiting.clear();
+        self.events.retain(|event| *event != CanvasEvent::RecognizeText);
+    }
+
     // History
 
     pub fn undo(&mut self) {
@@ -473,9 +575,14 @@ impl Canvas {
         if self.doc.base != base {
             self.base_changed();
         }
-        if display || effect == Restore::ImageLayerChanged {
-            // Adjustments or a restored picture can change what the censors cover.
+        if effect == Restore::ImageLayerChanged {
             self.rebake_all();
+        } else if display {
+            self.refresh_display_censors();
+        } else {
+            // A snapshot from a previous selection may not have been visible
+            // since its censor pixels were invalidated.
+            self.reveal_censors();
         }
         self.selection = self.doc.by_ids(&self.selection).map(Annotation::id).collect();
         self.adopt_selected_text();
@@ -498,22 +605,97 @@ impl Canvas {
 
     /// The image with everything on it, in the image's own resolution. Text still being typed is included.
     pub fn render(&self) -> RgbaImage {
+        self.render_layers(true)
+    }
+
+    /// Render the same visible layers for OCR, including censors, without
+    /// feeding the last translation back to the recognizer.
+    pub fn render_without_translation(&self) -> RgbaImage {
+        self.render_layers(false)
+    }
+
+    /// Composite editable marks on the unadjusted source. Apply the project's
+    /// color controls to this result once, after compositing. A snapped window
+    /// can supply its own same-sized pixels without changing the undo history.
+    pub fn render_source(&self, replacement: Option<&RgbaImage>) -> RgbaImage {
+        let base = self.source_picture(replacement);
+        let mut layers = self.source_layers(&base);
+        self.include_edited_text(&mut layers);
+        render(&base, self.scale, &layers)
+    }
+
+    fn source_picture(&self, replacement: Option<&RgbaImage>) -> Picture {
+        match replacement {
+            Some(image) if image.dimensions() == self.base().dimensions() && !std::ptr::eq(image, self.base()) => {
+                image.clone().into()
+            }
+            _ => self.doc.base.clone(),
+        }
+    }
+
+    fn source_layers(&self, base: &Picture) -> Vec<Arc<Annotation>> {
+        let mut layers = self.doc.annotations.clone();
+        if self.display_base.is_none() && *base == self.doc.base {
+            return layers;
+        }
+        // The working canvas can contain preview-colored masks. Rebuild just
+        // those on the export source and preserve saved WPF masks byte-for-byte.
+        let mut under = None;
+        for layer in &mut layers {
+            if layer.tool.is_censor() && layer.baked.as_ref().and_then(Picture::original_png).is_none() {
+                let image = under.get_or_insert_with(|| {
+                    let added: Vec<_> = self.doc.annotations.iter().filter(|a| a.is_image_layer).cloned().collect();
+                    if added.is_empty() { base.clone() } else { render(base, self.scale, &added).into() }
+                });
+                if let Some(mask) = effects::bake(layer, image, self.scale) {
+                    Arc::make_mut(layer).baked = Some(mask);
+                }
+            }
+        }
+        layers
+    }
+
+    fn render_layers(&self, include_translation: bool) -> RgbaImage {
         let mut list = self.doc.annotations.clone();
+        if !include_translation {
+            list.retain(|a| a.tool != Tool::TranslateOverlay);
+        }
+        self.include_edited_text(&mut list);
+        render(self.shown_base(), self.scale, &list)
+    }
+
+    fn include_edited_text(&self, list: &mut Vec<Arc<Annotation>>) {
         if let Some((a, original)) = self.edited_text() {
             match original.and_then(|id| list.iter().position(|a| a.id == id)) {
                 Some(i) => list[i] = Arc::new(a),
                 None => list.push(Arc::new(a)),
             }
         }
-        render(self.display_base.as_ref().unwrap_or(&self.doc.base), self.scale, &list)
     }
 
     /// The annotations as JSON in the C# app's format.
     pub fn annotations_json(&self) -> Result<Value> {
-        self.doc.annotations.iter().map(|a| codec::encode(a)).collect::<Result<Vec<_>>>().map(Value::Array)
+        self.annotations_json_for_source(None)
     }
 
-    /// Restore saved layers, retaining the last 500 individual undo steps. The canvas is unchanged on an error.
+    /// Serialize censor pixels from the same source as [Self::render_source].
+    pub fn annotations_json_for_source(&self, replacement: Option<&RgbaImage>) -> Result<Value> {
+        let fresh = self
+            .doc
+            .annotations
+            .iter()
+            .any(|a| a.tool.is_censor() && a.baked.as_ref().and_then(Picture::original_png).is_none());
+        let export;
+        let layers = if fresh && (self.display_base.is_some() || replacement.is_some()) {
+            export = self.source_layers(&self.source_picture(replacement));
+            &export
+        } else {
+            &self.doc.annotations
+        };
+        layers.iter().map(|a| codec::encode(a)).collect::<Result<Vec<_>>>().map(Value::Array)
+    }
+
+    /// Restore saved layers, retaining the last 500 grouped undo steps. The canvas is unchanged on an error.
     ///
     /// One unreadable annotation fails the whole list, because leaving out a censor would show what it hides.
     pub fn load_annotations(&mut self, value: Value) -> Result<()> {
@@ -537,10 +719,15 @@ impl Canvas {
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
+        self.toolbar.custom_options = false;
         self.commit_text();
         self.cancel_gesture();
+        if tool != Tool::Measure {
+            self.popovers.awaiting_reference = false;
+            self.input.auto_measure = None;
+        }
         self.tool = tool;
-        if self.settings.remember_last_tool && !matches!(tool, Tool::Select | Tool::Loupe) {
+        if self.settings.remember_last_tool && !matches!(tool, Tool::Select | Tool::Loupe | Tool::Crop) {
             self.settings.tool = tool;
         }
         if tool == Tool::Stamp && self.stamp.is_none() {
@@ -565,19 +752,18 @@ impl Canvas {
     /// The stamp tool places this picture from now on.
     pub fn set_stamp_image(&mut self, image: RgbaImage) {
         self.stamp = Some(image.into());
-        self.stamp_emoji = None;
     }
 
     pub fn set_stamp_emoji(&mut self, emoji: &str) {
         self.stamp = Some(text::emoji_picture(emoji, 256));
-        self.stamp_emoji = Some(emoji.to_owned());
     }
 
     /// What happened since the last call. Take them after every frame.
     pub fn take_events(&mut self) -> Vec<CanvasEvent> {
         if self.settings != self.saved_settings {
             self.saved_settings = self.settings.clone();
-            self.events.push(CanvasEvent::SettingsChanged);
+            // Redaction and other host actions in this frame use the new settings.
+            self.events.insert(0, CanvasEvent::SettingsChanged);
         }
         std::mem::take(&mut self.events)
     }
@@ -589,7 +775,8 @@ impl Canvas {
     }
 
     pub fn select(&mut self, ids: &[u64]) {
-        let ids = self.doc.by_ids(ids).map(Annotation::id).collect();
+        let mut seen = HashSet::new();
+        let ids = self.doc.by_ids(ids).map(Annotation::id).filter(|id| seen.insert(*id)).collect();
         self.set_selection(ids);
     }
 
@@ -641,6 +828,7 @@ impl Canvas {
     fn insert_copies(&mut self, mut copies: Vec<Annotation>) {
         // Both the decoder and duplicate_selection already assigned fresh IDs.
         for copy in &mut copies {
+            copy.group = None;
             copy.translate(pt(10.0, 10.0));
         }
         let ids: Vec<u64> = copies.iter().map(|a| a.id).collect();

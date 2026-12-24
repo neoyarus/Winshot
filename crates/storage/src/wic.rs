@@ -62,6 +62,7 @@ pub(super) fn encode(
     format: Format,
     quality: u8,
     profile: Option<&[u8]>,
+    dpi: f64,
 ) -> Result<Vec<u8>> {
     let (width, height) = image.dimensions();
     check_dimensions(width, height)?;
@@ -87,7 +88,7 @@ pub(super) fn encode(
         )?;
         frame.Initialize(&bag)?;
         frame.SetSize(width, height)?;
-        frame.SetResolution(96., 96.)?;
+        frame.SetResolution(dpi, dpi)?;
         if let Some(profile) = profile {
             let context = factory.CreateColorContext()?;
             context.InitializeFromMemory(profile)?;
@@ -133,7 +134,7 @@ pub(super) fn encode(
     }
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<RgbaImage> {
+pub(super) fn decode(bytes: &[u8]) -> Result<(RgbaImage, f32)> {
     let _apartment = Apartment::enter()?;
     // SAFETY: Write and CopyPixels receive valid buffers of the given sizes.
     // Dimensions are checked before allocating or converting the first frame.
@@ -157,9 +158,15 @@ pub(super) fn decode(bytes: &[u8]) -> Result<RgbaImage> {
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
         check_dimensions(width, height)?;
+        let (mut x, mut y) = (0., 0.);
+        let scale = frame
+            .GetResolution(&mut x, &mut y)
+            .ok()
+            .and_then(|()| crate::imaging::dpi_scale(x))
+            .unwrap_or(1.);
         let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
         let mut output = RgbaImage::new(width, height);
         converted.CopyPixels(null(), width * 4, &mut output)?;
-        Ok(output)
+        Ok((output, scale))
     }
 }

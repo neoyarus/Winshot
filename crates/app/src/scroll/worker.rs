@@ -36,6 +36,7 @@ pub(super) struct Progress {
     pub size: (u32, u32),
     pub automatic: bool,
     pub thumbnail: Option<RgbaImage>,
+    pub preview_ctx: Option<egui::Context>,
 }
 
 pub(super) type Updates = Arc<Mutex<Progress>>;
@@ -96,8 +97,9 @@ fn sample(io: &mut impl Source, delay_ms: u64, settle: bool) -> Result<Event> {
     }
     let mut last = io.capture()?;
     if settle {
-        for delay in [34, 51, 76, 80, 80, 80] {
-            if let Some(command) = io.wait(Duration::from_millis(delay), false) {
+        let mut delay = Duration::from_millis(34);
+        for _ in 1..30 {
+            if let Some(command) = io.wait(delay, false) {
                 return Ok(Event::Command(command));
             }
             let next = io.capture()?;
@@ -105,6 +107,7 @@ fn sample(io: &mut impl Source, delay_ms: u64, settle: bool) -> Result<Event> {
                 break;
             }
             last = next;
+            delay = delay.mul_f32(1.5).min(Duration::from_millis(80));
         }
     }
     Ok(Event::Frame(last))
@@ -125,11 +128,17 @@ fn publish(stitcher: &ScrollStitcher, options: Options, updates: &Updates, autom
     let thumbnail = options
         .preview
         .then(|| stitcher.preview((720. * options.scale).clamp(480., 1440.) as u32));
-    *updates.lock().unwrap() = Progress {
-        size: stitcher.dimensions(),
-        automatic,
-        thumbnail,
-    };
+    let mut progress = updates.lock().unwrap();
+    progress.size = stitcher.dimensions();
+    progress.automatic = automatic;
+    progress.thumbnail = thumbnail;
+    let preview = progress.preview_ctx.clone();
+    drop(progress);
+    if let Some(ctx) = preview {
+        // The preview owns a different viewport. Repainting the controls
+        // alone never wakes a click-through window with no mouse events.
+        ctx.request_repaint();
+    }
 }
 
 fn fingerprint(image: &RgbaImage) -> u64 {
@@ -223,7 +232,12 @@ fn run(io: &mut impl Source, options: Options, updates: &Updates) -> Result<Opti
         // consume a no-movement retry or suggest forward displacement.
         let stepped = automatic && !center;
         let reseed = center && stitcher.axis().is_none();
-        let event = if let Some(command) = io.wait(Duration::ZERO, false) {
+        let pause = if stepped && (motion.misses > 0 || stitcher.appended_strips() > 0) {
+            Duration::from_millis(10)
+        } else {
+            Duration::ZERO
+        };
+        let event = if let Some(command) = io.wait(pause, false) {
             Ok(Event::Command(command))
         } else if center {
             center = false;
@@ -296,7 +310,7 @@ fn run(io: &mut impl Source, options: Options, updates: &Updates) -> Result<Opti
         }
         if outcome == Outcome::LimitReached {
             warning = Some(anyhow!(
-                "Scroll capture reached the image size limit. The last complete image is available in the editor."
+                "Scroll capture reached the image size limit. The last complete image was kept."
             ));
         }
         if motion.done(outcome, stepped, stitcher.appended_strips() > 0)

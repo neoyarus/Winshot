@@ -50,8 +50,10 @@ annotations stay sharp because they are drawn at the screen's resolution, and on
   nothing left to deselect or cancel.
 - `config.interactive = false` only draws, for example while recording or moving the capture area.
 - After growing or cropping, `size()` changes. Compute `rect` from it every frame.
-- egui reports Ctrl+V only when the clipboard has text. Copied annotations put some there and paste by themselves.
-  For pictures, detect the key yourself, then call `paste()` first and `add_image` if it returns `false`.
+- Annotation copy and paste support the original WPF format and the Rust format. For image-only clipboards,
+  detect Ctrl+V in the host, try `paste()`, then pass the bitmap to `paste_image` if it returns `false`.
+- In the frozen desktop overlay, call `show_external_sampler(ui, desktop, screen, selected)` for the portion of
+  the eyedropper outside the capture.
 
 ## Toolbar
 
@@ -61,6 +63,8 @@ wider than the strip, so keep the toolbar centered on a fixed point.
 - `toolbar_with(ui, |canvas, ui| …)` adds your buttons after Redo. `strip_button` makes them match, and `paint_icon`
   draws any Phosphor icon by name.
 - `config.options_above` puts the options row on top, for a strip at the bottom of a window.
+- `toolbar_with_options(ui, extra, width, row)` replaces the tool options with a host panel such as Beautify.
+- `config.show_tool_shortcuts` enables the configured key labels in tooltips.
 - `config.tools`, `config.theme`, `config.shortcuts` and `config.translate` set the tools, colors, keys and language.
   Interface strings are the C# app's English ones, so its `.strings` files work as the translation. Return the string
   itself where they have none; a few tooltips are new.
@@ -70,7 +74,8 @@ wider than the strip, so keep the toolbar centered on a fixed point.
 
 `Settings::from_json` and `to_json` use the keys and values of the C# app's settings file, so that file can be passed
 in as it is. Unknown keys are ignored and unreadable values keep their default. `CanvasEvent::SettingsChanged` arrives
-on every frame of a slider drag; wait a moment before writing.
+on every frame of a slider drag. Wait a moment before writing. A missing `presetColors` loads the built-in
+palette. An empty list leaves the preset section empty.
 
 ## Changing the image
 
@@ -80,13 +85,21 @@ Each of these is one undo step, and moves the annotations along:
 |---|---|
 | `crop(x, y, w, h)` | Annotations outside are kept, so undo and growing bring them back. |
 | `flip_horizontal()`, `flip_vertical()` | |
+| `invert_colors()` | Inverts source RGB, retaining transparency and drawing colors. |
 | `replace_base(image)` | Annotations stay where they are. |
 | `add_image(image)` | Adds a movable picture. |
+| `paste_image(image)` | Fits a movable picture inside the existing image and keeps the active tool. |
+| `add_all(annotations)` | Adds a group which also undoes together after a save and reload. |
+| `set_translation(overlays)` | Replaces the translated lines. Pass an empty list to remove them. |
 | `expand_to_fit()` | Grows the image to hold every annotation. Set `config.grow_to_fit` in the editor to do this after each move. |
 
 For effects that stay adjustable, use `set_display_base(Some(adjusted))`. It is shown and exported instead of the base,
 which `base()` still returns. Changing the base drops it, so make a new one when `base_id()` changes. Things drawn
 around the image, such as a gradient background, belong around the result of `render()`.
+
+When the capture area changes on a frozen screen, call `reselect(image, dx, dy)` with the old origin minus
+the new origin in pixels. It shifts the current annotations and undo history without adding an undo step.
+`source_id()` identifies the current source independently of `is_inverted()`.
 
 ## Events
 
@@ -94,7 +107,7 @@ around the image, such as a gradient background, belong around the result of `re
 
 | Event | Answer |
 |---|---|
-| `RecognizeText` | `set_text_lines(&[[x, y, w, h]])`. Asked once per image, for the smart marker and the text-only censor. A text-only censor drawn before that appears when the lines arrive. |
+| `RecognizeText` | Reply with `set_text_lines(&[[x, y, w, h]])` for smart markers and text-only censors. On failure or cancellation call `cancel_text_recognition()` to discard pending redactions and allow retry. |
 | `Redact(kind)` | `redact_all(&boxes)`. For `SensitiveText`, `settings().enabled_redact_types` lists what to look for. Hide the buttons with `config.auto_redact = false`. |
 | `PickStampImage` | `set_stamp_image(image)` |
 | `ColorPicked(color)` | Nothing; the code is already on the clipboard. |
@@ -103,9 +116,10 @@ around the image, such as a gradient background, belong around the result of `re
 ## Saving
 
 - `render()` is the finished image in full resolution.
+- `render_without_translation()` keeps adjustments and redactions in the source sent to translation.
 - `annotations_json()` and `load_annotations(json)` use the C# app's format, in both directions. Loading fails as a
   whole if one annotation is unreadable, since skipping a censor would show what it hides. Fall back to the flattened
-  image then.
+  image then. Opening a project remembers up to 500 undo steps, grouping adjacent layers with the same group ID.
 - `revision()` identifies the document's state for "unsaved changes". Undoing back restores the number.
 
 ## Where it differs from the C# app
@@ -116,7 +130,6 @@ around the image, such as a gradient background, belong around the result of `re
   changes.
 - Emoji inside text are in color.
 - Translucent arrows and numbers have no darker spots where their parts overlap.
-- Stamps and pictures keep their proportions when resized; Shift frees them.
 - The Crop tool is not on the toolbar; the host crops.
 
 ## Tests

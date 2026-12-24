@@ -53,11 +53,29 @@ pub fn menu(name: &str, size: u32, color: [u8; 4]) -> Option<Bitmap> {
 
 fn bitmap(name: &str, size: u32, color: [u8; 4], premultiply: bool) -> Option<Bitmap> {
     let image = winshot_resources::icon(name, size, color)?;
+    dib(&image, premultiply)
+}
+
+/// WPF's history slot is 18 points high and 1.6 times as wide.
+pub(super) fn preview(pixels: &image::RgbaImage, icon_size: u32) -> Option<Bitmap> {
+    let h = f64::from(icon_size) * 18. / 16.;
+    let k = (1.6 * h / f64::from(pixels.width())).min(h / f64::from(pixels.height()));
+    let dimension = |n| (k * f64::from(n)).round().max(1.) as u32;
+    let image = image::imageops::resize(
+        pixels,
+        dimension(pixels.width()),
+        dimension(pixels.height()),
+        image::imageops::FilterType::Triangle,
+    );
+    dib(&image, true)
+}
+
+fn dib(image: &image::RgbaImage, premultiply: bool) -> Option<Bitmap> {
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: size as i32,
-        biHeight: -(size as i32), // Top row first.
+        biWidth: image.width() as i32,
+        biHeight: -(image.height() as i32), // Top row first.
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB,

@@ -2,7 +2,7 @@
 
 mod harness;
 
-use egui::{Pos2, pos2};
+use egui::{Key, Modifiers, Pos2, pos2};
 use harness::{Harness, page};
 use winshot_canvas::*;
 
@@ -27,6 +27,49 @@ fn bar(h: &Harness) -> egui::Rect {
 }
 
 #[test]
+fn custom_options_replace_the_tool_row_above_or_below_even_for_select() {
+    let ctx = egui::Context::default();
+    let mut canvas = Canvas::new(page(320, 180));
+    canvas.set_tool(Tool::Select);
+    for above in [true, false] {
+        canvas.config.options_above = above;
+        let mut strip = egui::Rect::NOTHING;
+        let mut row = egui::Rect::NOTHING;
+        let mut toolbar = egui::Rect::NOTHING;
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    toolbar = canvas
+                        .toolbar_with_options(
+                            ui,
+                            |_, ui| {
+                                strip = ui.button("More").rect;
+                            },
+                            718.,
+                            |ui| {
+                                row = ui.button("Beautify").rect;
+                            },
+                        )
+                        .rect;
+                });
+            });
+        }
+        assert_eq!(toolbar.size(), canvas.toolbar_size());
+        assert_eq!(toolbar.width(), 718.);
+        assert_eq!(toolbar.height(), STRIP_HEIGHT + OPTIONS_HEIGHT + 2.);
+        assert_eq!(row.left(), toolbar.left() + 8.);
+        assert_eq!(row.center().y < strip.center().y, above);
+        assert!(toolbar.contains_rect(row) && toolbar.contains_rect(strip));
+    }
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            canvas.toolbar(ui);
+        });
+    });
+    assert_eq!(canvas.toolbar_size().y, STRIP_HEIGHT);
+}
+
+#[test]
 fn every_tool_has_its_options() {
     let mut h = harness();
     let mut rows = Vec::new();
@@ -48,6 +91,73 @@ fn every_tool_has_its_options() {
 }
 
 #[test]
+fn hex_input_commits_on_enter_and_escape_restores_the_color() {
+    let mut h = harness();
+    h.canvas.set_tool(Tool::Rectangle);
+    h.frames(2);
+    let button = button(&h, 15);
+    h.click(button);
+    h.frames(3);
+    let field = button - egui::vec2(0., 42.);
+    h.click(field);
+    h.type_text("1188EE");
+    assert_eq!(h.canvas.settings().color, Color::RED);
+    h.key(Key::Enter, Modifiers::NONE);
+    let blue = Color::rgb(17, 136, 238);
+    assert_eq!(h.canvas.settings().color, blue);
+    h.click(field);
+    h.type_text("#00EEAA");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.canvas.settings().color, blue);
+}
+
+#[test]
+fn the_censor_row_exposes_all_four_actions_only_when_enabled() {
+    let mut h = harness();
+    h.canvas.set_tool(Tool::Pixelate);
+    h.frames(3);
+    h.canvas.take_events();
+    let row = h.rect.bottom() + 40. + STRIP_HEIGHT + 2. + OPTIONS_HEIGHT / 2.;
+    for enabled in [true, false] {
+        h.canvas.config.auto_redact = enabled;
+        h.frames(2);
+        for (x, kind) in [
+            (379., RedactKind::AllText),
+            (428., RedactKind::SensitiveText),
+            (480., RedactKind::Faces),
+            (526., RedactKind::People),
+        ] {
+            h.click(pos2(x, row));
+            assert_eq!(h.canvas.take_events().contains(&CanvasEvent::Redact(kind)), enabled, "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn selected_badges_and_stamps_keep_their_content_when_defaults_change() {
+    let mut h = harness();
+    let row = h.rect.bottom() + 40. + STRIP_HEIGHT + 2. + OPTIONS_HEIGHT / 2.;
+    h.canvas.set_tool(Tool::Number);
+    h.click(h.at(70., 80.));
+    let id = h.canvas.annotations().next().unwrap().id();
+    h.canvas.select(&[id]);
+    h.frames(2);
+    h.click(pos2(230., row));
+    assert_eq!(h.canvas.settings().number_format, NumberFormat::Roman);
+    assert_eq!(h.canvas.annotations().next().unwrap().number_format, NumberFormat::Decimal);
+    h.canvas.select(&[]);
+    h.canvas.set_tool(Tool::Stamp);
+    h.click(h.at(255., 95.));
+    let original = h.canvas.annotations().last().unwrap().clone();
+    h.canvas.select(&[original.id()]);
+    h.frames(3);
+    h.click(pos2(312., row));
+    assert_eq!(h.canvas.annotations().last().unwrap(), &original);
+    h.click(h.at(385., 95.));
+    assert_ne!(h.canvas.annotations().last().unwrap().stamp, original.stamp);
+}
+
+#[test]
 fn the_color_popover_colors_the_selection_as_one_step() {
     let mut h = harness();
     h.canvas.set_tool(Tool::Rectangle);
@@ -62,7 +172,8 @@ fn the_color_popover_colors_the_selection_as_one_step() {
     h.drag(at - egui::vec2(60.0, 150.0), at - egui::vec2(-60.0, 110.0));
     let color = h.canvas.annotations().next().unwrap().color;
     assert_ne!(color, Color::RED);
-    assert_eq!(h.canvas.settings().custom_colors.len(), 1);
+    assert_eq!(h.canvas.settings().custom_colors.len(), 7);
+    assert_eq!(h.canvas.settings().custom_colors[0], color.hex_argb());
     h.canvas.undo();
     assert_eq!(h.canvas.annotations().next().unwrap().color, Color::RED);
 }

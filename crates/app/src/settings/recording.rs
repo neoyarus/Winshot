@@ -1,5 +1,5 @@
 use super::{Settings, config, widgets::*};
-use crate::{host::Host, operations::Task, preferences::Prefs, style};
+use crate::{host::Host, operations::Task, preferences::Prefs};
 use anyhow::Result;
 use egui::*;
 use winshot_recording::Device;
@@ -10,20 +10,21 @@ use winshot_resources::tr;
 pub struct Devices {
     lists: [Option<Task<Vec<Device>>>; 2],
     found: [Vec<Device>; 2],
-    loaded: bool,
+    loaded: [bool; 2],
 }
 
 impl Devices {
-    fn update(&mut self, isolated: bool, ctx: &Context) {
+    fn update(&mut self, isolated: bool, ctx: &Context, prefs: &Prefs) {
         if isolated {
             return;
         }
-        if !self.loaded {
-            self.loaded = true;
-            self.lists = [
-                Some(Task::start(winshot_recording::microphones)),
-                Some(Task::start(winshot_recording::cameras)),
-            ];
+        if !self.loaded[0] && prefs.flag("recordMicAudio", false) {
+            self.loaded[0] = true;
+            self.lists[0] = Some(Task::start(winshot_recording::microphones));
+        }
+        if !self.loaded[1] && prefs.flag("recordWebcam", false) {
+            self.loaded[1] = true;
+            self.lists[1] = Some(Task::start(winshot_recording::cameras));
         }
         for (task, found) in self.lists.iter_mut().zip(&mut self.found) {
             let Some(list) = task else { continue };
@@ -42,7 +43,7 @@ fn device_items(devices: &[Device], saved: &str) -> Vec<(String, String)> {
     let mut items = vec![(String::new(), tr("Default"))];
     items.extend(devices.iter().map(|d| (d.id.clone(), d.name.clone())));
     if !items.iter().any(|(id, _)| id == saved) {
-        items.push((saved.into(), "Device not connected".into()));
+        items.push((saved.into(), tr("Device not connected")));
     }
     items
 }
@@ -90,7 +91,7 @@ fn set_webcam_corner(prefs: &mut Prefs, corner: &str) {
 
 impl Settings {
     pub(super) fn recording(&mut self, ui: &mut Ui, host: &mut Host) -> Result<()> {
-        self.devices.update(host.isolated, ui.ctx());
+        self.devices.update(host.isolated, ui.ctx(), &host.prefs);
 
         section(ui, "Output");
         let rates = [
@@ -108,7 +109,9 @@ impl Settings {
             &rates,
             30,
         );
+        ui.add_space(2.);
         self.save_folder(ui, host, true);
+        ui.add_space(2.);
         self.filename(ui, host, true);
 
         let prefs = &mut host.prefs;
@@ -120,6 +123,97 @@ impl Settings {
             ("save", "Save + copy to clipboard"),
         ];
         choice(ui, prefs, "When done:", "recordingOnStop", &when_done);
+        ui.add_space(2.);
+        indented_toggle(
+            ui,
+            prefs,
+            "Editable pointer, clicks and keystrokes",
+            "recordEditablePointer",
+            true,
+        );
+        ui.add_space(-6.);
+        indented(ui, |ui| {
+            hint(
+                ui,
+                tr(
+                    "When recordings open in the editor, the pointer is recorded separately so you can smooth, resize, restyle or hide it, and add zooms that follow it.",
+                ),
+            )
+        });
+        ui.add_space(4.);
+        indented_toggle(
+            ui,
+            prefs,
+            "Hide recording controls",
+            "hideRecordingHUD",
+            false,
+        );
+        ui.add_space(-6.);
+        indented(ui, |ui| {
+            hint(ui, tr("Stop recording from the menu bar icon instead."))
+        });
+
+        section(ui, "Webcam");
+        webcam_position(ui, prefs);
+        ui.add_space(2.);
+        let mut size = config::webcam_size(prefs).round();
+        row(ui, "Size:", |ui| {
+            ui.spacing_mut().slider_width = 220.;
+            if ui
+                .add(
+                    Slider::new(&mut size, 80. ..=480.)
+                        .step_by(1.)
+                        .show_value(false),
+                )
+                .changed()
+            {
+                prefs.set("webcamSizePoints", size);
+            }
+            ui.add_space(12.);
+            ui.label(RichText::new(format!("{size} px")).monospace().size(11.));
+        });
+        let shapes = [("circle", "Circle"), ("roundedRect", "Rounded Rectangle")];
+        choice(ui, prefs, "Shape:", "webcamShape", &shapes);
+        toggle(
+            ui,
+            prefs,
+            "Snap webcam to corners when moved",
+            "webcamSnapToCorners",
+            true,
+        );
+
+        section(ui, "Scroll Capture");
+        let auto = "Auto-scroll (sends synthetic scroll events)";
+        toggle(ui, prefs, auto, "scrollAutoScrollEnabled", false);
+        ui.add_enabled_ui(prefs.flag("scrollAutoScrollEnabled", false), |ui| {
+            let speeds = [(1, "Slow"), (2, "Medium"), (3, "Fast"), (4, "Very fast")];
+            choice_number(
+                ui,
+                prefs,
+                "Scroll speed:",
+                "scrollAutoScrollSpeed",
+                &speeds,
+                3,
+            );
+        });
+        let mut height = prefs.int("scrollMaxHeight", 30000).clamp(0, 100_000);
+        row(ui, "Max height:", |ui| {
+            if number(ui, &mut height, 0..=100_000, 5000, false) {
+                prefs.set("scrollMaxHeight", height);
+            }
+            ui.label(RichText::new(tr("px (0 = unlimited)")).size(12.).weak());
+        });
+        toggle(
+            ui,
+            prefs,
+            "Detect fixed/sticky headers",
+            "scrollFrozenDetection",
+            true,
+        );
+
+        // Keep the additional shortcuts to the recording overlay's controls below
+        // the original output, behavior, webcam and scrolling options.
+        section(ui, "Recording Settings");
         indented_toggle(
             ui,
             prefs,
@@ -134,25 +228,6 @@ impl Settings {
                 tr("Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text."),
             )
         });
-        // Only a recording that opens in the editor can have them separate.
-        ui.add_enabled_ui(matches!(prefs.text("recordingOnStop", ""), "" | "editor"), |ui| {
-            indented_toggle(ui, prefs, "Editable pointer, clicks and keystrokes", "recordEditablePointer", true);
-            indented(ui, |ui| {
-                hint(ui, tr("When recordings open in the editor, the pointer is recorded separately so you can smooth, resize, restyle or hide it, and add zooms that follow it."))
-            });
-        });
-        indented_toggle(
-            ui,
-            prefs,
-            "Hide recording controls",
-            "hideRecordingHUD",
-            false,
-        );
-        indented(ui, |ui| {
-            hint(ui, tr("Stop recording from the menu bar icon instead."))
-        });
-
-        section(ui, "Audio Tracks");
         indented_toggle(ui, prefs, "Record System Audio", "recordSystemAudio", false);
         indented_toggle(ui, prefs, "Record Microphone", "recordMicAudio", false);
         if prefs.flag("recordMicAudio", false) {
@@ -165,7 +240,6 @@ impl Settings {
             );
         }
 
-        section(ui, "Webcam");
         indented_toggle(ui, prefs, "Webcam Overlay", "recordWebcam", false);
         if prefs.flag("recordWebcam", false) {
             device_row(
@@ -175,57 +249,7 @@ impl Settings {
                 "selectedCameraDeviceUID",
                 &self.devices.found[1],
             );
-            webcam_position(ui, prefs);
-            let mut size = config::webcam_size(prefs).round();
-            row(ui, "Size:", |ui| {
-                if ui
-                    .add(
-                        Slider::new(&mut size, 80. ..=480.)
-                            .step_by(1.)
-                            .show_value(false),
-                    )
-                    .changed()
-                {
-                    prefs.set("webcamSizePoints", size);
-                }
-                ui.label(format!("{size} px"));
-            });
-            let shapes = [("circle", "Circle"), ("roundedRect", "Rounded Rectangle")];
-            choice(ui, prefs, "Shape:", "webcamShape", &shapes);
         }
-
-        section(ui, "Scroll Capture");
-        let auto = "Auto-scroll (sends synthetic scroll events)";
-        indented_toggle(ui, prefs, auto, "scrollAutoScrollEnabled", false);
-        ui.add_enabled_ui(prefs.flag("scrollAutoScrollEnabled", false), |ui| {
-            let speeds = [(1, "Slow"), (2, "Medium"), (3, "Fast"), (4, "Very fast")];
-            choice_number(
-                ui,
-                prefs,
-                "Scroll speed:",
-                "scrollAutoScrollSpeed",
-                &speeds,
-                3,
-            );
-        });
-        let mut height = prefs.int("scrollMaxHeight", 30000).clamp(0, 100_000);
-        row(ui, "Max height:", |ui| {
-            if number(ui, &mut height, 0..=100_000, 100.) {
-                prefs.set("scrollMaxHeight", height);
-            }
-            ui.label(
-                RichText::new(tr("px (0 = unlimited)"))
-                    .size(12.)
-                    .color(style::SOFT),
-            );
-        });
-        indented_toggle(
-            ui,
-            prefs,
-            "Detect fixed/sticky headers",
-            "scrollFrozenDetection",
-            true,
-        );
         Ok(())
     }
 }

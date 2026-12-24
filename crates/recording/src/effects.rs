@@ -153,7 +153,7 @@ fn ring(x: i32, y: i32, age: f32, scale: f32) -> Patch {
             let fill = inside(radius) * 0.35 * fade;
             let alpha = fill + edge * 0.6 * fade * (1.0 - fill);
             let shade = |value: f32| (value * alpha + 0.5) as u8;
-            data.extend([0, shade(204.0), shade(255.0), shade(255.0)]);
+            data.extend([shade(10.0), shade(214.0), shade(255.0), shade(255.0)]);
         }
     }
     Patch {
@@ -218,7 +218,8 @@ fn pill(label: &str, scale: f32) -> Bitmap {
                 _ => 0.0,
             };
             let white = rim.max(ink);
-            let alpha = white + 0.65 * mask * (1.0 - white);
+            let fill = coverage(x, y, w, h, radius, scale * 0.5);
+            let alpha = white + 0.65 * fill * (1.0 - white);
             let white = (white * 255.0 + 0.5) as u8;
             data.extend([white, white, white, (alpha * 255.0 + 0.5) as u8]);
         }

@@ -13,6 +13,7 @@ mod engine;
 mod gif;
 mod gpu;
 mod input;
+mod live_effects;
 mod media;
 mod mf;
 mod pcm;
@@ -32,9 +33,10 @@ mod testing;
 #[cfg(test)]
 mod writer_tests;
 
-pub use audio::{Device, LevelMeter, microphones};
+pub use audio::{Device, EndpointMeter, LevelMeter, microphones};
 pub use config::*;
-pub use media::{VideoInfo, convert_to_gif, mix_audio, video_info};
+pub use live_effects::{LiveEffects, OverlayFrame};
+pub use media::{VideoInfo, convert_to_gif, mix_audio, mix_audio_with_progress, video_info};
 pub use recorder::{Interrupted, Recorder};
 pub use sidecar::{
     CameraPlacement, CursorChange, CursorImage, CursorSample, CursorShapes, KeyLabel, Sidecar,

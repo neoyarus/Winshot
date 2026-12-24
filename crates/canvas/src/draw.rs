@@ -116,7 +116,17 @@ fn freeform(s: &mut Surface, a: &Annotation, alpha: f64, width: f64) {
                     }
                 }
             }
-            _ => s.stroke_styled(polyline(points, false), points, Pen::new(ink, width), a.line_style, false, 0.0),
+            _ if a.line_style == LineStyle::Dotted => {
+                let count = (polyline_length(points) / (width * 2.0).max(6.0)).round().max(1.0) as usize;
+                s.discs(&dots_along(points, count, false, 0.0), width / 2.0, ink);
+            }
+            _ => {
+                let mut pen = Pen::new(ink, width);
+                if a.line_style == LineStyle::Dashed {
+                    pen.dash = Some((width * 3.0, width * 2.0, 0.0));
+                }
+                s.stroke(polyline(points, false), pen);
+            }
         }
     });
 }
@@ -129,7 +139,7 @@ fn line(s: &mut Surface, a: &Annotation) {
     let flat = flatten_curve(&points, a.bend());
     let mut draw = |color, extra| {
         let pen = Pen::new(color, a.stroke_width);
-        s.stroke_styled(curve(&points, a.bend()), &flat, pen, a.line_style, false, extra);
+        s.stroke_styled(curve(&points, a.bend()), &flat, pen, a.line_style, extra);
     };
     if let Some(outline) = a.outline_color {
         draw(outline, OUTLINE);
@@ -191,7 +201,7 @@ fn plain_arrow(s: &mut Surface, points: &[Pt], a: &Annotation, color: Color, ext
     points[last] = end[3];
 
     let flat = flatten_curve(&points, bend);
-    s.stroke_styled(curve(&points, bend), &flat, Pen::new(color, width), a.line_style, false, extra);
+    s.stroke_styled(curve(&points, bend), &flat, Pen::new(color, width), a.line_style, extra);
     let solid_head = |s: &mut Surface, h: [Pt; 4]| {
         let path = polyline(&h[..3], true);
         s.stroke(path.clone(), Pen::new(color, extra));
@@ -361,7 +371,7 @@ fn shape(s: &mut Surface, a: &Annotation) {
         s.fill(path, a.color);
     } else {
         let flat = if style == LineStyle::Solid { Vec::new() } else { shape_outline(r, corner, oval) };
-        s.stroke_styled(path, &flat, Pen { miter, ..Pen::new(a.color, a.stroke_width) }, style, true, 0.0);
+        s.stroke_styled(path, &flat, Pen { miter, ..Pen::new(a.color, a.stroke_width) }, style, 0.0);
     }
 }
 
@@ -395,11 +405,11 @@ fn patterned_rect(s: &mut Surface, a: &Annotation, r: Rect, style: LineStyle) {
         let length = (to - from).len();
         if style == LineStyle::Dotted {
             let count = (length / (width * 2.0).max(6.0)).round().max(1.0) as usize;
-            s.discs(&dots_along(&[from, to], count, true), width / 2.0, a.color);
+            s.discs(&dots_along(&[from, to], count, true, 0.0), width / 2.0, a.color);
         } else if length > width {
             let inset = (to - from).unit() * (width / 2.0);
             let side = [from + inset, to - inset];
-            s.stroke_styled(polyline(&side, false), &side, Pen::new(a.color, width), style, false, 0.0);
+            s.stroke_styled(polyline(&side, false), &side, Pen::new(a.color, width), style, 0.0);
         }
     }
 }
@@ -422,13 +432,39 @@ fn text_box(s: &mut Surface, a: &Annotation) {
             s.stroke(pill, Pen::new(outline, 2.0));
         }
     }
-    if let Some(rich) = a.styled_text() {
-        let layout = text::Layout::new(&rich, r.w - 2.0 * TEXT_INSET, a.font_size, a.color);
-        let stroke = a.text_stroke.map(|c| (c, text_stroke_width(a.font_size)));
-        layout.draw(s, r.min() + pt(TEXT_INSET, TEXT_INSET), stroke);
-    } else if let Some(image) = &a.text_image {
+    // WPF preserves the saved glyphs, including fonts that may no longer
+    // be installed. It regenerates stroked attributed text on load.
+    if let Some(image) = &a.text_image
+        && (a.text_stroke.is_none() || a.rich_text.is_none())
+    {
         picture(s, image, r);
+    } else if let Some(rich) = a.styled_text() {
+        draw_letters(s, a, &rich, r.min(), r.w);
     }
+}
+
+fn draw_letters(s: &mut Surface, a: &Annotation, rich: &RichText, origin: Pt, width: f64) {
+    let layout = text::Layout::new(rich, width - 2.0 * TEXT_INSET, a.font_size, a.color);
+    let stroke = a.text_stroke.map(|c| (c, text_stroke_width(a.font_size)));
+    layout.draw(s, origin + pt(TEXT_INSET, TEXT_INSET), stroke);
+}
+
+/// The WPF editor commits a 2× image alongside the editable text, so the
+/// exact glyphs remain available when the project is opened on another PC.
+pub(crate) fn text_snapshot(a: &Annotation) -> Option<Picture> {
+    let r = a.text_rect.filter(|r| r.has_area())?;
+    let rich = a.styled_text()?;
+    let (w, h) = ((r.w * 2.0).round_ties_even() as u32, (r.h * 2.0).round_ties_even() as u32);
+    if u64::from(w) * u64::from(h) > 128 * 1024 * 1024 {
+        return None;
+    }
+    let mut s = Surface::new(w, h, Transform::from_scale(2., 2.))?;
+    draw_letters(&mut s, a, &rich, Pt::default(), r.w);
+    // If rendering failed, keep the editable fallback instead of a blank bitmap.
+    if !s.pixmap.data().chunks_exact(4).any(|p| p[3] != 0) {
+        return None;
+    }
+    Some(crate::picture::demultiply(s.pixmap).into())
 }
 
 fn number(s: &mut Surface, a: &Annotation) {
@@ -515,12 +551,26 @@ fn translation(s: &mut Surface, a: &Annotation) {
     let Some(content) = a.text.as_deref().filter(|t| !t.is_empty() && r.w > 2.0 && r.h > 2.0) else { return };
     s.fill(rounded_rect(r, 3.0), a.color);
     let room = r.expand2(-3.0, -2.0);
+    if !room.has_area() {
+        return;
+    }
     let ink = a.color.contrast(0.55);
     let mut size = a.font_size.max(8.0);
     loop {
         let layout = text::Layout::wrapped(content, room.w, size, ink, 500);
         if layout.size().1 <= room.h || size <= 8.0 {
-            return layout.draw(s, room.min(), None);
+            // The minimum font size can still wrap to several lines. WPF clips
+            // those glyphs to the inset rectangle so they never cover a neighbor.
+            let Some((x, y, w, h)) = s.device_box(room) else { return };
+            let transform = s.transform.post_translate(-x as f32, -y as f32);
+            let Some(mut layer) = Surface::new(w, h, transform) else { return };
+            layout.draw(&mut layer, room.min(), None);
+            let Some(mut mask) = tiny_skia::Mask::new(w, h) else { return };
+            let Some(path) = rounded_rect(room, 0.0) else { return };
+            mask.fill_path(&path, FillRule::Winding, true, transform);
+            layer.pixmap.apply_mask(&mask);
+            s.pixmap.draw_pixmap(x, y, layer.pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            return;
         }
         size = (size - 1.0).max(8.0);
     }

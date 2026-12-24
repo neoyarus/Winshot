@@ -150,15 +150,8 @@ impl Chord {
             && (self.modifiers != 0 || matches!(self.key_code, 0x2c | 0x70..=0x87))
     }
     pub fn label(self) -> String {
-        let mut key = String::new();
-        for (mask, name) in [(2, "Ctrl+"), (1, "Alt+"), (4, "Shift+"), (8, "Win+")] {
-            if self.modifiers & mask != 0 {
-                key.push_str(name);
-            }
-        }
-        key.push_str(&match self.key_code {
+        let key = match self.key_code {
             0x70..=0x87 => format!("F{}", self.key_code - 0x6f),
-            b'A'..=b'Z' | b'0'..=b'9' => (self.key_code as char).to_string(),
             0x2c => "PrtScn".into(),
             0x20 => "Space".into(),
             0x0d => "Enter".into(),
@@ -174,21 +167,48 @@ impl Chord {
             0x22 => "PgDn".into(),
             0x23 => "End".into(),
             0x24 => "Home".into(),
-            0xbc => ",".into(),
-            0xbe => ".".into(),
-            0xbf => "/".into(),
-            0xba => ";".into(),
-            0xdb => "[".into(),
-            0xdd => "]".into(),
-            0xdc => "\\".into(),
-            0xbd => "-".into(),
-            0xbb => "=".into(),
-            0xc0 => "§".into(),
-            0xde => "'".into(),
-            code => format!("Key {code}"),
-        });
-        key
+            code => layout_key_name(code).unwrap_or_else(|| format!("Key {code}")),
+        };
+        winshot_resources::shortcut_display(
+            self.modifiers & 2 != 0,
+            self.modifiers & 8 != 0,
+            self.modifiers & 1 != 0,
+            self.modifiers & 4 != 0,
+            &key,
+        )
     }
+}
+
+/// Resolve the unmodified key in the current Windows keyboard layout. This
+/// uses a blank key state and flag 4 to leave pending dead keys untouched.
+fn layout_key_name(code: u8) -> Option<String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyNameTextW, GetKeyboardLayout, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, ToUnicodeEx,
+    };
+    let code = u32::from(code);
+    let layout = unsafe { GetKeyboardLayout(0) };
+    let scan = unsafe { MapVirtualKeyExW(code, MAPVK_VK_TO_VSC_EX, layout) };
+    let mut buf = [0u16; 64];
+    let n = unsafe {
+        ToUnicodeEx(
+            code,
+            scan & 255,
+            [0u8; 256].as_ptr(),
+            buf.as_mut_ptr(),
+            8,
+            4,
+            layout,
+        )
+    };
+    if n != 0 && n <= 8 {
+        let key = String::from_utf16_lossy(&buf[..n.max(1) as usize]);
+        if !key.chars().any(char::is_control) {
+            return Some(key.to_uppercase());
+        }
+    }
+    let info = ((scan & 255) << 16) | (u32::from(scan >= 0xe000) << 24);
+    let n = unsafe { GetKeyNameTextW(info as i32, buf.as_mut_ptr(), buf.len() as i32) };
+    (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,6 +217,7 @@ pub enum Request {
     Args(Vec<String>),
     Open(PathBuf),
     Edit(String),
+    CopyHistory(String),
     Translate(String),
     Delay(u32),
     Reopen,
@@ -206,7 +227,7 @@ pub enum Request {
 /// back into command-line option parsing or the Windows shell.
 pub fn argument(raw: &str, url_scheme: bool) -> Option<Request> {
     use Action::*;
-    if raw.is_empty() || raw.contains('\0') {
+    if raw.trim().is_empty() || raw.contains('\0') {
         return None;
     }
     if raw == "--reopen" {
@@ -234,10 +255,17 @@ pub fn argument(raw: &str, url_scheme: bool) -> Option<Request> {
         if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
             return None;
         }
+        // These are URI components, not an HTML form. A literal plus
+        // belongs to the filename and only percent escapes are decoded.
         let value = |key: &str| {
-            url.query_pairs()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.into_owned())
+            let query = url.query()?.replace('+', "%2B");
+            query
+                .split('&')
+                .filter(|item| item.contains('='))
+                .find_map(|item| {
+                    let (k, v) = url::form_urlencoded::parse(item.as_bytes()).next()?;
+                    (k == key).then(|| v.into_owned())
+                })
                 .filter(|s| !s.is_empty() && !s.contains('\0'))
         };
         return Some(Request::Action(
@@ -298,6 +326,7 @@ pub fn forward_arguments(args: Vec<String>) -> Vec<String> {
         return vec!["--reopen".into()];
     }
     args.into_iter()
+        .filter(|s| !s.trim().is_empty())
         .map(|s| {
             if s.starts_with("--")
                 || s.get(..8)
@@ -344,9 +373,41 @@ mod tests {
         assert_eq!(argument("winshot://record", false), None);
     }
     #[test]
+    fn original_uri_decoding_keeps_plus_unicode_and_the_first_matching_value() {
+        let expected = Request::Open(r"C:\C++\Été + 雪 & 100%.png".into());
+        for uri in [
+            "winshot://open?%66ile=C%3A%5CC++%5C%C3%89t%C3%A9%20+%20%E9%9B%AA%20%26%20100%25.png",
+            "winshot://open?file&file=C%3A%5CC%2B%2B%5CÉté%20+%20雪%20%26%20100%25.png&file=D%3A%5Cother.png",
+            "file:///C:/C++/%C3%89t%C3%A9%20+%20%E9%9B%AA%20%26%20100%25.png",
+        ] {
+            assert_eq!(argument(uri, true), Some(expected.clone()), "{uri}");
+        }
+        assert_eq!(
+            argument("winshot://open?file=&file=C:/other.png", true),
+            None
+        );
+        assert_eq!(
+            argument("winshot://open?file=C:/bad%00name.png", true),
+            None
+        );
+        assert_eq!(
+            argument("winshot://ocr-translate?target=%20ja%20&target=en", true),
+            Some(Request::Translate("ja".into()))
+        );
+        assert_eq!(argument("   ", true), None);
+        assert!(forward_arguments(vec![" ".to_owned()]).is_empty());
+        assert_eq!(forward_arguments(vec![]), ["--reopen"]);
+    }
+
+    #[test]
     fn shortcuts() {
-        assert_eq!(Action::Area.defaults()[0].label(), "Ctrl+Shift+X");
-        assert_eq!(Action::Area.defaults()[2].label(), "Shift+Win+S");
+        assert!(
+            Action::Area.defaults()[0]
+                .label()
+                .starts_with("Ctrl+Shift+")
+        );
+        assert!(Action::Area.defaults()[2].label().starts_with("Win+Shift+"));
+        assert_eq!(Chord::new(0x70, 15).label(), "Ctrl+Win+Alt+Shift+F1");
         assert!(Chord::new(0x2c, 0).valid());
         assert!(Chord::new(0x87, 0).valid());
         assert_eq!(Chord::new(0x87, 0).label(), "F24");

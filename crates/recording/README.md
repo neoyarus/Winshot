@@ -32,10 +32,12 @@ fn main() -> anyhow::Result<()> {
 | `pause(&self)`, `resume(&self)`, `is_paused(&self)` | Paused time is absent from the video, the sound and the sidecar. |
 | `elapsed(&self) -> Duration` | Length so far, without pauses. |
 | `live_camera(&self) -> Option<LiveCamera>` | Access the recording's own camera stream and adjust its placement. |
+| `live_effects(&self, highlight, scale) -> Option<LiveEffects>` | Preview the already enabled recording effects. A recording has one preview receiver. |
 | `region(&self) -> Region` | What is really recorded: clipped to one screen, with even sides. |
 | `is_finished(&self) -> bool` | True when the recording ended by itself. Poll it, then call `stop` to get the reason. |
 | `warnings(&self) -> Vec<String>` | Problems that did not end the recording, such as a missing camera or an unplugged microphone. |
 | `stop(self) -> Result<PathBuf>` | Finishes the file. |
+| `stop_with_warnings(self)` | Returns the result and all warnings, including those from the last samples. |
 | `stop_with_progress(self, FnMut(f64)) -> Result<PathBuf>` | The same, with 0 to 1 while a GIF is made. |
 | `cancel(self)` | Stops and deletes everything. |
 
@@ -45,6 +47,17 @@ fn main() -> anyhow::Result<()> {
   the file is completed and `stop` returns an `Interrupted` error with its path.
 - Windows of the app itself appear in the recording unless they use
   `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`.
+
+## Winshot sessions
+
+The desktop app records each take to `Recordings/<id>/<name>.mp4` under its local data directory.
+The adjacent `session.json` records the original filename, creation time and status. Save and Reveal copy
+from that private take to the chosen destination. GIF conversion also preserves the take. Opening a GIF
+recording in Studio loads the editable MP4 and selects GIF for export. A recording with microphone and
+system tracks offers independent volume controls, Merge Audio and Keep Separate.
+
+Calling `Recorder::start` directly with a GIF path still produces a standalone GIF. The application uses
+the MP4 entry point and calls the conversion or mixing functions separately for cancellation and recovery.
 
 ## Config
 
@@ -88,9 +101,11 @@ During recording, clone the handle returned by `Recorder::live_camera()`. It sha
 ## Other functions
 
 - `microphones()` and `cameras()` list devices as `Device { id, name }` without opening them.
+- `EndpointMeter::start(device)` reads the existing Windows peak indicator without opening a microphone stream.
 - `LevelMeter::start(device, on_level)` reports the microphone's peak level until dropped.
 - `convert_to_gif(source, output, fps, scale, progress)`: `progress` returns false to cancel.
 - `mix_audio(source, output, volumes)` combines the audio tracks without re-encoding the video.
+- `mix_audio_with_progress(source, output, volumes, progress)` also supports cancellation before publication.
 - `video_info(path)` returns the size, duration and number of audio tracks.
 - `Sidecar::load(video)` and `Sidecar::path_for(video)` read the file below.
 

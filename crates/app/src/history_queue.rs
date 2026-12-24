@@ -1,5 +1,5 @@
-//! All asynchronous history mutations use one FIFO. Synchronous editor saves
-//! and single-entry deletes wait for earlier work without pumping UI events.
+//! History mutations and editor saves share one bounded FIFO. Single-entry
+//! deletes wait for earlier work without pumping UI events.
 
 use crate::host::{Host, Role};
 use anyhow::{Result, bail};
@@ -37,14 +37,18 @@ impl Default for HistoryQueue {
 }
 
 impl HistoryQueue {
-    fn submit(&self, run: impl FnOnce() + Send + 'static) {
+    pub(crate) fn has_pending_saves(&self) -> bool {
+        self.pending.iter().any(|slot| slot.strong_count() != 0)
+    }
+
+    pub(crate) fn submit(&self, run: impl FnOnce() + Send + 'static) {
         if let Err(disconnected) = self.tx.send(Box::new(run)) {
             // All jobs must report completion to let the host shut down.
             (disconnected.0)();
         }
     }
 
-    fn reserve(&mut self, bytes: usize) -> Result<Arc<usize>> {
+    pub(crate) fn reserve(&mut self, bytes: usize) -> Result<Arc<usize>> {
         let mut used = 0usize;
         self.pending.retain(|slot| {
             if let Some(bytes) = slot.upgrade() {
@@ -188,6 +192,49 @@ mod tests {
     }
 
     #[test]
+    fn startup_applies_configured_retention_before_later_captures() -> Result<()> {
+        let (dir, first) = host()?;
+        for n in 1..=3 {
+            first.history.save(&shot(n), None, 10, true)?;
+        }
+        drop(first);
+        let mut prefs = Prefs::default();
+        prefs.set("historySize", 2);
+        let host = Host::create(Paths::isolated(dir.path()), prefs, true)?;
+        host.wait_for_history()?;
+        let rows = host.history.list(true)?;
+        assert_eq!(rows.iter().map(|row| row.width).collect::<Vec<_>>(), [3, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn guard_is_held_until_the_last_history_write_completes() -> Result<()> {
+        let (_dir, mut app) = host()?;
+        let resume = pause_worker(&app);
+        assert!(!app.history_queue.has_pending_saves());
+        app.remember(shot(42), Output::Copy);
+        assert!(app.history_queue.has_pending_saves());
+        resume.send(())?;
+        app.wait_for_history()?;
+        app.tick();
+        assert!(!app.history_queue.has_pending_saves());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_overlay_copy_respects_the_editor_and_thumbnail_preferences() -> Result<()> {
+        let (_dir, mut host) = host()?;
+        host.prefs.set("quickCaptureOpenEditor", true);
+        host.prefs.set("showFloatingThumbnail", false);
+        host.remember(shot(31), Output::Copy);
+        host.wait_for_history()?;
+        host.tick();
+        assert!(host.has(Role::Editor));
+        assert!(!host.has(Role::Preview));
+        Ok(())
+    }
+
+    #[test]
     fn clear_waits_for_the_old_capture_and_preserves_the_next() -> Result<()> {
         let (_dir, mut host) = host()?;
         let resume = pause_worker(&host);
@@ -203,7 +250,7 @@ mod tests {
         );
         host.request(Request::Action(Action::ClearHistory))?;
         // Pin has no floating thumbnail, so this uses no native UI.
-        host.remember(shot(22), Output::Pin, None);
+        host.remember(shot(22), Output::Pin);
         resume.send(())?;
         host.wait_for_history()?;
         host.tick();
@@ -219,7 +266,7 @@ mod tests {
         let (_dir, mut host) = host()?;
         host.prefs.set("quickCaptureOpenEditor", true);
         host.prefs.set("showFloatingThumbnail", false);
-        host.remember(shot(15), Output::Confirm, None);
+        host.remember(shot(15), Output::Confirm);
         host.wait_for_history()?;
         assert_eq!(host.history.list(true)?.len(), 1);
         host.clear_history();
@@ -235,7 +282,7 @@ mod tests {
         let (_dir, mut host) = host()?;
         let resume = pause_worker(&host);
         for width in 10..14 {
-            host.remember(shot(width), Output::Pin, None);
+            host.remember(shot(width), Output::Pin);
         }
         host.prune_history(1, false);
         resume.send(())?;
@@ -313,7 +360,7 @@ mod tests {
             results.try_recv()?.unwrap_err().to_string(),
             "Synthetic write failure"
         );
-        host.remember(shot(31), Output::Pin, None);
+        host.remember(shot(31), Output::Pin);
         host.wait_for_history()?;
         host.tick();
         assert_eq!(host.history.list(true)?[0].width, 31);

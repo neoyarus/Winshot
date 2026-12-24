@@ -12,6 +12,7 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Default)]
 pub struct Raster {
     textures: HashMap<TextureId, Texture>,
+    transparent: bool,
 }
 
 struct Texture {
@@ -21,6 +22,14 @@ struct Texture {
 }
 
 impl Raster {
+    /// Use premultiplied alpha for a layered Win32 surface.
+    pub(crate) fn transparent() -> Self {
+        Self {
+            transparent: true,
+            ..Default::default()
+        }
+    }
+
     /// Size is in physical pixels. Even skipped frames consume their texture
     /// changes. A texture released in this frame is valid until after paint.
     pub fn frame(
@@ -38,7 +47,9 @@ impl Raster {
                 let scale = output.pixels_per_point;
                 ensure!(scale.is_finite() && scale > 0., "Invalid egui pixel scale");
                 let mut dst = RgbaImage::new(size[0], size[1]);
-                dst.as_mut().as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
+                if !self.transparent {
+                    dst.as_mut().as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
+                }
                 for item in ctx.tessellate(output.shapes, scale) {
                     let Primitive::Mesh(mesh) = item.primitive else {
                         bail!("A GPU paint callback cannot be drawn in a headless snapshot");
@@ -392,7 +403,7 @@ fn draw_rows(
     });
 }
 
-/// Premultiplied gamma-space source over an opaque destination. Saturate
+/// Premultiplied gamma-space source over a premultiplied destination. Saturate
 /// additive colors just like Color32::blend.
 #[inline]
 fn over(pixel: &mut [u8; 4], color: Color32) {
@@ -400,7 +411,7 @@ fn over(pixel: &mut [u8; 4], color: Color32) {
         *pixel = color.to_array();
     } else {
         let keep = u16::from(255 - color.a());
-        for i in 0..3 {
+        for i in 0..4 {
             let background = (u16::from(pixel[i]) * keep + 127) / 255;
             pixel[i] = color[i].saturating_add(background as u8);
         }

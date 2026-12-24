@@ -1,21 +1,26 @@
 //! The editor itself: it owns the project, the preview and the export, and lays out the window.
 
+mod actions;
 mod icons;
 mod inspector;
+mod preferences;
 mod stage;
 mod style;
 mod timeline;
+mod window;
+pub use window::WindowCommand;
 
 use crate::audio::Track;
 use crate::captions;
 use crate::document::{self, Document};
-use crate::export::{self, Fidelity, Format, Job, Settings};
-use crate::media::Media;
+use crate::export::{self, Fidelity, Format, Job, Publication, Settings};
+use crate::media::{FileStamp, Media};
 use crate::model::*;
 use crate::player::Player;
 use crate::raster::Image;
 use crate::render::Options;
 use crate::timing::TimeMap;
+pub use actions::{StudioAction, StudioFile};
 use anyhow::Result;
 use egui::{Align2, Color32, Key, Modifiers, Rect, Sense, TextureHandle, Ui, pos2, vec2};
 use icons::Icon;
@@ -34,6 +39,43 @@ const STAGE_BAR: f32 = 44.0;
 const TRANSPORT: f32 = 50.0;
 const SAVE_DELAY: Duration = Duration::from_millis(1200);
 
+/// egui-winit substitutes clipboard commands for Ctrl+C/X/V. Give custom
+/// editor bindings first refusal and consume a duplicate physical event too.
+fn take_key(input: &mut egui::InputState, modifiers: Modifiers, key: Key) -> bool {
+    let physical = |event: &egui::Event| match event {
+        egui::Event::Key {
+            key: actual,
+            modifiers: held,
+            pressed: true,
+            ..
+        } if *actual == key => Some(*held),
+        _ => None,
+    };
+    let clipboard = |event: &egui::Event| {
+        matches!(
+            (event, key),
+            (egui::Event::Copy, Key::C)
+                | (egui::Event::Cut, Key::X)
+                | (egui::Event::Paste(_), Key::V)
+        )
+    };
+    let explicit = input.events.iter().find_map(physical);
+    let held = explicit.unwrap_or_else(|| {
+        // A menu command has no key event and can arrive with no modifiers.
+        if input.modifiers.is_none() {
+            Modifiers::COMMAND
+        } else {
+            input.modifiers
+        }
+    });
+    let count = input.events.len();
+    input.events.retain(|event| {
+        !physical(event).is_some_and(|held| held.matches_exact(modifiers))
+            && !(clipboard(event) && held.matches_exact(modifiers))
+    });
+    input.events.len() != count
+}
+
 fn saved_to(path: &Path) -> String {
     // Only the format string goes through platform and language adaptation.
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -49,6 +91,12 @@ enum Dialog {
     ExportSubtitles,
 }
 
+struct Picker {
+    kind: Dialog,
+    settings: Settings,
+    project: Project,
+}
+
 /// News from the threads that load things in the background.
 enum Event {
     Thumbnail(usize, egui::ColorImage),
@@ -57,6 +105,7 @@ enum Event {
     Wallpaper(PathBuf, egui::ColorImage),
     Picked(Dialog, Option<PathBuf>),
     Captions(u64, Result<Vec<Caption>>),
+    SubtitlesSaved(Result<PathBuf>),
 }
 
 /// Sends events and wakes the UI to look at them.
@@ -83,6 +132,7 @@ struct Status {
 struct Task {
     id: u64,
     cancel: Arc<AtomicBool>,
+    original: Vec<Caption>,
 }
 
 impl Drop for Task {
@@ -94,6 +144,8 @@ impl Drop for Task {
 struct Export {
     job: Job,
     project: Arc<Project>,
+    settings: Settings,
+    action: Option<StudioAction>,
 }
 
 /// The Studio video editor for one recording.
@@ -121,15 +173,22 @@ pub struct Studio {
 
     events: (Sender<Event>, Receiver<Event>),
     closing: Arc<AtomicBool>,
-    dialog: bool,
+    dialog: Option<Picker>,
     transcribing: Option<Task>,
+    saving_subtitles: bool,
     tasks: u64,
 
     settings: Settings,
+    save_hint: Option<PathBuf>,
+    recording_folder: Option<PathBuf>,
+    preferences: serde_json::Map<String, serde_json::Value>,
+    undo_keys: Vec<egui::KeyboardShortcut>,
+    redo_keys: Vec<egui::KeyboardShortcut>,
     export_panel: bool,
     export: Option<Export>,
     exported: Option<PathBuf>,
-    last_export: Option<(PathBuf, Project, Settings)>,
+    action: Option<StudioAction>,
+    last_export: Option<(PathBuf, FileStamp, Project, Settings)>,
     status: Option<Status>,
     save_at: Option<Instant>,
 }
@@ -186,8 +245,18 @@ impl Studio {
         Self::prepare_in(path, &document::projects_root())
     }
 
-    fn prepare_in(path: PathBuf, projects: &Path) -> Result<PreparedVideo> {
-        let media = Media::open(&path)?;
+    pub fn prepare_in(path: PathBuf, projects: &Path) -> Result<PreparedVideo> {
+        Self::prepare_with_progress(path, projects, |_| true)
+    }
+
+    /// Prepare the input on a worker. Returning false from the callback
+    /// cancels a pending copy when the editor is closed.
+    pub fn prepare_with_progress(
+        path: PathBuf,
+        projects: &Path,
+        progress: impl FnMut(f32) -> bool,
+    ) -> Result<PreparedVideo> {
+        let media = Media::prepare(&path, progress)?;
         let title = path
             .file_stem()
             .unwrap_or_default()
@@ -220,13 +289,23 @@ impl Studio {
             families: vec![crate::text::SYSTEM_FONT.into()],
             events: channel(),
             closing: Arc::new(AtomicBool::new(false)),
-            dialog: false,
+            dialog: None,
             transcribing: None,
+            saving_subtitles: false,
             tasks: 0,
             settings: Settings::default(),
+            save_hint: None,
+            recording_folder: None,
+            preferences: Default::default(),
+            undo_keys: vec![egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::Z)],
+            redo_keys: vec![
+                egui::KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
+                egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::Y),
+            ],
             export_panel: false,
             export: None,
             exported: None,
+            action: None,
             last_export: None,
             status: None,
             save_at: None,
@@ -244,9 +323,12 @@ impl Studio {
         self.exported.take()
     }
 
-    /// True while an export or a transcription runs.
+    /// Includes native pickers until their results have been handled.
     pub fn is_busy(&self) -> bool {
-        self.export.is_some() || self.transcribing.is_some()
+        self.export.is_some()
+            || self.transcribing.is_some()
+            || self.dialog.is_some()
+            || self.saving_subtitles
     }
 
     /// True when the project differs from how it was opened or last exported.
@@ -256,10 +338,19 @@ impl Studio {
 
     /// Draws the editor into all of the available space.
     pub fn show(&mut self, ui: &mut Ui) {
+        self.show_contents(ui, false);
+    }
+
+    /// Integrate the window controls directly into the editor toolbar.
+    pub fn show_window(&mut self, ui: &mut Ui) -> Option<WindowCommand> {
+        self.show_contents(ui, true)
+    }
+
+    fn show_contents(&mut self, ui: &mut Ui, window: bool) -> Option<WindowCommand> {
         let area = ui.available_rect_before_wrap();
         ui.allocate_rect(area, Sense::hover());
         if area.width() < 200.0 || area.height() < 200.0 {
-            return;
+            return None;
         }
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -272,17 +363,24 @@ impl Studio {
         ui.painter().rect_filled(area, 0, WINDOW);
 
         self.start(ui.ctx());
+        let picking = self.dialog.is_some();
         self.collect(ui.ctx());
+        if picking {
+            // The native dialog runs on another thread, so it cannot disable
+            // this editor for us. Do not replay queued clicks on dismissal.
+            ui.disable();
+        }
+        let before = self.settings;
+        let look = self.doc.project.look.clone();
         self.keys(ui);
         self.typing = false;
 
         // Typing before a press and the drag after it are separate undo steps.
-        if ui.input(|i| i.pointer.any_pressed()) {
-            self.doc.settle();
+        if ui.input(|i| i.pointer.any_pressed()) && self.doc.settle() {
+            self.schedule_save(ui.ctx());
         }
 
-        let wanted = Timeline::height(&self.doc).clamp(230.0, (area.height() * 0.3).max(230.0));
-        let tracks = (area.height() - 366.0).clamp(180.0, wanted);
+        let tracks = (area.height() - 366.0).clamp(180.0, 230.);
         let row = |top: f32, bottom: f32| {
             Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), bottom))
         };
@@ -300,7 +398,7 @@ impl Studio {
         self.show_stage(ui, stage);
         let zoom = self.show_transport(ui, transport);
         self.show_timeline(ui, timeline, zoom);
-        self.show_top_bar(ui, bar);
+        let command = self.show_top_bar(ui, bar, window);
         let line = egui::Stroke::new(1.0_f32, SEPARATOR);
         ui.painter().hline(area.x_range(), bar.bottom(), line);
         ui.painter().hline(area.x_range(), transport.top(), line);
@@ -311,8 +409,10 @@ impl Studio {
         if !busy && self.doc.settle() {
             self.schedule_save(ui.ctx());
         }
+        self.remember_changes(before, &look);
         self.autosave();
         self.refresh_preview(ui, stage);
+        command
     }
 
     fn time(&self) -> f64 {
@@ -429,16 +529,43 @@ impl Studio {
                     self.wallpapers.push((path, Some(texture)));
                 }
                 Event::Picked(dialog, path) => {
-                    self.dialog = false;
+                    if self
+                        .dialog
+                        .as_ref()
+                        .is_none_or(|picker| picker.kind != dialog)
+                    {
+                        continue;
+                    }
+                    let picker = self.dialog.take().unwrap();
                     if let Some(path) = path {
-                        self.picked(ctx, dialog, path);
+                        if matches!(dialog, Dialog::Export | Dialog::ExportSubtitles)
+                            && (picker.settings != self.settings
+                                || picker.project != self.doc.project)
+                        {
+                            self.complain(tr("The project changed. Choose Save As again."));
+                        } else {
+                            self.picked(ctx, dialog, path);
+                        }
+                    }
+                }
+                Event::SubtitlesSaved(result) => {
+                    self.saving_subtitles = false;
+                    match result {
+                        Ok(path) => self.say(saved_to(&path)),
+                        Err(error) => self.complain(format!("{} · {error}", tr("Save failed"))),
                     }
                 }
                 Event::Captions(id, result) => {
                     if self.transcribing.as_ref().is_none_or(|t| t.id != id) {
                         continue;
                     }
-                    self.transcribing = None;
+                    let task = self.transcribing.take().unwrap();
+                    if task.original != self.doc.project.captions {
+                        self.complain(tr(
+                            "Captions changed during transcription. Your edits were kept.",
+                        ));
+                        continue;
+                    }
                     match result {
                         Ok(found) if found.is_empty() => {
                             self.complain(tr("No speech was recognized"))
@@ -470,11 +597,20 @@ impl Studio {
         if let Some(result) = self.export.as_ref().and_then(|e| e.job.finished()) {
             let export = self.export.take().unwrap();
             match result {
-                Ok(path) => {
+                Ok(_) if export.action.is_some() => {
+                    self.action = export.action;
+                }
+                Ok((path, stamp)) => {
                     self.doc.mark_clean(&export.project);
                     self.say(saved_to(&path));
-                    self.last_export =
-                        Some((path.clone(), (*export.project).clone(), self.settings));
+                    self.last_export = stamp.map(|stamp| {
+                        (
+                            path.clone(),
+                            stamp,
+                            (*export.project).clone(),
+                            export.settings,
+                        )
+                    });
                     self.exported = Some(path);
                 }
                 Err(error) if export::was_cancelled(&error) => self.say(tr("Cancelled")),
@@ -524,6 +660,7 @@ impl Studio {
             scale,
             still_camera: stage::is_spatial(self.doc.selection) && !playing,
             uncropped: self.stage.cropping,
+            hidden_text: self.stage.editing(),
         };
         if self
             .shown
@@ -616,12 +753,12 @@ impl Studio {
     fn add_blur(&mut self, time: f64) {
         self.pause();
         self.doc.add_censor(time);
-        if let Some((start, _)) = self.doc.selection.and_then(|s| self.doc.range(s)) {
-            self.seek(start.max(time.min(self.doc.duration())));
+        if let Some((start, end)) = self.doc.selection.and_then(|s| self.doc.range(s)) {
+            self.seek((start + 0.3).min(end));
         }
     }
 
-    /// Puts the selected text on screen and the keyboard in its field.
+    /// Put the selected title on screen and edit it directly on the stage.
     fn edit_text(&mut self) {
         let Some((start, end)) = self.doc.selection.and_then(|s| self.doc.range(s)) else {
             return;
@@ -630,7 +767,7 @@ impl Studio {
         if !(start..end).contains(&self.time()) {
             self.seek((start + end) / 2.0);
         }
-        self.focus_text = true;
+        self.stage.begin_edit(&self.doc);
     }
 
     fn generate_captions(&mut self) {
@@ -641,6 +778,7 @@ impl Studio {
         let task = Task {
             id: self.tasks,
             cancel: Arc::new(AtomicBool::new(false)),
+            original: self.doc.project.captions.clone(),
         };
         let (id, cancel) = (task.id, task.cancel.clone());
         let (post, max) = (self.post(&ctx), self.doc.project.look.captions.max_words);
@@ -653,13 +791,28 @@ impl Studio {
     }
 
     fn open_dialog(&mut self, dialog: Dialog) {
-        let Some(ctx) = self.context.clone().filter(|_| !self.dialog) else {
+        let Some(ctx) = self.context.clone().filter(|_| self.dialog.is_none()) else {
             return;
         };
-        self.dialog = true;
+        if dialog == Dialog::ExportSubtitles && self.saving_subtitles {
+            return;
+        }
+        self.pause();
+        self.stage.commit_edit(&mut self.doc);
+        self.dialog = Some(Picker {
+            kind: dialog,
+            settings: self.settings,
+            project: self.doc.project.clone(),
+        });
         self.export_panel = false;
         let post = self.post(&ctx);
-        let folder = self.doc.source.media.path.parent().map(Path::to_path_buf);
+        let folder = if matches!(dialog, Dialog::Export | Dialog::ExportSubtitles)
+            && self.save_hint.is_some()
+        {
+            self.save_hint.clone()
+        } else {
+            self.doc.source.media.path.parent().map(Path::to_path_buf)
+        };
         let (title, format) = (self.title.clone(), self.settings.format);
         std::thread::spawn(move || {
             let mut picker = rfd::FileDialog::new().set_title(tr(match dialog {
@@ -677,11 +830,16 @@ impl Studio {
                     let extension = format.extension();
                     picker
                         .add_filter(extension.to_uppercase(), &[extension])
-                        .set_file_name(format!("{title} edited.{extension}"))
+                        .set_file_name(format!("{title}.{extension}"))
                         .save_file()
                 }
                 Dialog::Background => picker
-                    .add_filter(tr("Image"), &["png", "jpg", "jpeg", "webp", "gif"])
+                    .add_filter(
+                        tr("Image"),
+                        &[
+                            "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic",
+                        ],
+                    )
                     .pick_file(),
                 Dialog::Camera => picker
                     .add_filter(
@@ -701,7 +859,10 @@ impl Studio {
 
     fn picked(&mut self, ctx: &egui::Context, dialog: Dialog, path: PathBuf) {
         match dialog {
-            Dialog::Export => self.export_to(ctx, path),
+            Dialog::Export => match Publication::confirmed(&path) {
+                Ok(mode) => self.start_export(ctx, path, None, mode),
+                Err(error) => self.complain(format!("{} · {error}", tr("Save failed"))),
+            },
             Dialog::Background => {
                 if let Err(error) = self.doc.import_background(&path) {
                     self.complain(format!("{} · {error}", tr("Import failed")));
@@ -728,27 +889,44 @@ impl Studio {
                 }
             }
             Dialog::ExportSubtitles => {
-                let srt =
-                    captions::to_srt(&self.doc.project.captions, &TimeMap::new(&self.doc.project));
-                match std::fs::write(&path, srt) {
-                    Ok(()) => self.say(saved_to(&path)),
-                    Err(error) => self.complain(format!("{} · {error}", tr("Save failed"))),
-                }
+                let publication = match Publication::confirmed(&path) {
+                    Ok(mode) => mode,
+                    Err(error) => return self.complain(format!("{} · {error}", tr("Save failed"))),
+                };
+                self.saving_subtitles = true;
+                let project = self.doc.project.clone();
+                let closing = self.closing.clone();
+                let post = self.post(ctx);
+                std::thread::spawn(move || {
+                    let saved = export::save_subtitles(&project, &path, publication, &closing)
+                        .map(|()| path);
+                    post.send(Event::SubtitlesSaved(saved));
+                });
             }
         }
     }
 
-    /// Beside the recording, under a name that is still free.
-    fn default_destination(&self) -> PathBuf {
-        let folder = self
-            .doc
-            .source
-            .media
-            .path
-            .parent()
-            .unwrap_or(Path::new("."));
+    /// The Windows host supplies a recording folder or asks where to save.
+    /// Standalone uses of the widget retain the original Rust fallback.
+    fn default_destination(&self) -> Option<PathBuf> {
+        let (folder, name) = if self.save_hint.is_some() {
+            let folder = self
+                .recording_folder
+                .as_ref()
+                .filter(|path| path.is_dir())?;
+            (folder.as_path(), self.title.clone())
+        } else {
+            (
+                self.doc
+                    .source
+                    .media
+                    .path
+                    .parent()
+                    .unwrap_or(Path::new(".")),
+                format!("{} edited", self.title),
+            )
+        };
         let extension = self.settings.format.extension();
-        let name = format!("{} edited", self.title);
         (1..)
             .map(|n| {
                 folder.join(if n == 1 {
@@ -758,29 +936,30 @@ impl Studio {
                 })
             })
             .find(|path| !path.exists())
-            .expect("some number is free")
     }
 
     fn save(&mut self, ctx: &egui::Context) {
-        // Saving the same thing again replaces the last export instead of piling up copies.
-        let again = self
-            .last_export
-            .as_ref()
-            .filter(|(path, project, settings)| {
-                path.exists() && *project == self.doc.project && *settings == self.settings
-            });
-        match again.map(|(path, ..)| path.clone()) {
+        match self.current_export() {
             Some(path) => {
                 self.say(saved_to(&path));
                 self.exported = Some(path);
                 self.export_panel = false;
             }
-            None => self.export_to(ctx, self.default_destination()),
+            None => match self.default_destination() {
+                Some(path) => self.start_export(ctx, path, None, Publication::New),
+                None => self.open_dialog(Dialog::Export),
+            },
         }
     }
 
-    fn export_to(&mut self, ctx: &egui::Context, path: PathBuf) {
-        if self.export.is_some() {
+    fn start_export(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        action: Option<StudioAction>,
+        publication: Publication,
+    ) {
+        if self.export.is_some() || self.dialog.is_some() {
             return;
         }
         self.export_panel = false;
@@ -793,29 +972,50 @@ impl Studio {
             project.clone(),
             self.settings,
             path,
+            publication,
             move || repaint.request_repaint(),
         );
-        self.export = Some(Export { job, project });
+        self.export = Some(Export {
+            job,
+            project,
+            settings: self.settings,
+            action,
+        });
     }
 
     fn keys(&mut self, ui: &Ui) {
         let ctx = ui.ctx();
         // `typing` still describes the previous frame, which is when the focus was decided.
-        if self.typing || !ui.is_enabled() || egui::Popup::is_any_open(ctx) {
+        if self.typing
+            || self.stage.editing().is_some()
+            || !ui.is_enabled()
+            || egui::Popup::is_any_open(ctx)
+        {
             return;
         }
         let focused = ctx.memory(|m| m.focused().is_some());
         let pressed =
-            |modifiers: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+            |modifiers: Modifiers, key: Key| ctx.input_mut(|i| take_key(i, modifiers, key));
         let (none, shift, ctrl) = (Modifiers::NONE, Modifiers::SHIFT, Modifiers::COMMAND);
 
-        if pressed(ctrl | shift, Key::Z) || pressed(ctrl, Key::Y) {
+        if self
+            .undo_keys
+            .iter()
+            .any(|s| pressed(s.modifiers, s.logical_key))
+        {
+            self.doc.undo();
+            self.schedule_save(ctx);
+        }
+        if self
+            .redo_keys
+            .iter()
+            .any(|s| pressed(s.modifiers, s.logical_key))
+        {
             self.doc.redo();
             self.schedule_save(ctx);
         }
-        if pressed(ctrl, Key::Z) {
-            self.doc.undo();
-            self.schedule_save(ctx);
+        if pressed(ctrl, Key::C) && self.export.is_none() {
+            self.deliver(ctx, StudioAction::Copy);
         }
         if pressed(ctrl | shift, Key::S) && self.export.is_none() {
             self.open_dialog(Dialog::Export);
@@ -895,17 +1095,23 @@ impl Studio {
 
     // --- Layout ---
 
-    fn show_top_bar(&mut self, ui: &mut Ui, area: Rect) {
+    fn show_top_bar(&mut self, ui: &mut Ui, area: Rect, window: bool) -> Option<WindowCommand> {
         ui.painter().rect_filled(area, 0, WINDOW);
+        let command = if window {
+            window::controls(ui, area)
+        } else {
+            None
+        };
+        let mut buttons = area.shrink2(vec2(16., 0.));
+        if window {
+            buttons.min.x = area.left() + 84.;
+            buttons.max.x -= window::CAPTION;
+        }
         let row = |ui: &mut Ui, layout| {
-            ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(area.shrink2(vec2(16.0, 0.0)))
-                    .layout(layout),
-            )
+            ui.new_child(egui::UiBuilder::new().max_rect(buttons).layout(layout))
         };
         let mut left = row(ui, egui::Layout::left_to_right(egui::Align::Center));
-        left.spacing_mut().item_spacing.x = 4.0;
+        left.spacing_mut().item_spacing.x = 2.0;
         let undo = left.add_enabled_ui(self.doc.can_undo(), |ui| {
             icon_button(ui, Icon::Undo, "Undo", vec2(32.0, 30.0), false)
         });
@@ -922,7 +1128,7 @@ impl Studio {
         }
 
         let mut right = row(ui, egui::Layout::right_to_left(egui::Align::Center));
-        right.set_max_width((area.width() - 116.).max(72.));
+        right.set_max_width((buttons.width() - 84.).max(72.));
         let button = right.add_enabled_ui(self.export.is_none(), |ui| {
             Pill::new("Export")
                 .icon(Icon::Export)
@@ -932,6 +1138,18 @@ impl Studio {
         let button = button.inner;
         if button.clicked() {
             self.export_panel = !self.export_panel;
+        }
+        if right
+            .add_enabled_ui(self.export.is_none(), |ui| {
+                Pill::new("Copy")
+                    .icon(Icon::Copy)
+                    .show(ui)
+                    .on_hover_text(tr("Copy the edited video to the clipboard"))
+            })
+            .inner
+            .clicked()
+        {
+            self.deliver(ui.ctx(), StudioAction::Copy);
         }
         if let Some(export) = &self.export {
             let (cancelling, progress) = (export.job.is_cancelling(), export.job.progress());
@@ -1021,6 +1239,7 @@ impl Studio {
             );
         }
         self.show_export_panel(ui, &button);
+        command
     }
 
     /// An area of its own rather than an egui popup, which would close when the resolution menu opens.
@@ -1068,7 +1287,7 @@ impl Studio {
                                 .abs()
                                 .total_cmp(&(b - settings.scale).abs())
                         });
-                        settings.scale = nearest.unwrap_or(1.0);
+                        let mut selected_scale = nearest.unwrap_or(1.0);
                         let choices: Vec<_> = scales
                             .iter()
                             .map(|&scale| {
@@ -1084,7 +1303,9 @@ impl Studio {
                                 )
                             })
                             .collect();
-                        popup_choice(ui, "resolution", WIDTH, &choices, &mut settings.scale);
+                        if popup_choice(ui, "resolution", WIDTH, &choices, &mut selected_scale) {
+                            settings.scale = selected_scale;
+                        }
                         if settings.format == Format::Mp4 {
                             let qualities = [
                                 (Fidelity::High, "High"),
@@ -1102,27 +1323,83 @@ impl Studio {
                             &self.doc.project,
                             settings.scale,
                         );
-                        let length = clock(TimeMap::new(&self.doc.project).duration());
+                        let map = TimeMap::new(&self.doc.project);
+                        let length = clock(map.duration());
+                        let mut summary = format!("{w}×{h}  ·  {length}");
+                        if let Some(bytes) = export::estimated_bytes(
+                            &self.doc.source,
+                            &self.doc.project,
+                            *settings,
+                            &map,
+                        ) {
+                            summary.push_str(&format!("  ·  ~{}", file_size(bytes)));
+                        }
                         ui.label(
-                            egui::RichText::new(format!("{w}×{h}  ·  {length}"))
+                            egui::RichText::new(summary)
                                 .font(mono(11.0))
                                 .color(SECONDARY),
                         );
                         ui.horizontal(|ui| {
-                            let half = (WIDTH - 8.0) / 2.0;
-                            if Pill::new("Save As…").width(half).show(ui).clicked() {
+                            ui.spacing_mut().item_spacing.x = 8.;
+                            let width = (WIDTH - 16.) / 3.;
+                            if Pill::new("Copy")
+                                .icon(Icon::Copy)
+                                .width(width)
+                                .show(ui)
+                                .clicked()
+                            {
+                                self.deliver(ui.ctx(), StudioAction::Copy);
+                            }
+                            if Pill::new("Save As…").width(width).show(ui).clicked() {
                                 self.open_dialog(Dialog::Export);
                             }
                             if Pill::new("Save")
                                 .icon(Icon::Save)
                                 .tone(Tone::Primary)
-                                .width(half)
+                                .width(width)
                                 .show(ui)
                                 .clicked()
                             {
                                 self.save(ui.ctx());
                             }
                         });
+                        let current = self.current_export();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.;
+                            let width = if current.is_some() {
+                                (WIDTH - 8.) / 2.
+                            } else {
+                                WIDTH
+                            };
+                            if Pill::new("Upload")
+                                .icon(Icon::Upload)
+                                .width(width)
+                                .show(ui)
+                                .clicked()
+                            {
+                                self.deliver(ui.ctx(), StudioAction::Upload);
+                            }
+                            if let Some(path) = &current
+                                && Pill::new("Show in Finder")
+                                    .icon(Icon::Folder)
+                                    .width(width)
+                                    .show(ui)
+                                    .clicked()
+                            {
+                                self.export_panel = false;
+                                self.action = Some(StudioAction::Reveal(path.clone()));
+                            }
+                        });
+                        if let Some(path) = current
+                            && Pill::new("Share")
+                                .icon(Icon::Export)
+                                .width(WIDTH)
+                                .show(ui)
+                                .clicked()
+                        {
+                            self.export_panel = false;
+                            self.action = Some(StudioAction::Share(path));
+                        }
                     });
             });
         let outside = ctx.input(|i| {
@@ -1204,6 +1481,7 @@ impl Studio {
             Some(stage::Request::EditText) => self.edit_text(),
             None => {}
         }
+        self.typing |= self.stage.editing().is_some();
     }
 
     /// Returns a zoom factor when a timeline zoom button was pressed.
@@ -1312,7 +1590,18 @@ impl Studio {
             TERTIARY,
         );
 
-        let mut zoom = None;
+        let mut zoom = ui.input(|i| {
+            if self.typing || self.export_panel || i.modifiers.command || i.modifiers.alt {
+                return None;
+            }
+            if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+                Some(1.6)
+            } else if !i.modifiers.shift && i.key_pressed(Key::Minus) {
+                Some(1. / 1.6)
+            } else {
+                None
+            }
+        });
         let mut right = row(ui, egui::Layout::right_to_left(egui::Align::Center));
         right.set_max_width((area.width() * 0.5 - 164.).max(142.));
         right.spacing_mut().item_spacing.x = 5.0;
@@ -1404,7 +1693,7 @@ impl Drop for Studio {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Relaxed);
         // Closing the window right after an edit must not lose it.
-        let _ = self.doc.save();
+        let _ = self.save_project();
     }
 }
 

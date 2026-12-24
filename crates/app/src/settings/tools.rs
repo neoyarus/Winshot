@@ -3,7 +3,7 @@ use super::{
     config::{ACTIONS, ENABLED_TOOLS, Switches, TOOLS, ToolbarAction},
     widgets::*,
 };
-use crate::{host::Host, preferences::Prefs, style};
+use crate::{host::Host, preferences::Prefs};
 use anyhow::Result;
 use egui::*;
 use winshot_canvas::Color;
@@ -28,26 +28,21 @@ const DEFAULT_COLORS: [Color; 12] = [
     Color::BLACK,
 ];
 
-/// The color picker's swatches. An empty list means the built-in ones, as it does to the canvas.
+/// An absent palette uses defaults. Removing the final swatch saves an empty palette.
 fn palette(prefs: &Prefs) -> Vec<Color> {
-    let saved = prefs
-        .get::<Vec<serde_json::Value>>("presetColors")
-        .unwrap_or_default();
-    let colors: Vec<_> = saved
+    let Some(saved) = prefs.get::<Vec<serde_json::Value>>("presetColors") else {
+        return DEFAULT_COLORS.into();
+    };
+    saved
         .iter()
         .filter_map(|value| {
             value
                 .as_str()
-                .filter(|hex| hex.len() == 6)
+                .filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
                 .and_then(Color::parse_hex)
         })
         .take(MAX_COLORS)
-        .collect();
-    if colors.is_empty() {
-        DEFAULT_COLORS.into()
-    } else {
-        colors
-    }
+        .collect()
 }
 
 fn save_palette(prefs: &mut Prefs, colors: &[Color]) {
@@ -79,9 +74,13 @@ fn set_redacts(prefs: &mut Prefs, id: &str, on: bool) {
 /// Checkboxes in two columns.
 fn switch_grid(ui: &mut Ui, id: &str, items: &[(&str, bool)]) -> Option<(usize, bool)> {
     let mut switched = None;
-    style::group(ui, |ui| {
+    group(ui, |ui| {
         ui.push_id(id, |ui| {
             ui.columns(2, |columns| {
+                for column in columns.iter_mut() {
+                    column.spacing_mut().item_spacing.y = 11.;
+                    column.add_space(3.);
+                }
                 for (index, (label, on)) in items.iter().enumerate() {
                     let mut value = *on;
                     if check(&mut columns[index % 2], &mut value, tr(label)).changed() {
@@ -150,6 +149,10 @@ impl Settings {
             &ToolbarAction::RIGHT.map(|a| (a as i64, a.label())),
         );
 
+        section(ui, "Default Colors");
+        hint(ui, tr("The preset swatches in the color picker."));
+        colors(ui, prefs);
+
         section(ui, "Auto-Redact sensitive data");
         let types: Vec<_> = PII_TYPES
             .iter()
@@ -159,9 +162,6 @@ impl Settings {
             set_redacts(prefs, PII_TYPES[index].0, on);
         }
 
-        section(ui, "Default Colors");
-        hint(ui, tr("The preset swatches in the color picker."));
-        colors(ui, prefs);
         Ok(())
     }
 }
@@ -170,21 +170,21 @@ fn colors(ui: &mut Ui, prefs: &mut Prefs) {
     let mut colors = palette(prefs);
     let mut removed = None;
     let mut changed = false;
-    let removable = colors.len() > 1;
+    if colors.is_empty() {
+        hint(ui, tr("No default colors."));
+    }
     // Swatch and button stay together, so the rows are split here.
-    let per_row = ((ui.available_width() / 78.) as usize).max(1);
+    let per_row = ((ui.available_width() / 72.) as usize).clamp(1, 6);
     for (row, colors) in colors.chunks_mut(per_row).enumerate() {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
+            ui.spacing_mut().item_spacing.x = 0.;
             for (column, color) in colors.iter_mut().enumerate() {
                 let index = row * per_row + column;
                 changed |= color_well(ui, Id::new(("preset color", index)), color, "Color", true);
-                ui.add_enabled_ui(removable, |ui| {
-                    if small_button(ui, "minus.circle.fill", "Delete", 20.).clicked() {
-                        removed = Some(index);
-                    }
-                });
-                ui.add_space(5.);
+                if small_button(ui, "minus.circle.fill", "Delete", 16.).clicked() {
+                    removed = Some(index);
+                }
+                ui.add_space(12.);
             }
         });
     }
@@ -194,7 +194,7 @@ fn colors(ui: &mut Ui, prefs: &mut Prefs) {
             .add_enabled(colors.len() < MAX_COLORS, Button::new(tr("Add Color")))
             .clicked()
         {
-            colors.extend(colors.last().copied());
+            colors.push(colors.last().copied().unwrap_or(Color::RED));
             changed = true;
         }
         if let Some(index) = removed {
@@ -249,6 +249,8 @@ mod tests {
         save_palette(&mut p, &[Color::ORANGE]);
         assert_eq!(p.json()["presetColors"], json!(["FF9F0A"]));
         p.set("presetColors", json!([]));
+        assert!(palette(&p).is_empty());
+        p.remove("presetColors");
         assert_eq!(palette(&p), DEFAULT_COLORS);
     }
 }

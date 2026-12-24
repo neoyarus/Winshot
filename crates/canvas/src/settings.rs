@@ -21,8 +21,8 @@ pub struct Settings {
     #[serde(rename = "lastUsedColorOpacity")]
     pub opacity: f64,
     pub custom_colors: Vec<String>,
-    /// `RRGGBB` swatches of the color picker. Empty means the built-in palette.
-    pub preset_colors: Vec<String>,
+    /// `RRGGBB` swatches. Missing means the built-in palette, [] means none.
+    pub preset_colors: Option<Vec<String>>,
 
     #[serde(rename = "currentStrokeWidth")]
     pub stroke_width: f64,
@@ -97,7 +97,7 @@ impl Default for Settings {
             color: Color::RED,
             opacity: 1.0,
             custom_colors: Vec::new(),
-            preset_colors: Vec::new(),
+            preset_colors: None,
             stroke_width: 3.0,
             line_style: LineStyle::Solid,
             outline_enabled: false,
@@ -159,6 +159,18 @@ impl Settings {
     pub fn from_json(value: &Value) -> Settings {
         let mut merged = serde_json::to_value(Settings::default()).expect("settings are plain data");
         for (key, value) in value.as_object().into_iter().flatten() {
+            if key == "presetColors"
+                && let Some(items) = value.as_array()
+            {
+                let colors: Vec<_> = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| s.len() == 6 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                    .take(24)
+                    .collect();
+                merged[key] = serde_json::json!(colors);
+                continue;
+            }
             if merged.get(key).is_some() {
                 let old = std::mem::replace(&mut merged[key], value.clone());
                 if serde_json::from_value::<Settings>(merged.clone()).is_err() {
@@ -170,7 +182,11 @@ impl Settings {
     }
 
     pub fn to_json(&self) -> Value {
-        serde_json::to_value(self).expect("settings are plain data")
+        let mut value = serde_json::to_value(self).expect("settings are plain data");
+        if self.preset_colors.is_none() {
+            value.as_object_mut().unwrap().remove("presetColors");
+        }
+        value
     }
 
     fn bounded(mut self) -> Settings {
@@ -263,6 +279,8 @@ pub type Translate = Arc<dyn Fn(&str) -> String + Send + Sync>;
 pub struct Config {
     pub theme: Theme,
     pub shortcuts: Shortcuts,
+    /// Include the user's configured tool keys in toolbar hints.
+    pub show_tool_shortcuts: bool,
     /// The tools on the toolbar, in order.
     pub tools: Vec<Tool>,
     /// Grow the image when an annotation is dropped past its edge. For the editor window, not the overlay.
@@ -281,6 +299,7 @@ impl Default for Config {
         Config {
             theme: Theme::DARK,
             shortcuts: Shortcuts::default(),
+            show_tool_shortcuts: false,
             tools: vec![
                 Tool::Select,
                 Tool::Pencil,
@@ -310,6 +329,33 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_empty_and_partly_damaged_palettes_are_distinct() {
+        let empty = Settings::from_json(&serde_json::json!({"presetColors":[]}));
+        assert_eq!(empty.preset_colors, Some(Vec::new()));
+        assert_eq!(empty.to_json()["presetColors"], serde_json::json!([]));
+        let built_in = Settings::from_json(&serde_json::json!({}));
+        assert!(built_in.preset_colors.is_none());
+        assert!(built_in.to_json().get("presetColors").is_none());
+        let saved = Settings::from_json(&serde_json::json!({"presetColors":["0123ab", 0, "abc", "#FFAABB", "556677"]}));
+        assert_eq!(saved.to_json()["presetColors"], serde_json::json!(["0123ab", "556677"]));
+    }
+
+    #[test]
+    fn wpf_tool_preferences_keep_their_names_and_values() {
+        let original = serde_json::json!({
+            "numberStartAt": 15, "numberFormat": 2, "smartMarkerEnabled": true,
+            "pencilPressureEnabled": true, "censorTextOnly": true, "censorMode": 3,
+            "loupeSize": 220.0, "loupeOutlineColor": "#FF436386", "customColors": ["BBEE55"],
+            "stampSize": 90.0, "textFontFamily": "Calibri", "textFontSize": 18.0,
+            "textOutlineEnabled": true, "textOutlineColor": "#FF123456"
+        });
+        let saved = Settings::from_json(&original).to_json();
+        for (key, value) in original.as_object().unwrap() {
+            assert_eq!(saved[key], *value, "lost {key}");
+        }
+    }
 
     #[test]
     fn settings_read_the_csharp_file_and_survive_damage() {

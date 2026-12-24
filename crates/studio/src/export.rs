@@ -1,6 +1,7 @@
 //! Renders the edited video to an MP4 or GIF file on its own thread.
 
 use crate::audio::{Mixer, Track};
+use crate::media::FileStamp;
 use crate::media::{Cancelled, Process, Rate, Temp, YUV_FILTER, check, ffmpeg, file_arg};
 use crate::model::Project;
 use crate::raster::Image;
@@ -9,7 +10,7 @@ use crate::source::{Quality, Renderer, Source};
 use crate::timing::TimeMap;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -65,7 +66,31 @@ impl Default for Settings {
 pub struct Job {
     progress: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
-    result: Receiver<Result<PathBuf>>,
+    result: Receiver<Result<(PathBuf, Option<FileStamp>)>>,
+}
+
+/// Only the result of the native Save As dialog may authorize replacement.
+/// An ordinary Save, a clipboard render and an upload always require a free name.
+#[derive(Clone, Copy)]
+pub enum Publication {
+    New,
+    SaveAs(Option<FileStamp>),
+}
+
+impl Publication {
+    pub fn confirmed(path: &Path) -> std::io::Result<Self> {
+        FileStamp::read(path).map(Self::SaveAs)
+    }
+
+    fn verify(self, path: &Path) -> Result<bool> {
+        let Self::SaveAs(stamp) = self else {
+            return Ok(false);
+        };
+        if FileStamp::read(path)? != stamp {
+            bail!("The destination changed during the export. Choose Save As again.");
+        }
+        Ok(stamp.is_some())
+    }
 }
 
 impl Job {
@@ -74,6 +99,7 @@ impl Job {
         project: Arc<Project>,
         settings: Settings,
         to: PathBuf,
+        publication: Publication,
         repaint: impl Fn() + Send + 'static,
     ) -> Self {
         let progress = Arc::new(AtomicU32::new(0));
@@ -90,11 +116,15 @@ impl Job {
                     }
                 };
                 let work = std::panic::AssertUnwindSafe(|| {
-                    run(&source, project, settings, &to, &stop, &report)
+                    run(&source, project, settings, &to, publication, &stop, &report)
                 });
                 let outcome = std::panic::catch_unwind(work)
                     .unwrap_or_else(|_| Err(anyhow!("The export stopped unexpectedly.")));
-                let _ = sender.send(outcome.map(|()| to));
+                let _ = sender.send(outcome.map(|()| {
+                    // The UI may not poll until long after the render finished.
+                    let stamp = FileStamp::read(&to).ok().flatten();
+                    (to, stamp)
+                }));
                 repaint();
             })
             .expect("a thread can start");
@@ -118,13 +148,13 @@ impl Job {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    pub fn finished(&self) -> Option<Result<PathBuf>> {
+    pub fn finished(&self) -> Option<Result<(PathBuf, Option<FileStamp>)>> {
         self.result.try_recv().ok()
     }
 
     #[cfg(test)]
     pub fn wait(self) -> Result<PathBuf> {
-        self.result.recv().unwrap()
+        self.result.recv().unwrap().map(|(path, _)| path)
     }
 }
 
@@ -165,16 +195,57 @@ pub fn run(
     project: Arc<Project>,
     settings: Settings,
     to: &Path,
+    publication: Publication,
     cancel: &AtomicBool,
     progress: &dyn Fn(f64),
 ) -> Result<()> {
+    if !to
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(settings.format.extension()))
+    {
+        bail!(
+            "Choose a filename ending in .{}.",
+            settings.format.extension()
+        );
+    }
     let same = |a: &Path, b: &Path| {
-        std::fs::canonicalize(a)
-            .ok()
-            .is_some_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
+        let full = |p: &Path| {
+            std::fs::canonicalize(p)
+                .or_else(|_| std::path::absolute(p))
+                .unwrap_or_else(|_| p.into())
+        };
+        let (a, b) = (full(a), full(b));
+        #[cfg(windows)]
+        {
+            a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+        }
+        #[cfg(not(windows))]
+        {
+            a == b
+        }
     };
-    if same(to, &source.media.path) {
+    let original = same(to, &source.media.path);
+    if same(to, source.media.input_path())
+        || source
+            .telemetry
+            .camera
+            .as_ref()
+            .is_some_and(|c| same(to, &c.path))
+        || project.camera_path.as_ref().is_some_and(|p| same(to, p))
+        || (original && matches!(publication, Publication::New))
+    {
         bail!("Choose another name. The recording itself is not overwritten.");
+    }
+    if original {
+        let opened = source
+            .media
+            .original_stamp()
+            .context("The recording itself is not overwritten.")?;
+        if let Publication::SaveAs(Some(confirmed)) = publication
+            && confirmed != opened
+        {
+            bail!("The recording changed since it was opened. Choose another name.");
+        }
     }
     let map = TimeMap::new(&project);
     if map.duration() < 0.01 {
@@ -190,7 +261,7 @@ pub fn run(
         uuid::Uuid::new_v4().simple()
     )));
     if is_a_copy(source, &project, settings) {
-        std::fs::copy(&source.media.path, &partial.0).context("Could not save the video")?;
+        copy_input(source, &partial.0, cancel, progress)?;
     } else {
         let mut renderer = Renderer::new(
             source.clone(),
@@ -213,9 +284,170 @@ pub fn run(
         }
     }
     check(cancel)?;
-    std::fs::rename(&partial.0, to).with_context(|| format!("Could not save {}", to.display()))?;
+    let overwrite = publication.verify(to)?;
+    if original {
+        replace_original(source, &partial.0, to, overwrite, cancel)?;
+        source.media.remember_replacement();
+    } else {
+        publish(&partial.0, to, overwrite)
+            .with_context(|| format!("Could not save {}", to.display()))?;
+    }
     progress(1.0);
     Ok(())
+}
+
+fn copy_input(
+    source: &Source,
+    to: &Path,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(f64),
+) -> Result<()> {
+    let mut input = std::fs::File::open(source.media.input_path())?;
+    let mut output = std::fs::File::create_new(to)?;
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut written = 0u64;
+    loop {
+        check(cancel)?;
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        output.write_all(&buffer[..count])?;
+        written += count as u64;
+        progress(0.99 * written as f64 / source.media.bytes.max(1) as f64);
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+/// Save As over the source keeps the original in Editor Sources/<id>/<name>.
+/// The directory is on the same volume so Windows can back up and publish in
+/// a single operation. Never delete a recovery copy on a failed replacement.
+fn replace_original(
+    source: &Source,
+    from: &Path,
+    to: &Path,
+    exists: bool,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    check(cancel)?;
+    let parent = to.parent().context("Choose a save directory.")?;
+    let root = parent.join("Editor Sources");
+    std::fs::create_dir_all(&root)?;
+    if !std::fs::symlink_metadata(&root)?.is_dir() {
+        bail!("Choose another name. The backup directory is unavailable.");
+    }
+    let directory = root.join(uuid::Uuid::new_v4().to_string());
+    let backup = directory.join(to.file_name().context("Choose a file name.")?);
+    std::fs::create_dir(&directory)?;
+    let result = (|| -> Result<()> {
+        if !exists {
+            // The input disappeared before Save As. Preserve the opened
+            // bytes first and never replace a file that appeared meanwhile.
+            let pending = Temp(directory.join("source.partial"));
+            copy_input(source, &pending.0, cancel, &|_| {})?;
+            check(cancel)?;
+            publish(&pending.0, &backup, false)?;
+            publish(from, to, false)?;
+        } else {
+            check(cancel)?;
+            replace_with_backup(from, to, &backup).with_context(|| {
+                format!(
+                    "Could not replace {}. Recovery location: {}",
+                    to.display(),
+                    backup.display()
+                )
+            })?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        // Recover the narrow Windows failure case where the old file was
+        // moved to backup but the replacement could not be published.
+        recover_missing(to, &backup);
+        let _ = std::fs::remove_dir(directory);
+    }
+    result
+}
+
+fn recover_missing(to: &Path, backup: &Path) {
+    if to.try_exists().is_ok_and(|exists| !exists) && backup.is_file() {
+        let _ = publish(backup, to, false);
+    }
+}
+
+#[cfg(windows)]
+fn replace_with_backup(from: &Path, to: &Path, backup: &Path) -> std::io::Result<()> {
+    use windows::{
+        Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW},
+        core::HSTRING,
+    };
+    let (from, to, backup) = (
+        HSTRING::from(from.as_os_str()),
+        HSTRING::from(to.as_os_str()),
+        HSTRING::from(backup.as_os_str()),
+    );
+    // SAFETY: all paths are live null-terminated strings on the same volume.
+    unsafe { ReplaceFileW(&to, &from, &backup, REPLACE_FILE_FLAGS(0), None, None) }
+        .map_err(std::io::Error::other)
+}
+
+#[cfg(not(windows))]
+fn replace_with_backup(from: &Path, to: &Path, backup: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(to, backup)?;
+    std::fs::rename(from, to)
+}
+
+/// Automatic saves choose a free name before encoding starts. Another app
+/// or Studio window might claim that name during a long export. Only Save As
+/// carries explicit permission to replace an existing destination.
+fn publish(from: &Path, to: &Path, overwrite: bool) -> std::io::Result<()> {
+    if overwrite {
+        return std::fs::rename(from, to);
+    }
+    #[cfg(windows)]
+    {
+        use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
+        let from = HSTRING::from(from.as_os_str());
+        let to = HSTRING::from(to.as_os_str());
+        // SAFETY: both null-terminated strings live throughout the call.
+        unsafe { MoveFileW(&from, &to) }.map_err(std::io::Error::other)
+    }
+    #[cfg(not(windows))]
+    {
+        // The staging file is removed by its Temp guard after publication.
+        std::fs::hard_link(from, to)
+    }
+}
+
+/// SRT files use the same publish step and destination guard as video. Stage
+/// alongside the selected file, flush the whole body, then replace atomically.
+pub(crate) fn save_subtitles(
+    project: &Project,
+    to: &Path,
+    publication: Publication,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if !to
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
+    {
+        bail!("Choose a filename ending in .srt.");
+    }
+    check(cancel)?;
+    let text = crate::captions::to_srt(&project.captions, &TimeMap::new(project));
+    let partial = Temp(to.with_file_name(format!(
+        ".winshot-{}.partial",
+        uuid::Uuid::new_v4().simple()
+    )));
+    {
+        let mut out = std::fs::File::create_new(&partial.0)?;
+        out.write_all(text.as_bytes())?;
+        out.sync_all()?;
+    }
+    check(cancel)?;
+    let overwrite = publication.verify(to)?;
+    publish(&partial.0, to, overwrite).with_context(|| format!("Could not save {}", to.display()))
 }
 
 /// The software encoders this FFmpeg has. Hardware encoders are avoided: a faulty driver takes
@@ -232,35 +464,67 @@ static ENCODER: LazyLock<&'static str> = LazyLock::new(|| {
     }
 });
 
-fn encoder_args(quality: Fidelity, (w, h): (f64, f64), fps: f64) -> Vec<String> {
-    let args: &[&str] = match (*ENCODER, quality) {
-        ("libx264", Fidelity::High) => &["-preset", "fast", "-crf", "17"],
-        ("libx264", Fidelity::Medium) => &["-preset", "fast", "-crf", "23"],
-        ("libx264", Fidelity::Low) => &["-preset", "fast", "-crf", "29"],
-        _ => {
-            let bits = match quality {
-                Fidelity::High => 0.40,
-                Fidelity::Medium => 0.22,
-                Fidelity::Low => 0.12,
-            };
-            let rate = (w * h * fps * bits).clamp(1e6, 8e7) as u64;
-            return [
-                "-c:v",
-                "h264_mf",
-                "-hw_encoding",
-                "0",
-                "-b:v",
-                &rate.to_string(),
-            ]
-            .map(String::from)
-            .to_vec();
-        }
+const AUDIO_BITRATE: u32 = 128_000;
+
+/// Windows Studio budgets the final, already scaled canvas. Speed-ups get
+/// additional bits per second. Cuts and freezes do not count as sped-up frames.
+fn video_bitrate(
+    quality: Fidelity,
+    (w, h): (u32, u32),
+    fps: f64,
+    source_bitrate: Option<f64>,
+    map: &TimeMap,
+) -> u32 {
+    let (floor, cap, ratio, bits) = match quality {
+        Fidelity::Low => (64_000., 12_000_000., 0.5, 0.12),
+        Fidelity::Medium => (128_000., 30_000_000., 0.8, 0.22),
+        Fidelity::High => (256_000., 80_000_000., 1., 0.40),
     };
-    ["-c:v", "libx264"]
-        .iter()
-        .chain(args)
-        .map(|s| s.to_string())
-        .collect()
+    let mut target = w as f64 * h as f64 * fps.round().clamp(1., 240.) * bits;
+    if let Some(bitrate) = source_bitrate {
+        let kept: f64 = map.pieces.iter().map(|p| p.src_end() - p.src_start).sum();
+        target = target.min(bitrate * ratio * (kept / map.duration()).clamp(1., 10.));
+    }
+    target.clamp(floor, cap).round() as u32
+}
+
+pub fn estimated_bytes(
+    source: &Source,
+    project: &Project,
+    settings: Settings,
+    map: &TimeMap,
+) -> Option<u64> {
+    if settings.format != Format::Mp4 || settings.quality == Fidelity::High || map.duration() <= 0.
+    {
+        return None;
+    }
+    let bitrate = source.media.comparable_bitrate?;
+    let video = video_bitrate(
+        settings.quality,
+        output_size(source, project, settings.scale),
+        source.media.rate.fps(),
+        Some(bitrate),
+        map,
+    );
+    let tracks = if project.muted {
+        0
+    } else {
+        source.media.audio_streams
+    };
+    let bytes =
+        (video as f64 + tracks as f64 * AUDIO_BITRATE as f64) * map.duration() / 8. * 1.03 + 16384.;
+    (bytes.is_finite() && bytes < i64::MAX as f64).then(|| bytes.ceil() as u64)
+}
+
+fn encoder_args(bitrate: u32) -> Vec<String> {
+    let options = if *ENCODER == "libx264" {
+        ["-c:v", "libx264", "-preset", "fast"]
+    } else {
+        ["-c:v", "h264_mf", "-hw_encoding", "0"]
+    };
+    let mut args = options.map(String::from).to_vec();
+    args.extend(["-b:v".into(), bitrate.to_string()]);
+    args
 }
 
 /// Draws frames and feeds them to an encoder on another thread, so both work at once.
@@ -326,27 +590,41 @@ fn mp4(
     cancel: &AtomicBool,
     progress: &dyn Fn(f64),
 ) -> Result<()> {
-    let sound = if source.media.audio_streams > 0 && !project.muted {
-        let file = Temp::new("mix.wav")?;
-        let track = Track::load(&source.media, cancel)?;
-        Mixer::new(Arc::new(track), map.clone()).write(&file.0, cancel)?;
-        Some(file)
-    } else {
-        None
-    };
+    // Keep independently recorded sources independently editable. Preview
+    // uses a mix, but every input track gets its own cut and retimed AAC track.
+    let mut sound = Vec::new();
+    if !project.muted {
+        for index in 0..source.media.audio_streams {
+            check(cancel)?;
+            let file = Temp::new("track.wav")?;
+            let track = Track::decode(&source.media, Some(index), cancel)?;
+            Mixer::new(Arc::new(track), map.clone()).write(&file.0, cancel)?;
+            sound.push(file);
+        }
+    }
     let rate = source.media.rate;
     let size = (renderer.scene.layout.width, renderer.scene.layout.height);
     let mut command = ffmpeg();
     command.args(raw_input(size.0, size.1, rate));
-    if let Some(sound) = &sound {
-        command
-            .arg("-i")
-            .arg(file_arg(&sound.0))
-            .args(["-map", "1:a", "-c:a", "aac", "-b:a", "192k"]);
+    for file in &sound {
+        command.arg("-i").arg(file_arg(&file.0));
     }
+    command.args(["-map", "0:v", "-vf", YUV_FILTER]);
+    for index in 1..=sound.len() {
+        command.args(["-map", &format!("{index}:a")]);
+    }
+    if !sound.is_empty() {
+        command.args(["-c:a", "aac", "-b:a", &AUDIO_BITRATE.to_string()]);
+    }
+    let bitrate = video_bitrate(
+        settings.quality,
+        (size.0 as u32, size.1 as u32),
+        rate.fps(),
+        source.media.comparable_bitrate,
+        map,
+    );
     command
-        .args(["-map", "0:v", "-vf", YUV_FILTER])
-        .args(encoder_args(settings.quality, size, rate.fps()))
+        .args(encoder_args(bitrate))
         .args([
             "-colorspace",
             "bt709",
@@ -469,6 +747,7 @@ mod tests {
                 Arc::new(self.project.clone()),
                 settings,
                 out.0.clone(),
+                Publication::New,
                 || {},
             );
             job.wait().unwrap();
@@ -482,6 +761,268 @@ mod tests {
         Frames::new(media.clone(), w, h, 1)
             .at(index as f64 / media.rate.fps())
             .unwrap()
+    }
+
+    #[test]
+    fn h264_budgets_and_size_estimates_follow_windows_studio() {
+        let mut f = fixture(3);
+        let map = TimeMap::new(&f.project);
+        let source = Arc::get_mut(&mut f.source).unwrap();
+        source.media.width = 1920.;
+        source.media.height = 1080.;
+        source.media.comparable_bitrate = Some(250_000.);
+        let budget = |quality, map| video_bitrate(quality, (1920, 1080), 30., Some(250_000.), map);
+        assert_eq!(budget(Fidelity::Medium, &map), 200_000);
+        assert_eq!(budget(Fidelity::Low, &map), 125_000);
+        assert_eq!(budget(Fidelity::High, &map), 256_000);
+        let settings = Settings {
+            quality: Fidelity::Medium,
+            ..Default::default()
+        };
+        assert!(estimated_bytes(source, &f.project, Settings::default(), &map).is_none());
+        assert!(
+            estimated_bytes(
+                source,
+                &f.project,
+                Settings {
+                    format: Format::Gif,
+                    ..settings
+                },
+                &map
+            )
+            .is_none()
+        );
+        let bytes = estimated_bytes(source, &f.project, settings, &map).unwrap();
+        assert_eq!(
+            bytes,
+            (328_000. * 3. / 8. * 1.03_f64 + 16384.).ceil() as u64
+        );
+        f.project.muted = true;
+        assert!(estimated_bytes(source, &f.project, settings, &map).unwrap() < bytes);
+        f.project.speeds.push(Speed {
+            start_time: 0.,
+            end_time: 3.,
+            speed_factor: 2.,
+            ..Default::default()
+        });
+        assert_eq!(budget(Fidelity::Medium, &TimeMap::new(&f.project)), 400_000);
+        source.media.comparable_bitrate = None;
+        assert!(estimated_bytes(source, &f.project, settings, &map).is_none());
+    }
+
+    #[test]
+    fn editing_a_movie_with_separate_audio_tracks_preserves_the_tracks() {
+        let input = video(3);
+        let file = Temp::new("two-tracks.mp4").unwrap();
+        let mut command = ffmpeg();
+        command
+            .arg("-i")
+            .arg(file_arg(&input.0))
+            .args([
+                "-map", "0:v", "-map", "0:a", "-map", "0:a", "-c", "copy", "-y",
+            ])
+            .arg(file_arg(&file.0));
+        Process::spawn(command).unwrap().finish(&NEVER).unwrap();
+        let media = Media::open(&file.0).unwrap();
+        assert_eq!(media.audio_streams, 2);
+        let mut project = Project::new(media.duration, Look::default());
+        project.trim_start = 0.5;
+        let f = Fixture {
+            _file: file,
+            project,
+            source: Arc::new(Source {
+                media,
+                telemetry: Telemetry::default(),
+                directory: "".into(),
+            }),
+        };
+        let (_out, rendered) = f.export(Settings::default());
+        assert_eq!(rendered.audio_streams, 2);
+        for index in 0..2 {
+            let audio = Track::decode(&rendered, Some(index), &NEVER).unwrap();
+            assert!((audio.len() as f64 / RATE as f64 - 2.5).abs() < 0.05);
+            let peaks = audio.peaks(5, 2.5);
+            assert!(peaks[1] > 0.2 && peaks[4] < 0.02);
+        }
+    }
+
+    #[test]
+    fn srt_publication_rejects_cancellation_stale_confirmation_and_source_extensions() {
+        let fixture = crate::document::testing::Fixture::new(2);
+        let mut project = Project::new(2., Look::default());
+        project.captions.push(crate::model::Caption {
+            text: "Test".to_owned(),
+            start_time: 0.,
+            end_time: 1.,
+            ..Default::default()
+        });
+        std::fs::create_dir_all(&fixture.root).unwrap();
+        let path = fixture.root.join("subtitles.srt");
+        let save = |publication, cancel| save_subtitles(&project, &path, publication, cancel);
+        let unconfirmed = Publication::confirmed(&path).unwrap();
+        std::fs::write(&path, b"external edit").unwrap();
+        assert!(save(unconfirmed, &NEVER).is_err());
+        let existing = Publication::confirmed(&path).unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(save(existing, &cancelled).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"external edit");
+        std::fs::write(&path, b"a newer external edit").unwrap();
+        assert!(save(existing, &NEVER).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"a newer external edit");
+        let source = &fixture.video.0;
+        let before = std::fs::read(source).unwrap();
+        assert!(
+            save_subtitles(
+                &project,
+                source,
+                Publication::confirmed(source).unwrap(),
+                &NEVER
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(source).unwrap(), before);
+        save(Publication::confirmed(&path).unwrap(), &NEVER).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("Test"));
+        assert!(
+            !std::fs::read_dir(&fixture.root)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "partial"))
+        );
+    }
+
+    #[test]
+    fn confirmed_save_as_preserves_the_unedited_take_across_cancel_failure_and_retry() {
+        let files = crate::document::testing::Fixture::recorded_camera();
+        let path = &files.video.0;
+        let original = std::fs::read(path).unwrap();
+        let media = Media::prepare(path, |_| true).unwrap();
+        let mut project = Project::new(media.duration, Look::default());
+        let source = Arc::new(Source {
+            media,
+            telemetry: Telemetry::default(),
+            directory: files.root.clone(),
+        });
+        project.trim_end = 1.;
+        let save = |mode, cancel: &AtomicBool, progress: &dyn Fn(f64)| {
+            run(
+                &source,
+                Arc::new(project.clone()),
+                Settings::default(),
+                path,
+                mode,
+                cancel,
+                progress,
+            )
+        };
+        let cancelled = AtomicBool::new(false);
+        let confirmed = Publication::confirmed(path).unwrap();
+        let denied = save(Publication::New, &NEVER, &|_| {}).unwrap_err();
+        assert!(denied.to_string().contains("not overwritten"));
+        let error = save(confirmed, &cancelled, &|_| {
+            cancelled.store(true, Ordering::Relaxed);
+        })
+        .unwrap_err();
+        assert!(was_cancelled(&error));
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        let backup_root = files.root.join("Editor Sources");
+        assert!(!backup_root.exists());
+        std::fs::write(&backup_root, b"not a directory").unwrap();
+        assert!(save(confirmed, &NEVER, &|_| {}).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        std::fs::remove_file(&backup_root).unwrap();
+        save(confirmed, &NEVER, &|_| {}).unwrap();
+        assert!((Media::open(path).unwrap().duration - 1.).abs() < 0.04);
+        let backup = std::fs::read_dir(&backup_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("Screen.mp4");
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert_eq!(std::fs::read(source.media.input_path()).unwrap(), original);
+        // Reusing the old confirmation must never replace a newer revision.
+        assert!(save(confirmed, &NEVER, &|_| {}).is_err());
+        save(Publication::confirmed(path).unwrap(), &NEVER, &|_| {}).unwrap();
+        assert_eq!(std::fs::read_dir(&backup_root).unwrap().count(), 2);
+        drop(source);
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+    }
+
+    #[test]
+    fn save_as_can_restore_a_missing_source_and_will_not_overwrite_an_unrelated_file() {
+        let files = crate::document::testing::Fixture::recorded_camera();
+        let path = &files.video.0;
+        let original = std::fs::read(path).unwrap();
+        let media = Media::prepare(path, |_| true).unwrap();
+        let project = Arc::new(Project::new(media.duration, Look::default()));
+        let source = Arc::new(Source {
+            media,
+            telemetry: Telemetry::default(),
+            directory: files.root.clone(),
+        });
+        let save = |mode| {
+            run(
+                &source,
+                project.clone(),
+                Settings::default(),
+                path,
+                mode,
+                &NEVER,
+                &|_| {},
+            )
+        };
+        let confirmed = Publication::confirmed(path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(save(confirmed).is_err());
+        assert!(!path.exists());
+        assert!(save(Publication::New).is_err());
+        let missing = Publication::confirmed(path).unwrap();
+        std::fs::write(path, b"a new recording").unwrap();
+        assert!(save(missing).is_err());
+        assert!(save(Publication::confirmed(path).unwrap()).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"a new recording");
+        std::fs::remove_file(path).unwrap();
+        save(Publication::confirmed(path).unwrap()).unwrap();
+        let backup = std::fs::read_dir(files.root.join("Editor Sources"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("Screen.mp4");
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+    }
+
+    #[test]
+    fn failed_replacement_recovers_a_moved_backup_only_if_the_original_is_missing() {
+        let original = Temp::new("recovery.mp4").unwrap();
+        let backup = Temp::new("recovery-backup.mp4").unwrap();
+        std::fs::write(&backup.0, b"old bytes").unwrap();
+        std::fs::write(&original.0, b"unrelated file").unwrap();
+        recover_missing(&original.0, &backup.0);
+        assert_eq!(std::fs::read(&original.0).unwrap(), b"unrelated file");
+        assert!(backup.0.exists());
+        std::fs::remove_file(&original.0).unwrap();
+        recover_missing(&original.0, &backup.0);
+        assert_eq!(std::fs::read(&original.0).unwrap(), b"old bytes");
+    }
+
+    #[test]
+    fn only_save_as_may_replace_a_destination_claimed_during_encoding() {
+        let stage = Temp::new("claimed.partial").unwrap();
+        let output = Temp::new("claimed.mp4").unwrap();
+        std::fs::write(&stage.0, b"new").unwrap();
+        std::fs::write(&output.0, b"existing").unwrap();
+        assert!(publish(&stage.0, &output.0, false).is_err());
+        assert_eq!(std::fs::read(&output.0).unwrap(), b"existing");
+        publish(&stage.0, &output.0, true).unwrap();
+        assert_eq!(std::fs::read(&output.0).unwrap(), b"new");
     }
 
     #[test]
@@ -605,6 +1146,7 @@ mod tests {
             Arc::new(f.project.clone()),
             Settings::default(),
             out,
+            Publication::New,
             || {},
         );
         while job.progress() <= 0.0 {
@@ -626,6 +1168,7 @@ mod tests {
                 Arc::new(project.clone()),
                 Settings::default(),
                 to,
+                Publication::New,
                 &NEVER,
                 &|_| {},
             )
@@ -643,6 +1186,7 @@ mod tests {
             Arc::new(f.project.clone()),
             Settings::default(),
             Path::new("x.mp4"),
+            Publication::New,
             &NEVER,
             &|_| {},
         );

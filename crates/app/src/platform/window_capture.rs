@@ -480,6 +480,7 @@ mod tests {
         bounds: BOUNDS,
         id: 700,
         process_id: 0x7fff_ffff,
+        allow_elements: true,
     };
     const TARGET: Window = Window {
         visible: BOUNDS,

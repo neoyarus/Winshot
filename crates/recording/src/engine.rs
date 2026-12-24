@@ -5,7 +5,7 @@ use crate::{
     clock::{self, Pacer, SECOND, Timeline, lock},
     config::{AudioTracks, Config, Region, WebcamOutput},
     effects::Effects,
-    input::{Hooks, RecentInputs, RecordingScope, Tracker},
+    input::{Hooks, Input, RecentInputs, RecordingScope, Tracker},
     pcm::{Pcm, Preroll},
     power,
     screen::{Canvas, FrameSource, Notify},
@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError, SyncSender},
     },
@@ -46,6 +46,9 @@ pub struct Shared {
     pub timeline: Arc<Mutex<Timeline>>,
     pub warnings: Arc<Mutex<Vec<String>>>,
     pub sender: SyncSender<Message>,
+    /// Optional, bounded mirror of already-filtered recording events.
+    pub preview: Arc<OnceLock<(SyncSender<Input>, bool)>>,
+    bake_overlays: Arc<AtomicBool>,
     /// A wake-up or a frame is already waiting, so another message is not needed.
     awake: Arc<AtomicBool>,
     frame: Arc<AtomicBool>,
@@ -58,6 +61,8 @@ impl Shared {
         Self {
             timeline: Default::default(),
             warnings: Default::default(),
+            preview: Default::default(),
+            bake_overlays: Default::default(),
             sender,
             awake: Default::default(),
             frame: Default::default(),
@@ -150,7 +155,7 @@ impl Engine {
     /// Opens the file and starts every capture. Fails if anything the user asked for cannot start, except the camera
     /// and the pointer data, which only cause a warning.
     pub fn start(
-        job: Job,
+        mut job: Job,
         shared: Shared,
         messages: Receiver<Message>,
         mut source: Box<dyn FrameSource>,
@@ -202,10 +207,11 @@ impl Engine {
             }
         }
 
+        check_pointer(&mut job, &shared, inputs.tracker.as_ref(), source.as_mut());
         let started = clock::now();
         source.start(Arc::new(shared.clone()))?;
         Ok(Self {
-            pacer: Pacer::new(config.fps),
+            pacer: Pacer::new(job.config.fps),
             _suspend: power::SuspendWatch::new(shared.clone()),
             _power: power::Awake::new(),
             inputs: Inputs { audio, ..inputs },
@@ -283,6 +289,12 @@ impl Engine {
     }
 
     fn step(&mut self, now: i64) -> Result<()> {
+        check_pointer(
+            &mut self.job,
+            &self.shared,
+            self.inputs.tracker.as_ref(),
+            self.source.as_mut(),
+        );
         if now - self.checked_disk > 2 * SECOND {
             self.checked_disk = now;
             if let Some(folder) = self.job.video.parent() {
@@ -437,6 +449,30 @@ impl Engine {
     }
 }
 
+fn check_pointer(
+    job: &mut Job,
+    shared: &Shared,
+    tracker: Option<&Tracker>,
+    source: &mut dyn FrameSource,
+) {
+    if !job.config.write_sidecar
+        || job.config.show_cursor
+        || tracker.is_some_and(|t| !t.is_finished())
+    {
+        return;
+    }
+    // Only do this once, even on a failed graphics call. A later encoding
+    // error must not destroy the playable fragments already written.
+    job.config.show_cursor = true;
+    shared.bake_overlays.store(true, Ordering::Release);
+    match source.restore_cursor() {
+        Ok(()) => shared.warn(
+            "The editable pointer is unavailable. The cursor will be recorded directly.".into(),
+        ),
+        Err(error) => shared.warn(format!("Windows could not restore the cursor: {error:#}")),
+    }
+}
+
 fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> Inputs {
     let config = &job.config;
     let region = job.region;
@@ -487,16 +523,29 @@ fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> In
                     if recent.as_mut().is_some_and(|seen| seen.duplicate(&input)) {
                         continue;
                     }
+                    // Never let a shortcut or click from a pause appear in
+                    // the first baked frame after resuming.
+                    if lock(&shared.timeline).media(input.time).is_none() {
+                        continue;
+                    }
+                    let fallback = shared.bake_overlays.load(Ordering::Acquire);
+                    let mut highlight = config.highlight_clicks;
+                    if let Some((preview, clicks)) = shared.preview.get() {
+                        let _ = preview.try_send(input.clone());
+                        highlight |= fallback && *clicks;
+                    }
                     let drawn = match &input.event {
                         RecordingEvent::Click {
                             x,
                             y,
                             button: 1 | 2,
-                        } if config.highlight_clicks => {
+                        } if highlight => {
                             lock(&effects).click(input.time, x - region.x, y - region.y);
                             true
                         }
-                        RecordingEvent::Shortcut { keys } if config.show_shortcuts => {
+                        RecordingEvent::Shortcut { keys }
+                            if config.show_shortcuts || (fallback && config.record_shortcuts) =>
+                        {
                             lock(&effects).shortcut(input.time, &keys.join(" "));
                             true
                         }
@@ -539,4 +588,58 @@ pub fn join<T>(thread: std::thread::JoinHandle<T>) -> Result<T> {
     thread
         .join()
         .map_err(|_| anyhow!("the recording stopped unexpectedly"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    #[derive(Default)]
+    struct SyntheticSource(usize);
+    impl FrameSource for SyntheticSource {
+        fn gpu(&self) -> Option<&crate::gpu::Gpu> {
+            None
+        }
+        fn start(&mut self, _: Arc<dyn Notify>) -> Result<()> {
+            unreachable!()
+        }
+        fn restore_cursor(&mut self) -> Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+        fn latest(&mut self, _: &mut Canvas) -> Result<Option<i64>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn loss_of_pointer_tracking_restores_the_baked_cursor_only_once() {
+        let mut job = Job {
+            config: Config {
+                show_cursor: false,
+                write_sidecar: true,
+                ..Default::default()
+            },
+            video: PathBuf::new(),
+            region: Region {
+                x: 0,
+                y: 0,
+                width: 48,
+                height: 32,
+            },
+            scale: 1.,
+        };
+        let shared = Shared::new(sync_channel(1).0);
+        let mut source = SyntheticSource::default();
+        check_pointer(&mut job, &shared, None, &mut source);
+        check_pointer(&mut job, &shared, None, &mut source);
+        assert_eq!(source.0, 1);
+        assert!(job.config.show_cursor && shared.bake_overlays.load(Ordering::Acquire));
+        assert_eq!(lock(&shared.warnings).len(), 1);
+        job.config.show_cursor = false;
+        job.config.write_sidecar = false;
+        check_pointer(&mut job, &shared, None, &mut source);
+        assert_eq!(source.0, 1);
+    }
 }

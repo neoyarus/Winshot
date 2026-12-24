@@ -59,12 +59,13 @@ impl std::fmt::Display for RenderError {
 }
 impl std::error::Error for RenderError {}
 
-/// Paint the backdrop first, editable content second, then the small corner
-/// patches. No source colors are present in either layer.
+/// Paint the backdrop first, editable content second, then the edge patches.
+/// The ordinary preview keeps the source separate. A full-size subpixel
+/// preview includes the sampled source only in the backdrop.
 pub struct FramePreview {
     pub backdrop: RgbaImage,
-    /// Preview pixels occupied by the left and top insets. The right and
-    /// bottom insets are both equal to the left inset.
+    /// Preview pixels occupied by the left and top insets. Opposite insets
+    /// may differ by one pixel when the logical padding falls between pixels.
     pub content_origin: (u32, u32),
     pub corners: Vec<FrameCorner>,
 }
@@ -96,19 +97,40 @@ impl Beautify {
         }
     }
 
-    /// Upper-left corner of the screenshot within the finished frame, in pixels.
-    pub fn content_origin(&self, pixels_per_point: f32) -> (u32, u32) {
-        let px = bound(pixels_per_point, 0.0, 8.0, 1.0);
-        let pad = (bound(self.padding, 0.0, 1024.0, 48.0) * px).round_ties_even() as u32;
+    fn extent(&self, (w, h): (u32, u32), px: f32) -> (f64, f64) {
+        let px = f64::from(bound(px, 0., 8., 1.));
+        let pad = f64::from(bound(self.padding, 0., 1024., 48.));
         (
-            pad,
-            pad + (self.title_height() * px).round_ties_even() as u32,
+            f64::from(w) + 2. * pad * px,
+            f64::from(h) + (2. * pad + f64::from(self.title_height())) * px,
         )
     }
 
+    /// Upper-left corner of the screenshot within the finished frame, in pixels.
+    pub fn content_origin(&self, pixels_per_point: f32) -> (u32, u32) {
+        let (left, top) = self.content_offset(pixels_per_point);
+        (left.round_ties_even() as u32, top.round_ties_even() as u32)
+    }
+
+    /// Unrounded physical inset of the source in the finished frame.
+    /// Preserve half-pixel origins when aligning a scaled pin to the screen.
+    pub fn content_offset(&self, pixels_per_point: f32) -> (f64, f64) {
+        let px = bound(pixels_per_point, 0.0, 8.0, 1.0);
+        let pad = f64::from(bound(self.padding, 0.0, 1024.0, 48.0));
+        let px = f64::from(px);
+        (pad * px, (pad + f64::from(self.title_height())) * px)
+    }
+
     pub fn dimensions(&self, (w, h): (u32, u32), pixels_per_point: f32) -> (u32, u32) {
-        let (left, top) = self.content_origin(pixels_per_point);
-        (w.saturating_add(left * 2), h.saturating_add(left + top))
+        // RenderTargetBitmap rounds the complete logical canvas once. Two
+        // 12.5 px insets add 25 px, even when the left origin rounds to 12.
+        let (w, h) = self.extent((w, h), pixels_per_point);
+        (w.round_ties_even() as u32, h.round_ties_even() as u32)
+    }
+
+    pub fn fractional_origin(&self, pixels_per_point: f32) -> bool {
+        let (left, top) = self.content_offset(pixels_per_point);
+        left.fract() != 0. || top.fract() != 0.
     }
 
     pub fn render(
@@ -124,8 +146,40 @@ impl Beautify {
         let px = bound(pixels_per_point, 0.0, 8.0, 1.0);
         let body = Body::new(&config, source.dimensions(), px);
         let mut canvas = config.backdrop(&body, source, background, px)?;
-        body.draw_image(&mut canvas, Some(source), px);
+        if !config.fractional_origin(px) {
+            body.draw_image(&mut canvas, Some(source), px);
+        } else {
+            body.draw_fractional(&mut canvas, source, px, &config, None);
+        }
         Ok(canvas)
+    }
+
+    /// Compose a full-resolution, fractionally offset base just once while
+    /// continuing to draw vector marks interactively. Edge masks contain only
+    /// background colors so they cannot reveal source pixels over a censor.
+    pub fn preview_with_source(
+        &self,
+        source: &RgbaImage,
+        background: Option<&RgbaImage>,
+        pixels_per_point: f32,
+        stage: [u8; 3],
+    ) -> Result<FramePreview, RenderError> {
+        let config = self.normalized();
+        let px = bound(pixels_per_point, 0., 8., 1.);
+        let body = Body::new(&config, source.dimensions(), px);
+        if source.is_empty()
+            || body.canvas.0.max(body.canvas.1) > 4096
+            || !config.fractional_origin(px)
+        {
+            return Err(RenderError);
+        }
+        let mut backdrop = config.backdrop(&body, source, background, px)?;
+        let corners = body.draw_fractional(&mut backdrop, source, px, &config, Some(stage));
+        Ok(FramePreview {
+            backdrop,
+            corners,
+            content_origin: config.content_origin(px),
+        })
     }
 
     /// Build a reusable underlay and corner masks for an editable image.
@@ -182,6 +236,25 @@ impl Beautify {
         if self.shadow_radius > 0.0 && px > 0.0 {
             body.draw_shadows(&mut canvas, source, self.shadow_radius, px)?;
         }
+        if source.width() == body.w && source.height() == body.h - body.title {
+            // The last row/column may cover only part of a pixel even though
+            // the render target has rounded its dimensions up to a whole one.
+            let (right, bottom) = self.extent(source.dimensions(), px);
+            let coverage = |edge: f64, count: u32| (edge + 1. - f64::from(count)).clamp(0., 1.);
+            let (x, y) = (coverage(right, w), coverage(bottom, h));
+            if x < 1. {
+                for row in 0..h {
+                    let a = &mut canvas[(w - 1, row)][3];
+                    *a = (f64::from(*a) * x).round() as u8;
+                }
+            }
+            if y < 1. {
+                for col in 0..w {
+                    let a = &mut canvas[(col, h - 1)][3];
+                    *a = (f64::from(*a) * y).round() as u8;
+                }
+            }
+        }
         Ok(canvas)
     }
 }
@@ -208,34 +281,37 @@ fn over(dst: &mut [u8], src: &[u8], alpha: u8) {
 fn cover(image: &RgbaImage, w: u32, h: u32, blur: f32) -> RgbaImage {
     let (iw, ih) = image.dimensions();
     let ratio = (w as f64 / iw as f64).max(h as f64 / ih as f64);
-    let cw = ((w as f64 / ratio).round() as u32).clamp(1, iw);
-    let ch = ((h as f64 / ratio).round() as u32).clamp(1, ih);
-    let mut cropped = imageops::crop_imm(image, (iw - cw) / 2, (ih - ch) / 2, cw, ch).to_image();
-    if cw == w && ch == h && blur == 0.0 {
-        return cropped;
+    let cw = (w as f64 / ratio).min(iw as f64);
+    let ch = (h as f64 / ratio).min(ih as f64);
+    let crop = [(iw as f64 - cw) / 2., (ih as f64 - ch) / 2., cw, ch];
+    let resample = |source| crate::preview::resample(source, (w, h), crop);
+    if blur <= 0. {
+        return resample(image);
     }
-    // Blur and resize in premultiplied alpha to avoid color fringing from
-    // transparent source pixels. Downsample first for small previews.
-    let transparent = cropped.pixels().any(|p| p[3] != 255);
+    // WPF blurs the background before the centered crop so pixels just
+    // beyond the frame contribute to its edge. Bound work for small previews.
+    let reduced = ratio < 0.5;
+    let mut input = if reduced {
+        resample(image)
+    } else {
+        image.clone()
+    };
+    let sigma = if reduced { blur * ratio as f32 } else { blur };
+    if sigma < 0.5 && reduced {
+        return input;
+    }
+    let transparent = input.pixels().any(|p| p[3] != 255);
     if transparent {
-        for p in cropped.pixels_mut() {
+        for p in input.pixels_mut() {
             let a = p[3] as u16;
             for c in &mut p.0[..3] {
                 *c = ((*c as u16 * a + 127) / 255) as u8;
             }
         }
     }
-    if blur > 0.0 && ratio >= 1.0 {
-        cropped = imageops::fast_blur(&cropped, blur);
-    }
-    if cw != w || ch != h {
-        cropped = imageops::resize(&cropped, w, h, imageops::FilterType::Triangle);
-    }
-    if blur > 0.0 && ratio < 1.0 && blur * ratio as f32 >= 0.5 {
-        cropped = imageops::fast_blur(&cropped, blur * ratio as f32);
-    }
+    let mut blurred = imageops::fast_blur(&input, sigma);
     if transparent {
-        for p in cropped.pixels_mut() {
+        for p in blurred.pixels_mut() {
             let a = p[3] as u16;
             for c in &mut p.0[..3] {
                 *c = (*c as u16 * 255 + a / 2)
@@ -245,13 +321,14 @@ fn cover(image: &RgbaImage, w: u32, h: u32, blur: f32) -> RgbaImage {
             }
         }
     }
-    cropped
+    if reduced { blurred } else { resample(&blurred) }
 }
 
 #[derive(Clone, Copy)]
 struct Body {
     w: u32,
     h: u32,
+    canvas: (u32, u32),
     title: u32,
     pad: u32,
     radius: f32,
@@ -259,6 +336,7 @@ struct Body {
 
 impl Body {
     fn new(config: &Beautify, (w, h): (u32, u32), px: f32) -> Self {
+        let canvas = config.dimensions((w, h), px);
         let (pad, top) = config.content_origin(px);
         let title = top - pad;
         let h = h.saturating_add(title);
@@ -270,6 +348,7 @@ impl Body {
         Self {
             w,
             h,
+            canvas,
             title,
             pad,
             radius,
@@ -277,10 +356,7 @@ impl Body {
     }
 
     fn dimensions(self) -> (u32, u32) {
-        (
-            self.w.saturating_add(self.pad * 2),
-            self.h.saturating_add(self.pad * 2),
-        )
+        self.canvas
     }
 
     fn reduced(self, limit: u32) -> (Self, f32) {
@@ -301,6 +377,7 @@ impl Body {
             Self {
                 w,
                 h,
+                canvas: (w + 2 * pad, h + 2 * pad),
                 title,
                 pad,
                 radius,
@@ -365,6 +442,136 @@ impl Body {
         patches
     }
 
+    /// WPF positions the unscaled screenshot at a subpixel origin. Interpolate
+    /// only in this case, keeping the common integer-aligned path lossless.
+    fn draw_fractional(
+        &self,
+        canvas: &mut RgbaImage,
+        source: &RgbaImage,
+        px: f32,
+        config: &Beautify,
+        stage: Option<[u8; 3]>,
+    ) -> Vec<FrameCorner> {
+        use crate::preview::{Linear, bilinear};
+        let pad = f64::from(config.padding) * f64::from(px);
+        let top = (f64::from(config.padding) + f64::from(config.title_height())) * f64::from(px);
+        let snapped = config.is_window_snap;
+        let (w, h) = (f64::from(source.width()), f64::from(source.height()));
+        let title = top - pad;
+        let radius = f64::from(self.radius);
+        let stride = canvas.width() as usize * 4;
+        let first = pad.floor() as usize;
+        let end = ((pad + w).ceil() as usize).min(canvas.width() as usize);
+        let edge = |v: f64, len: f64| (v.min(len - v) + 0.5).clamp(0., 1.);
+        let draw_row = |row: usize, data: &mut [u8], mask: &mut [u8]| {
+            let y = row as f64 + 0.5 - pad;
+            let sy = Linear::at(y - title, source.height());
+            let vertical = edge(y - title, h);
+            for (i, p) in data[first * 4..end * 4]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let x = (first + i) as f64 + 0.5 - pad;
+                let horizontal = edge(x, w);
+                let dx = radius - x.min(w - x);
+                let dy = radius - y.min(title + h - y);
+                let clip = if snapped {
+                    1.
+                } else if dx > 0. && dy > 0. {
+                    (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.)
+                } else {
+                    horizontal * edge(y, title + h)
+                };
+                if title > 0. && clip > 0. {
+                    let rgb = if y < title {
+                        title_color(x as f32 / px, y as f32 / px, px)
+                    } else {
+                        [separator(y - title, px); 3]
+                    };
+                    over(
+                        p,
+                        &rgb,
+                        (255. * clip * horizontal * edge(y, title + h)).round() as u8,
+                    );
+                }
+                let mut source_clip = clip;
+                if let Some([r, g, b]) = stage
+                    && clip < 1.
+                    && !mask.is_empty()
+                    && (self.pad as usize..self.pad as usize + source.width() as usize)
+                        .contains(&(first + i))
+                    && ((self.pad + self.title) as usize..(self.pad + self.h) as usize)
+                        .contains(&row)
+                {
+                    let mut color = [r, g, b, 255];
+                    over(&mut color, p, p[3]);
+                    color[3] = ((1. - clip) * 255.).round() as u8;
+                    let offset = (first + i) * 4;
+                    mask[offset..offset + 4].copy_from_slice(&color);
+                    source_clip = 1.;
+                }
+                if vertical > 0. && source_clip > 0. {
+                    let src = bilinear(source, Linear::at(x, source.width()), sy);
+                    over(
+                        p,
+                        &src,
+                        (f64::from(src[3]) * source_clip * horizontal * vertical).round() as u8,
+                    );
+                }
+            }
+        };
+        let (cw, ch) = canvas.dimensions();
+        let rows = canvas
+            .as_mut()
+            .par_chunks_exact_mut(stride)
+            .enumerate()
+            .skip(first)
+            .take((top + h).ceil() as usize - first)
+            .with_min_len(8);
+        if stage.is_none() || snapped {
+            rows.for_each(|(row, line)| draw_row(row, line, &mut []));
+            return Vec::new();
+        }
+        let mut mask = RgbaImage::new(cw, ch);
+        rows.zip(mask.as_mut().par_chunks_exact_mut(stride).skip(first))
+            .for_each(|((row, line), out)| draw_row(row, line, out));
+        // Keep only the border in GPU memory. The middle rows have at most
+        // one partially covered column on each side.
+        let (w, h) = source.dimensions();
+        let edge = self.radius.ceil() as u32 + 1;
+        let top = edge.min(h);
+        let bottom = edge.min(h - top);
+        let middle = h - top - bottom;
+        let mut patches = Vec::new();
+        for [x, y, width, height] in [
+            [0, 0, w, top],
+            [0, h - bottom, w, bottom],
+            [0, top, 1, middle],
+            [w - 1, top, u32::from(w > 1), middle],
+        ] {
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let image = imageops::crop_imm(
+                &mask,
+                x + self.pad,
+                y + self.pad + self.title,
+                width,
+                height,
+            )
+            .to_image();
+            if image.pixels().any(|p| p[3] > 0) {
+                patches.push(FrameCorner {
+                    rect: [x, y, width, height],
+                    image,
+                });
+            }
+        }
+        patches
+    }
+
     fn draw_image(&self, canvas: &mut RgbaImage, source: Option<&RgbaImage>, px: f32) {
         if self.title == 0 && source.is_none() {
             return;
@@ -383,11 +590,8 @@ impl Body {
             .for_each(|(y, row)| {
                 let y = y as u32;
                 let row = &mut row[start * 4..end * 4];
-                let window_fill = if y == self.title {
-                    [228, 228, 228, 255]
-                } else {
-                    [247, 247, 247, 255]
-                };
+                let tint = separator(f64::from(y) + 0.5 - f64::from(self.title), px);
+                let window_fill = [tint, tint, tint, 255];
                 let source_row = if y < self.title {
                     &[][..]
                 } else if let Some(source) = source {
@@ -533,6 +737,12 @@ fn round_coverage(x: u32, y: u32, w: u32, h: u32, radius: f32) -> f32 {
     } else {
         (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0)
     }
+}
+
+/// The separator is a half-point stroke behind the first row of image pixels.
+fn separator(y: f64, px: f32) -> u8 {
+    let opacity = (f64::from(px) * 0.5 + 0.5 - y).clamp(0., 1.);
+    (247. - 38. * opacity).round() as u8
 }
 
 fn title_color(x: f32, y: f32, px: f32) -> [u8; 3] {

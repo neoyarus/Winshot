@@ -7,12 +7,16 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::geom::Pt;
 use crate::measure::MeasureCalibration;
 use crate::model::{Annotation, Picture};
 
 #[derive(Clone)]
 pub(crate) struct Document {
     pub base: Picture,
+    /// Original pixels while Invert Colors is active, shared with the
+    /// corresponding undo snapshot and any other edits on the same image.
+    pub before_invert: Option<Picture>,
     pub annotations: Vec<Arc<Annotation>>,
     pub calibration: Option<MeasureCalibration>,
     /// Identifies this state. Undoing back to it brings the number back.
@@ -48,8 +52,8 @@ const MERGE_WINDOW: Duration = Duration::from_millis(400);
 
 enum Step {
     Snapshot(Document),
-    RemoveLast(u64),
-    Append(u64, Arc<Annotation>),
+    RemoveLast(u64, usize),
+    Append(u64, Vec<Arc<Annotation>>),
 }
 
 #[derive(PartialEq)]
@@ -63,15 +67,16 @@ impl Step {
         use std::mem::replace;
         let (inverse, changed_image) = match self {
             Self::Snapshot(previous) => (Self::Snapshot(replace(doc, previous)), false),
-            Self::RemoveLast(revision) => {
-                let layer = doc.annotations.pop()?;
-                let changed = layer.is_image_layer;
-                (Self::Append(replace(&mut doc.revision, revision), layer), changed)
+            Self::RemoveLast(revision, count) => {
+                let layers = doc.annotations.split_off(doc.annotations.len().checked_sub(count)?);
+                let changed = layers.iter().any(|layer| layer.is_image_layer);
+                (Self::Append(replace(&mut doc.revision, revision), layers), changed)
             }
-            Self::Append(revision, layer) => {
-                let changed = layer.is_image_layer;
-                doc.annotations.push(layer);
-                (Self::RemoveLast(replace(&mut doc.revision, revision)), changed)
+            Self::Append(revision, layers) => {
+                let changed = layers.iter().any(|layer| layer.is_image_layer);
+                let count = layers.len();
+                doc.annotations.extend(layers);
+                (Self::RemoveLast(replace(&mut doc.revision, revision), count), changed)
             }
         };
         Some((inverse, if changed_image { Restore::ImageLayerChanged } else { Restore::Normal }))
@@ -80,8 +85,8 @@ impl Step {
     fn references(&self) -> usize {
         match self {
             Self::Snapshot(doc) => doc.annotations.capacity(),
-            Self::RemoveLast(_) => 0,
-            Self::Append(..) => 1,
+            Self::RemoveLast(..) => 0,
+            Self::Append(_, layers) => layers.capacity(),
         }
     }
 }
@@ -115,17 +120,65 @@ impl History {
         self.last_revision
     }
 
-    /// The restored document is already complete. Undo its last layers one
-    /// at a time, and let later user edits retain their ordinary snapshots.
+    /// Contiguous layers with one groupID are one WPF action, such as
+    /// auto-redaction, translation or a multi-layer paste.
     pub fn loaded(&mut self, doc: &mut Document) {
         self.undo.clear();
         self.redo.clear();
         self.merge = None;
         doc.revision = self.next_revision();
-        for _ in 0..doc.annotations.len().min(MAX_STEPS) {
-            self.undo.push_back(Step::RemoveLast(doc.revision));
+        let batches = doc.annotations.chunk_by(|a, b| a.group.is_some() && a.group == b.group);
+        for batch in batches {
+            if self.undo.len() == MAX_STEPS {
+                self.undo.pop_front();
+            }
+            self.undo.push_back(Step::RemoveLast(doc.revision, batch.len()));
             doc.revision = self.next_revision();
         }
+    }
+
+    /// A changed capture area is a new view of the frozen desktop. Undo must
+    /// still edit the annotations on that view, never restore an old crop.
+    pub fn reselect(&mut self, doc: &mut Document, base: Picture, delta: Pt) {
+        self.stop_merging();
+        // A stroke may occur in hundreds of snapshots. Translate each distinct
+        // version once and preserve its sharing across undo and redo.
+        let mut shifted = HashMap::new();
+        let mut shift = |layers: &mut [Arc<Annotation>]| {
+            for layer in layers {
+                let next = shifted.entry(Arc::as_ptr(layer)).or_insert_with(|| {
+                    let mut next = (**layer).clone();
+                    next.map_points(|point| point + delta);
+                    if next.tool.is_censor() {
+                        next.baked = None;
+                    }
+                    Arc::new(next)
+                });
+                *layer = next.clone();
+            }
+        };
+        let mut inverted = None;
+        let mut rebase = |state: &mut Document| {
+            state.base = if state.before_invert.is_some() {
+                state.before_invert = Some(base.clone());
+                inverted.get_or_insert_with(|| base.inverted()).clone()
+            } else {
+                base.clone()
+            };
+        };
+        rebase(doc);
+        shift(&mut doc.annotations);
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            match step {
+                Step::Snapshot(previous) => {
+                    rebase(previous);
+                    shift(&mut previous.annotations);
+                }
+                Step::Append(_, layers) => shift(layers),
+                Step::RemoveLast(..) => {}
+            }
+        }
+        doc.revision = self.next_revision();
     }
 
     /// Call before a change, so it can be undone.
@@ -188,6 +241,7 @@ mod tests {
     fn imported_undo_steps_never_copy_the_layer_list() {
         let mut doc = Document {
             base: image::RgbaImage::new(1, 1).into(),
+            before_invert: None,
             annotations: (0..2000)
                 .map(|_| Arc::new(Annotation::new(Tool::Line, pt(0., 0.), pt(1., 1.), Color::RED, 1.)))
                 .collect(),

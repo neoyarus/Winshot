@@ -167,9 +167,22 @@ pub struct SnapWindow {
     pub bounds: Region,
     pub id: usize,
     pub process_id: u32,
+    pub allow_elements: bool,
 }
 
-pub fn windows() -> Vec<SnapWindow> {
+fn browser_window(class: &str, process: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    class.starts_with("chrome_widgetwin_")
+        || class.starts_with("mozilla")
+        || process.to_ascii_lowercase().contains("firefox")
+}
+
+pub fn windows(snap_browsers: bool) -> Vec<SnapWindow> {
+    struct Snapshot {
+        regions: Vec<SnapWindow>,
+        snap_browsers: bool,
+        processes: std::collections::HashMap<u32, String>,
+    }
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> i32 {
         unsafe {
             if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || hwnd == GetShellWindow() {
@@ -187,8 +200,9 @@ pub fn windows() -> Vec<SnapWindow> {
             }
             let mut name = [0u16; 64];
             let n = GetClassNameW(hwnd, name.as_mut_ptr(), 64);
+            let class = String::from_utf16_lossy(&name[..n.max(0) as usize]);
             if matches!(
-                String::from_utf16_lossy(&name[..n.max(0) as usize]).as_str(),
+                class.as_str(),
                 "Progman" | "WorkerW" | "tooltips_class32" | "SysShadow"
             ) {
                 return 1;
@@ -208,36 +222,53 @@ pub fn windows() -> Vec<SnapWindow> {
             if region.w >= 4 && region.h >= 4 {
                 let mut process_id = 0;
                 GetWindowThreadProcessId(hwnd, &mut process_id);
-                (*(param as *mut Vec<SnapWindow>)).push(SnapWindow {
+                let snapshot = &mut *(param as *mut Snapshot);
+                // Avoid querying other processes at all on the default capture path.
+                let allow_elements = snapshot.snap_browsers
+                    || !browser_window(
+                        &class,
+                        snapshot
+                            .processes
+                            .entry(process_id)
+                            .or_insert_with(|| process_name(process_id)),
+                    );
+                snapshot.regions.push(SnapWindow {
                     bounds: region,
                     id: hwnd as usize,
                     process_id,
+                    allow_elements,
                 });
             }
             1
         }
     }
-    let mut regions = vec![];
+    let mut snapshot = Snapshot {
+        regions: vec![],
+        snap_browsers,
+        processes: Default::default(),
+    };
     unsafe {
-        EnumWindows(
-            Some(visit),
-            (&mut regions as *mut Vec<SnapWindow>) as LPARAM,
-        );
+        EnumWindows(Some(visit), (&mut snapshot as *mut Snapshot) as LPARAM);
     }
-    regions
+    snapshot.regions
 }
 
-pub fn foreground_info() -> (String, String) {
+pub fn foreground_info(hwnd: HWND) -> (String, String) {
     unsafe {
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-        };
-        let hwnd = GetForegroundWindow();
         let mut text = [0u16; 2048];
         let n = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
         let title = String::from_utf16_lossy(&text[..n.max(0) as usize]);
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
+        (title, process_name(pid))
+    }
+}
+
+pub(crate) fn process_name(pid: u32) -> String {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         let mut app = String::new();
         if !h.is_null() {
@@ -253,8 +284,16 @@ pub fn foreground_info() -> (String, String) {
             }
             CloseHandle(h);
         }
-        (title, app)
+        app
     }
+}
+
+#[test]
+fn browser_exclusion_uses_the_same_classes_and_processes_as_window_snap() {
+    assert!(browser_window("Chrome_WidgetWin_1", "msedge"));
+    assert!(browser_window("mozillaWindowClass", ""));
+    assert!(browser_window("Custom", "FirefoxPortable"));
+    assert!(!browser_window("ChromeDialog", "notepad"));
 }
 
 struct Surface {

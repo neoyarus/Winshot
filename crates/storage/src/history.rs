@@ -5,7 +5,7 @@
 use crate::files::{check_dir, create_subdirs, is_link, read_file, replace};
 use crate::imaging::{MAX_BYTES, decode_png, encode_png, thumbnail};
 use crate::project::read_edits;
-use crate::{Project, bounded_json, load_image};
+use crate::{Project, bounded_json, load_image, load_image_with_scale};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, Local, SecondsFormat, Utc};
 use image::RgbaImage;
@@ -346,8 +346,35 @@ impl History {
 
     /// Return flattened pixels for copying or sharing.
     pub fn image(&self, id: &str) -> Result<RgbaImage> {
+        self.image_with_scale(id).map(|(pixels, _)| pixels)
+    }
+
+    /// Read only the composite. Copying, previewing and rotating do not need
+    /// the raw image or potentially large editable sidecars.
+    pub fn image_with_scale(&self, id: &str) -> Result<(RgbaImage, f32)> {
         let _lock = self.lock(false)?;
-        load_image(self.current(id)?.file(&self.root, None))
+        load_image_with_scale(self.current(id)?.file(&self.root, None))
+    }
+
+    /// Menu previews can be streamed from one immutable index snapshot. A
+    /// missing or oversized cache entry never causes a full capture decode.
+    pub fn menu_previews(
+        &self,
+        by_edit: bool,
+    ) -> Result<impl Iterator<Item = (Entry, Option<RgbaImage>)> + '_> {
+        let entries = self.list(by_edit)?;
+        Ok(entries.into_iter().map(|entry| {
+            let path = entry.file(&self.root, Some("thumb.png"));
+            let cached = || -> Result<RgbaImage> {
+                entry.check_folder(&self.root)?;
+                ensure!(regular(&path)?, "Missing history thumbnail");
+                let bytes = read_file(&path, 1024 * 1024)?;
+                let (image, _) = crate::imaging::decode_png_bounded(&bytes, 512 * 512)?;
+                Ok(image)
+            };
+            let thumbnail = cached().ok();
+            (entry, thumbnail)
+        }))
     }
 
     pub fn thumbnail(&self, id: &str) -> Result<RgbaImage> {
@@ -390,7 +417,7 @@ impl History {
         let rendered = if entry.file_extension.eq_ignore_ascii_case("png") {
             read_file(&path, MAX_BYTES).and_then(|bytes| decode_png(&bytes))
         } else {
-            load_image(&path).map(|image| (image, 1.))
+            load_image_with_scale(&path)
         };
         if entry.has_annotations
             && let Ok(mut project) = self.read_editable(&entry)

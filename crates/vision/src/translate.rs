@@ -45,6 +45,8 @@ const RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 pub struct TranslationOverlay {
     pub text: String,
+    /// Unpadded OCR geometry for conversion to a native document's DIP units.
+    pub source_bounds: Rect,
     pub bounds: Rect,
     pub background: [u8; 3],
     pub font_size: f32,
@@ -59,7 +61,7 @@ pub fn translation_overlays(
 ) -> Result<Vec<TranslationOverlay>> {
     check_image(image)?;
     ensure!(!scan.lines.is_empty(), "No text found in selection.");
-    let parts: Vec<_> = translated.lines().collect();
+    let parts: Vec<_> = translated.split('\n').collect();
     ensure!(
         parts.len() == scan.lines.len(),
         "The translated lines do not match the original selection."
@@ -81,6 +83,7 @@ pub fn translation_overlays(
         let bounds = area.pad(1, image.dimensions());
         result.push(TranslationOverlay {
             text: target.trim().into(),
+            source_bounds: area,
             bounds,
             background: rgb.map(|channel| (channel / area.area()) as u8),
             font_size: (bounds.height as f32 * 0.65).max(8.0),
@@ -122,8 +125,9 @@ fn retry_delay(status: StatusCode, attempt: u32, retry_after: Option<&str>) -> O
     Some(Duration::from_secs(seconds.min(10)))
 }
 
-fn one(client: &Client, text: &str, target: &str) -> Result<String> {
+fn one(client: &Client, text: &str, target: &str, active: &impl Fn() -> bool) -> Result<String> {
     for attempt in 0..4 {
+        ensure!(active(), "Translation cancelled.");
         let response = client
             .get(SERVICE)
             .query(&[
@@ -144,7 +148,15 @@ fn one(client: &Client, text: &str, target: &str) -> Result<String> {
             .and_then(|h| h.to_str().ok());
         if let Some(delay) = retry_delay(response.status(), attempt, retry_after) {
             drop(response);
-            std::thread::sleep(delay);
+            // A closed window should release the worker promptly even if the
+            // service requested a long Retry-After delay.
+            let mut remaining = delay;
+            while !remaining.is_zero() {
+                ensure!(active(), "Translation cancelled.");
+                let wait = remaining.min(Duration::from_millis(100));
+                std::thread::sleep(wait);
+                remaining -= wait;
+            }
             continue;
         }
         ensure!(
@@ -169,6 +181,12 @@ fn one(client: &Client, text: &str, target: &str) -> Result<String> {
 /// Translate the given text using Google's public translation endpoint. This
 /// is the sole networked operation in the library. Never invoked by OCR.
 pub fn translate(text: &str, target: &str) -> Result<String> {
+    translate_while(text, target, || true)
+}
+
+/// Stop before the next request if the window or translation was dismissed.
+/// Already running HTTP operations remain limited by the client timeout.
+pub fn translate_while(text: &str, target: &str, active: impl Fn() -> bool) -> Result<String> {
     if text.trim().is_empty() {
         return Ok(text.to_owned());
     }
@@ -176,13 +194,14 @@ pub fn translate(text: &str, target: &str) -> Result<String> {
         LANGUAGES.iter().any(|(code, _)| *code == target),
         "Unsupported translation language."
     );
+    ensure!(active(), "Translation cancelled.");
     let client = Client::builder()
         .user_agent("Mozilla/5.0")
         .https_only(true)
         .redirect(Policy::none())
         .timeout(Duration::from_secs(10))
         .build()?;
-    batch(text, |query| one(&client, query, target))
+    batch(text, |query| one(&client, query, target, &active))
 }
 
 // URL form escaping encodes everything except alphanumerics, * - . _ and space.
@@ -217,6 +236,18 @@ fn split_long(mut text: &str) -> Vec<&str> {
     parts
 }
 
+fn single_line(reply: String) -> String {
+    if !reply.contains(['\n', '\r']) {
+        return reply;
+    }
+    reply
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn batch(text: &str, mut request: impl FnMut(&str) -> Result<String>) -> Result<String> {
     let mut lines: Vec<_> = text
         .split('\n')
@@ -240,7 +271,7 @@ fn batch(text: &str, mut request: impl FnMut(&str) -> Result<String>) -> Result<
         if count == 0 {
             let mut translated = String::new();
             for segment in split_long(lines[first].trim()) {
-                translated.push_str(request(segment.trim())?.trim());
+                translated.push_str(single_line(request(segment.trim())?).trim());
                 if segment.ends_with(char::is_whitespace) {
                     translated.push(' ');
                 }
@@ -268,7 +299,7 @@ fn batch(text: &str, mut request: impl FnMut(&str) -> Result<String>) -> Result<
         }
         // A merged or split reply cannot safely be attached to source boxes.
         for &i in chunk {
-            lines[i] = request(lines[i].trim())?;
+            lines[i] = single_line(request(lines[i].trim())?);
         }
     }
     Ok(lines.join("\n"))
@@ -310,6 +341,31 @@ mod tests {
         assert_eq!(overlays[1].background, [255; 3]);
         assert_eq!(overlays[1].bounds, Rect::new(9, 59, 91, 21));
         assert!(translation_overlays(&image, &scan, "merged").is_err());
+        assert_eq!(
+            translation_overlays(&image, &scan, "Hola\n").unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_wrapped_reply_stays_with_its_own_source_box() {
+        let result = batch("hello\nworld", |query| {
+            Ok(match query {
+                "hello\nworld" => "merged",
+                "hello" => "Buenos\r\ndías",
+                "world" => "mundo\n",
+                _ => unreachable!(),
+            }
+            .into())
+        })
+        .unwrap();
+        assert_eq!(result, "Buenos días\nmundo");
+    }
+
+    #[test]
+    fn cancelled_translation_stops_before_creating_a_client() {
+        let error = translate_while("example", "fr", || false).unwrap_err();
+        assert_eq!(error.to_string(), "Translation cancelled.");
     }
 
     #[test]

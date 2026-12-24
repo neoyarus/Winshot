@@ -254,7 +254,7 @@ pub(crate) fn paint_hover(painter: &Painter, a: &Annotation, map: Mapping) {
     painter.add(egui::Shape::closed_line(corners.to_vec(), Stroke::new(1.0_f32, Color32::from_white_alpha(102))));
 }
 
-pub(crate) const MIN_SIZE: f64 = 4.0;
+pub(crate) const MIN_SIZE: f64 = 1.0;
 
 /// Drags one side of `original` to `target`, keeping the opposite side and, if given, the proportions.
 pub(crate) fn resized(original: Rect, side: Side, target: Pt, aspect: Option<f64>) -> Rect {

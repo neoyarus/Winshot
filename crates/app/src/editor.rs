@@ -2,7 +2,7 @@
 //! Enlarging or moving the view never changes the exported resolution.
 use crate::{
     capture::Goal,
-    document::{Document, Edit},
+    document::{Document, Edit, buttons},
     host::{Flow, Host, Layout, Role, View},
     output::Output,
     platform::{self, desktop::Region},
@@ -17,10 +17,23 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use winshot_resources::{icon_button, tr};
+use winshot_resources::tr;
+
+mod camera;
+mod saving;
+use camera::Camera;
+use saving::{After, Saves};
+mod header;
+pub(crate) mod resize;
 use winshot_storage::Project;
 
 impl Host {
+    pub fn edit_import(&mut self, project: Project) -> Result<()> {
+        let doc = Document::import(project, &self.prefs)?;
+        self.open(Editor::new(doc, None, None, false));
+        Ok(())
+    }
+
     pub fn edit_project(
         &mut self,
         project: Project,
@@ -32,6 +45,12 @@ impl Host {
         }
         let doc = Document::from_project(project, &self.prefs, true)?;
         let fallback = doc.fallback;
+        if !fallback
+            && !self.isolated
+            && let Some(path) = path.as_deref()
+        {
+            platform::recent_document(path);
+        }
         self.open(Editor::new(
             doc,
             if fallback { None } else { id },
@@ -50,36 +69,8 @@ impl Host {
         doc.canvas.commit_text();
         doc.detach();
         doc.canvas.config.grow_to_fit = true;
-        doc.panel = None;
+        doc.frame_options = false;
         self.open(Editor::new(doc, None, None, true));
-    }
-}
-
-#[derive(Default, Debug)]
-struct Camera {
-    /// Screen pixels per source pixel. None means shrink to fit.
-    zoom: Option<f32>,
-    offset: Vec2,
-}
-impl Camera {
-    fn factor(&self, bounds: Rect, (w, h): (u32, u32), dpi: f32) -> f32 {
-        self.zoom.unwrap_or_else(|| {
-            (dpi * bounds.width() / w as f32)
-                .min(dpi * bounds.height() / h as f32)
-                .clamp(0.0001, 1.)
-        })
-    }
-    fn map(&mut self, bounds: Rect, size: (u32, u32), dpi: f32) -> Rect {
-        let k = self.factor(bounds, size, dpi) / dpi;
-        let extent = vec2(size.0 as f32, size.1 as f32) * k;
-        let max = ((extent - bounds.size()) * 0.5).max(Vec2::ZERO);
-        self.offset = self.offset.clamp(-max, max);
-        Rect::from_center_size(bounds.center() + self.offset, extent)
-    }
-    fn adjust(&mut self, factor: f32, at: Vec2, old: f32) {
-        let zoom = (old * factor).clamp(0.01, 32.);
-        self.offset = at + (self.offset - at) * (zoom / old);
-        self.zoom = Some(zoom);
     }
 }
 
@@ -91,6 +82,11 @@ pub struct Editor {
     camera: Camera,
     crop: Option<Selection>,
     layer: Option<Receiver<RgbaImage>>,
+    drag: Option<header::Drag>,
+    saves: Saves,
+    outgoing_file: Option<PathBuf>,
+    last_title: String,
+    default_title: String,
 }
 impl Editor {
     pub fn new(
@@ -107,37 +103,24 @@ impl Editor {
             camera: Camera::default(),
             crop: None,
             layer: None,
-        }
-    }
-    fn history(&mut self, host: &mut Host, project: &Project) -> Result<()> {
-        if host.prefs.limit() > 0 {
-            host.wait_for_history()?;
-            let old = self.id.as_deref();
-            let saved = host
-                .history
-                .save(project, old, host.prefs.limit(), host.prefs.by_edit());
-            let id = match saved {
-                Err(_)
-                    if old.is_some()
-                        && !host
-                            .history
-                            .list(false)?
-                            .iter()
-                            .any(|row| Some(row.id.as_str()) == old) =>
-                {
-                    host.history
-                        .save(project, None, host.prefs.limit(), host.prefs.by_edit())?
+            drag: None,
+            saves: Saves::default(),
+            outgoing_file: None,
+            last_title: String::new(),
+            default_title: {
+                let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+                unsafe {
+                    windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now);
                 }
-                other => other?,
-            };
-            self.id = Some(id);
-            host.history_changed();
+                format!(
+                    "{} · {:02}:{:02}:{:02}",
+                    tr("macshot Editor"),
+                    now.wHour,
+                    now.wMinute,
+                    now.wSecond
+                )
+            },
         }
-        self.new_capture = false;
-        if self.path.is_none() {
-            self.doc.saved();
-        }
-        Ok(())
     }
     fn action(&mut self, host: &mut Host, edit: Edit) -> Result<Flow> {
         match edit {
@@ -148,57 +131,86 @@ impl Editor {
             }
             Edit::Done => {
                 let project = self.doc.project()?;
-                if let Some(path) = &self.path {
-                    project.save(path)?;
-                    self.history(host, &project)?;
-                } else if host.prefs.limit() > 0 {
-                    self.history(host, &project)?;
-                } else if host.save_project(&project, None)?.is_none() {
-                    return Ok(Flow::Keep);
+                let path = self.requested_path().map(Path::to_owned);
+                if path.is_none() && host.prefs.limit() == 0 {
+                    if !host.output(&project, &self.doc.source, Output::Save, None)? {
+                        return Ok(Flow::Keep);
+                    }
+                    self.id = None;
                 }
                 self.doc.remember(host);
-                self.doc.saved();
-                return Ok(Flow::Close);
+                let preview = path.is_none() && host.prefs.limit() > 0;
+                return self.queue_write(
+                    host,
+                    project,
+                    self.doc.save_state(),
+                    path,
+                    After {
+                        preview,
+                        close: true,
+                    },
+                );
             }
             Edit::Project | Edit::ProjectAs => {
-                let target = (edit == Edit::Project)
-                    .then_some(self.path.as_deref())
-                    .flatten();
                 let project = self.doc.project()?;
-                if let Some(path) = host.save_project(&project, target)? {
-                    self.path = Some(path);
-                    self.history(host, &project)?;
-                    self.doc.saved();
-                }
+                let Some(path) =
+                    host.project_destination(self.requested_path(), edit == Edit::ProjectAs)?
+                else {
+                    return Ok(Flow::Keep);
+                };
+                return self.queue_write(
+                    host,
+                    project,
+                    self.doc.save_state(),
+                    Some(path),
+                    After::default(),
+                );
             }
             Edit::Output(output) => {
-                let p = self.doc.project()?;
-                if host.output(&p, &self.doc.source, output, None)? {
+                let project = self.doc.project()?;
+                if host.output(&project, &self.doc.source, output, None)? {
                     self.doc.remember(host);
-                    self.history(host, &p)?;
-                    if matches!(output, Output::Copy | Output::Confirm)
-                        && host.prefs.flag("showFloatingThumbnail", true)
-                    {
-                        host.thumbnail(Arc::new(p), self.id.clone(), None);
-                    }
-                    if output == Output::Copy
-                        && host.prefs.flag("closeEditorAfterCopy", false)
-                        && self.close(host)
-                    {
-                        return Ok(Flow::Close);
-                    }
+                    let after = After {
+                        preview: matches!(output, Output::Copy | Output::Confirm),
+                        close: output == Output::Copy
+                            && host.prefs.flag("closeEditorAfterCopy", false),
+                    };
+                    return self.queue_write(host, project, self.doc.save_state(), None, after);
                 }
             }
-            Edit::Ocr | Edit::Translate => {
-                let target = (edit == Edit::Translate)
-                    .then(|| host.prefs.string("translateTargetLang", "en"));
-                host.ocr(self.doc.project()?.composite().clone(), target);
+            Edit::Ocr => host.ocr(self.doc.raw_composite(), None),
+            Edit::Translate | Edit::Retranslate => {
+                self.doc.translate(
+                    host,
+                    host.prefs.string("translateTargetLang", "en"),
+                    edit == Edit::Retranslate,
+                )?;
             }
             Edit::Paste => self.doc.paste()?,
-            Edit::Share => self.doc.share(host)?,
+            Edit::Share => {
+                let project = self.doc.share(host)?;
+                return self.queue_write(
+                    host,
+                    project,
+                    self.doc.save_state(),
+                    None,
+                    After::default(),
+                );
+            }
             Edit::FlipH => self.doc.canvas.flip_horizontal(),
             Edit::FlipV => self.doc.canvas.flip_vertical(),
-            Edit::Crop => {
+            Edit::Crop if self.crop.is_none() => {
+                use winshot_canvas::Tool;
+                let tool = if self.doc.canvas.tool() == Tool::Crop {
+                    Tool::Arrow
+                } else {
+                    Tool::Crop
+                };
+                self.doc.canvas.set_tool(tool);
+                self.doc.canvas.select(&[]);
+                self.doc.frame_options = false;
+            }
+            Edit::CropOptions | Edit::Crop => {
                 if let Some(crop) = self.crop.take() {
                     if let Some(r) = crop.rect {
                         self.doc.canvas.crop(r.x as u32, r.y as u32, r.w, r.h);
@@ -206,7 +218,7 @@ impl Editor {
                     }
                 } else {
                     self.doc.canvas.commit_text();
-                    self.doc.panel = None;
+                    self.doc.frame_options = false;
                     let mut sel = Selection::new(2, true);
                     sel.is_crop = true;
                     sel.pixel_scale = self.doc.canvas.scale() as f32;
@@ -228,124 +240,42 @@ impl Editor {
         let (w, h) = self.doc.canvas.base().dimensions();
         Region::new(0, 0, w, h)
     }
-    fn top(&mut self, ctx: &egui::Context, host: &Host) -> Option<Edit> {
-        let mut action = None;
-        egui::TopBottomPanel::top(egui::Id::new(("editor-header", ctx.viewport_id())))
-            .exact_height(48.)
-            .frame(
-                egui::Frame::new()
-                    .fill(style::BAR)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.x = 3.;
-                ui.horizontal_centered(|ui| {
-                    let base = self.base_region();
-                    if let Some(sel) = &mut self.crop {
-                        sel.resolution(ui, base);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if style::primary(ui, "Apply").clicked() {
-                                action = Some(Edit::Crop);
-                            }
-                            if ui.button(tr("Cancel")).clicked() {
-                                self.crop = None;
-                            }
-                        });
-                        return;
-                    }
-                    let available = ui.available_width();
-                    for (edit, icon, label) in [
-                        (Edit::Crop, "crop", "Crop"),
-                        (Edit::FlipH, "flip.horizontal", "Flip Horizontal"),
-                        (Edit::FlipV, "flip.vertical", "Flip Vertical"),
-                        (Edit::AddCapture, "photo.badge.plus", "Add Screenshot"),
-                        (Edit::Paste, "doc.on.clipboard", "Paste"),
-                    ] {
-                        if icon_button(ui, icon, label, false).clicked() {
-                            action = Some(edit);
-                        }
-                    }
-                    ui.add_space(8.);
-                    let caption = self
-                        .camera
-                        .zoom
-                        .map(|z| format!("{:.0}%", z * 100.))
-                        .unwrap_or_else(|| tr("Fit"));
-                    egui::ComboBox::from_id_salt("zoom")
-                        .width(78.)
-                        .selected_text(caption)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(&mut self.camera.zoom, None, tr("Fit"))
-                                .clicked()
-                            {
-                                self.camera.offset = Vec2::ZERO;
-                            }
-                            for pct in [10, 25, 50, 75, 100, 150, 200, 300, 400, 800] {
-                                ui.selectable_value(
-                                    &mut self.camera.zoom,
-                                    Some(pct as f32 / 100.),
-                                    format!("{pct}%"),
-                                );
-                            }
-                        });
-                    if available > 725. {
-                        let (w, h) = self.doc.size();
-                        ui.add_space(12.);
-                        ui.label(
-                            egui::RichText::new(format!("{w} × {h}"))
-                                .monospace()
-                                .color(style::SOFT),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if style::primary(ui, "Done").clicked() {
-                            action = Some(Edit::Done);
-                        }
-                        ui.add_space(6.);
-                        let space = ui.available_width();
-                        ui.allocate_ui_with_layout(
-                            vec2(230_f32.min(space), 30.),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if let Some(edit) = self.doc.outputs(ui, false, false, &host.prefs)
-                                {
-                                    action = Some(edit);
-                                }
-                            },
-                        );
-                    });
-                });
-            });
-        action
+    fn title(&self) -> String {
+        let Some(name) = self.path.as_ref().and_then(|p| p.file_stem()) else {
+            return self.default_title.clone();
+        };
+        let suffix = if self.can_quit() { "" } else { " •" };
+        format!("{}{suffix}", name.to_string_lossy())
+    }
+    fn viewport(mut screen: Rect) -> Rect {
+        screen.min.y += 32.;
+        screen.max -= vec2(50., 84.);
+        screen
     }
     fn toolbar(&mut self, ctx: &egui::Context, host: &Host) -> Result<()> {
+        self.doc.canvas.config.options_above = true;
         let size = self.doc.canvas.toolbar_size();
-        self.doc.canvas.config.options_above = false;
-        let toolbar =
-            egui::TopBottomPanel::bottom(egui::Id::new(("editor-tools", ctx.viewport_id())))
-                .exact_height(size.y + 22.)
-                .frame(egui::Frame::new().fill(style::STAGE).inner_margin(10))
-                .show(ctx, |ui| {
-                    let left = ((ui.available_width() - size.x) / 2.).max(0.);
+        let screen = ctx.content_rect();
+        let width = screen.width() - 8.;
+        let pos = screen.center_bottom() - vec2(size.x.min(width) / 2., size.y + 20.);
+        egui::Area::new(egui::Id::new(("editor-tools", ctx.viewport_id())))
+            .movable(false)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                if size.x > width {
                     egui::ScrollArea::horizontal()
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if left > 0. {
-                                    ui.add_space(left);
-                                }
-                                self.doc.toolbar(ui, &host.prefs)
-                            })
-                            .inner
-                        })
+                        .max_width(width)
+                        .show(ui, |ui| self.doc.toolbar(ui, &host.prefs))
                         .inner
-                })
-                .inner;
-        self.doc.popover(ctx, &host.prefs, toolbar.rect)
+                } else {
+                    self.doc.toolbar(ui, &host.prefs)
+                }
+            });
+        Ok(())
     }
     fn stage(&mut self, ui: &mut egui::Ui, host: &Host) -> Result<Option<Edit>> {
-        let bounds = ui.max_rect().shrink(24.);
-        let dpi = ui.ctx().pixels_per_point();
+        let bounds = Self::viewport(ui.ctx().content_rect());
+        let dpi = self.doc.canvas.scale() as f32;
         let base = self.base_region();
         let size = if self.crop.is_some() {
             (base.w, base.h)
@@ -353,40 +283,14 @@ impl Editor {
             self.doc.size()
         };
         let mut action = None;
-        let mut pan = false;
-        if !self.doc.canvas.is_editing_text() && !ui.ctx().wants_keyboard_input() {
-            let zoom = self.camera.factor(bounds, size, dpi);
-            ui.input(|i| {
-                let ctrl = i.modifiers.command;
-                if ctrl && i.key_pressed(Key::Num0) {
-                    self.camera = Camera::default();
-                } else if ctrl && i.key_pressed(Key::Num1) {
-                    self.camera = Camera {
-                        zoom: Some(1.),
-                        ..Default::default()
-                    };
-                } else if ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
-                    self.camera.adjust(1.25, Vec2::ZERO, zoom);
-                } else if ctrl && i.key_pressed(Key::Minus) {
-                    self.camera.adjust(0.8, Vec2::ZERO, zoom);
-                }
-                if let Some(point) = i.pointer.hover_pos().filter(|p| bounds.contains(*p)) {
-                    let k = i.zoom_delta();
-                    if k != 1. {
-                        self.camera.adjust(k, point - bounds.center(), zoom);
-                    } else if !ctrl {
-                        self.camera.offset += i.smooth_scroll_delta;
-                    }
-                    pan = i.pointer.middle_down() || i.key_down(Key::Space) && self.crop.is_none();
-                    if pan && (i.pointer.middle_down() || i.pointer.primary_down()) {
-                        self.camera.offset += i.pointer.delta();
-                    }
-                }
-            });
-        }
-        if pan {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        }
+        let pan = self.camera.navigate(
+            ui,
+            bounds,
+            size,
+            dpi,
+            !self.doc.canvas.is_editing_text(),
+            self.crop.is_some(),
+        );
         let rect = self.camera.map(bounds, size, dpi);
         ui.painter().rect_filled(rect, 0, style::CANVAS);
         if let Some(crop) = &mut self.crop {
@@ -402,7 +306,13 @@ impl Editor {
                 crop: true,
             };
             crop.interact(ui, &surface, pan);
-            crop.paint(ui, &surface, true, false);
+            crop.paint(
+                ui,
+                &surface,
+                true,
+                self.doc.canvas.config.theme.accent.into(),
+                true,
+            );
             if !ui.ctx().wants_keyboard_input() {
                 if ui.input(|i| i.key_pressed(Key::Enter)) {
                     action = Some(Edit::Crop);
@@ -413,37 +323,45 @@ impl Editor {
             }
         } else {
             self.doc.show(ui, rect, !pan)?;
+            if self.doc.canvas.tool() == winshot_canvas::Tool::Crop && self.base_region() != base {
+                self.camera = Camera::default();
+                ui.ctx().request_repaint();
+            }
             action = self.doc.keys(ui.ctx(), false, &host.prefs);
         }
+        self.camera.paint_scrollbars(ui, bounds, size, dpi);
         Ok(action)
     }
 }
 
 impl View for Editor {
+    fn preferences_changed(&mut self, prefs: &crate::preferences::Prefs) {
+        crate::settings::refresh_canvas_controls(&mut self.doc.canvas, prefs);
+    }
     fn edits(&self, file: Option<&Path>, history: Option<&str>) -> bool {
         if history.is_some() && history == self.id.as_deref() {
             return true;
         }
-        let (Some(a), Some(b)) = (file, &self.path) else {
-            return false;
-        };
-        fn normalize(path: &Path) -> String {
-            std::fs::canonicalize(path)
-                .unwrap_or_else(|_| path.to_owned())
-                .to_string_lossy()
-                .to_lowercase()
-        }
-        normalize(a) == normalize(b)
+        file.is_some_and(|p| self.owns_project(p))
+    }
+    fn pending_writes(&self) -> bool {
+        self.saves.busy()
+    }
+    fn poll_write(&mut self, host: &mut Host) -> Result<Flow> {
+        self.acknowledge_write(host)
     }
     fn layout(&self) -> Layout {
-        let caption = self
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| tr("Editor"));
-        let mut spec = Layout::window(Role::Editor, format!("Winshot · {caption}"), 1120., 760.);
-        spec.builder = spec.builder.with_min_inner_size([600., 400.]);
+        let monitor = platform::desktop::monitor(platform::desktop::cursor());
+        let available = vec2(monitor.work.w as f32, monitor.work.h as f32) * (0.9 / monitor.scale);
+        let min = vec2(800., 400.).min(available);
+        let (w, h) = self.doc.canvas.base().dimensions();
+        let size = (vec2(w as f32, h as f32) / self.doc.canvas.scale() as f32 + vec2(106., 156.))
+            .clamp(min, available);
+        let mut spec = Layout::window(Role::Editor, self.title(), size.x, size.y);
+        spec.builder = spec
+            .builder
+            .with_min_inner_size(min)
+            .with_decorations(false);
         spec
     }
     fn show(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<Flow> {
@@ -458,29 +376,76 @@ impl View for Editor {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let mut action = self.top(ctx, host);
+        self.poll_drag(ctx, host)?;
+        let mut action = self.top(ctx, host)?;
+        if self.crop.is_none() {
+            let screen = ctx.content_rect();
+            let mut size = buttons::size(false, &host.prefs);
+            size.y = size.y.min(screen.height() - 64.);
+            let pos = screen.right_top() + vec2(-20. - size.x, 36.);
+            if let Some(edit) =
+                self.doc
+                    .outputs(ctx, Rect::from_min_size(pos, size), false, false, host)
+            {
+                action = Some(edit);
+            }
+        }
         if self.crop.is_none() && !host.prefs.flag("hideBottomToolbar", false) {
             self.toolbar(ctx, host)?;
         }
         let key = egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(style::STAGE))
+            .frame(egui::Frame::new().fill(style::CANVAS))
             .show(ctx, |ui| self.stage(ui, host))
             .inner?;
         if action.is_none() {
             action = key;
         }
-        self.doc.update(ctx, host)?;
+        if let Some(result) = self.doc.update(ctx, host, false)? {
+            use crate::document::Completion;
+            match result {
+                Completion::Background(project) => {
+                    host.copy_image(project.composite(), project.scale)?;
+                    if host.prefs.flag("showFloatingThumbnail", true) {
+                        host.thumbnail(Arc::new(project), None);
+                    }
+                }
+                Completion::Ocr(preview) => host.deliver_ocr(*preview, None),
+            }
+        }
         if let Some(cmd) = action {
             ctx.request_repaint();
             return self.action(host, cmd);
         }
         Ok(Flow::Keep)
     }
+    fn accepts_drop(&mut self, path: &std::path::Path) -> bool {
+        // Dropping the title-bar drag back onto its own editor should not
+        // re-open a flattened copy as a second, unrelated document.
+        self.outgoing_file.take().as_deref() != Some(path)
+    }
     fn can_quit(&self) -> bool {
-        !self.new_capture && !self.doc.dirty()
+        !self.new_capture && !self.doc.dirty() && !self.saves.busy()
     }
     fn close(&mut self, host: &mut Host) -> bool {
-        self.can_quit() || host.isolated || platform::ask(&tr("Discard unsaved changes?"))
+        self.doc.canvas.commit_text();
+        if self.saves.busy() {
+            self.saves.close_requested = true;
+            return false;
+        }
+        if self.can_quit() || host.isolated {
+            return true;
+        }
+        match platform::save_changes(host.current_hwnd) {
+            platform::SaveChoice::Save => match self.action(host, Edit::Done) {
+                Ok(flow) => flow == Flow::Close,
+                Err(error) => {
+                    host.show_error(error);
+                    false
+                }
+            },
+            platform::SaveChoice::Discard => true,
+            platform::SaveChoice::Cancel => false,
+        }
     }
     fn finish(&mut self, host: &mut Host) {
         self.doc.remember(host);
@@ -493,7 +458,10 @@ mod tests {
     #[test]
     fn zoom_follows_the_pointer_and_respects_dpi() {
         let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 500.));
-        let mut camera = Camera::default();
+        let mut camera = Camera {
+            zoom: Some(0.5),
+            ..Default::default()
+        };
         let size = (2400, 1500);
         let before = camera.map(bounds, size, 1.5);
         assert_eq!(before, bounds);
@@ -504,7 +472,26 @@ mod tests {
         assert_eq!((p - new.min) / new.size(), (p - before.min) / before.size());
         assert_eq!(new.width(), 1600.);
         camera.offset = vec2(9999., 9999.);
-        assert_eq!(camera.map(bounds, size, 1.5).min, bounds.min);
+        assert_eq!(
+            camera.map(bounds, size, 1.5).min,
+            bounds.min + Vec2::splat(40.)
+        );
+    }
+    #[test]
+    fn title_bar_drag_ignores_only_its_own_returning_file() {
+        let doc = Document::from_project(
+            Project::new(RgbaImage::new(80, 60)),
+            &crate::preferences::Prefs::default(),
+            true,
+        )
+        .unwrap();
+        let mut editor = Editor::new(doc, None, None, false);
+        let scratch = PathBuf::from("outgoing.png");
+        editor.outgoing_file = Some(scratch.clone());
+        assert!(!editor.accepts_drop(&scratch));
+        assert!(editor.accepts_drop(&scratch));
+        editor.outgoing_file = Some(scratch);
+        assert!(editor.accepts_drop(std::path::Path::new("incoming.png")));
     }
     #[test]
     fn history_edits_keep_the_id_and_crop_can_be_undone() {
@@ -515,12 +502,16 @@ mod tests {
         let id = host.history.save(&project, None, 5, true).unwrap();
         let doc = Document::from_project(project, &host.prefs, true).unwrap();
         let mut editor = Editor::new(doc, Some(id.clone()), None, false);
-        editor.action(&mut host, Edit::Crop).unwrap();
+        editor.action(&mut host, Edit::CropOptions).unwrap();
         editor.crop.as_mut().unwrap().rect = Some(Region::new(5, 6, 50, 30));
         editor.action(&mut host, Edit::Crop).unwrap();
         assert_eq!(editor.doc.size(), (50, 30));
         assert!(!editor.can_quit());
-        assert_eq!(editor.action(&mut host, Edit::Done).unwrap(), Flow::Close);
+        assert_eq!(editor.action(&mut host, Edit::Done).unwrap(), Flow::Keep);
+        assert!(!editor.can_quit());
+        host.wait_for_history().unwrap();
+        host.tick();
+        assert_eq!(editor.poll_write(&mut host).unwrap(), Flow::Close);
         assert!(editor.can_quit());
         assert_eq!(host.history.load(&id).unwrap().image.dimensions(), (50, 30));
         assert_eq!(host.history.list(true).unwrap().len(), 1);

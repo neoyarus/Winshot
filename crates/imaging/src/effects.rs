@@ -56,11 +56,11 @@ impl Preset {
             } else {
                 mix([0.9, 0.6, 0.3], [0.3, 0.8, 0.5], t - 1.0)
             };
-            if (x - 0.325).hypot(y - 0.525) <= 0.175 {
-                color = mix(color, [1.0; 3], 0.8);
-            } else if (0.55..0.85).contains(&x) && (0.3..0.8).contains(&y) {
-                color = mix(color, [0.2; 3], 0.6);
-            }
+            let coverage = |d: f32| (0.5 + d * size as f32).clamp(0., 1.);
+            let circle = coverage(0.175 - (x - 0.325).hypot(y - 0.525));
+            let rect = coverage((x - 0.55).min(0.85 - x)) * coverage((y - 0.30).min(0.80 - y));
+            color = mix(color, [1.0; 3], 0.8 * circle);
+            color = mix(color, [0.2; 3], 0.6 * rect);
             let [r, g, b] = color.map(byte);
             Rgba([r, g, b, 255])
         });
@@ -304,10 +304,10 @@ impl Effects {
         }
         let factor = limit as f32 / w.max(h) as f32;
         let shrink = |n: u32| ((n as f32 * factor).round_ties_even() as u32).max(1);
-        let mut scaled = thumbnail(
-            source.as_raw(),
-            source.dimensions(),
+        let mut scaled = crate::preview::resample(
+            source,
             (shrink(source.width()), shrink(source.height())),
+            [0., 0., source.width().into(), source.height().into()],
         );
         self.adjust_in_place(&mut scaled);
         if let Some(frame) = &self.beautify

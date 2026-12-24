@@ -1,0 +1,109 @@
+use super::*;
+use crate::preferences::Paths;
+use image::Rgba;
+use std::time::Instant;
+use winshot_canvas::{Annotation, CensorMode, Color, Tool, pt};
+
+fn marked_document() -> Result<Document> {
+    let image = RgbaImage::from_pixel(160, 108, Rgba([40, 140, 210, 255]));
+    let mut doc = Document::capture(image, 1.5, Source::default(), &Prefs::default())?;
+    doc.canvas.add(Annotation::new(
+        Tool::Arrow,
+        pt(8., 10.),
+        pt(60., 20.),
+        Color::RED,
+        4.,
+    ));
+    let mut mask = Annotation::new(Tool::Pixelate, pt(10., 35.), pt(80., 60.), Color::BLACK, 3.);
+    mask.censor_mode = CensorMode::Solid;
+    doc.canvas.add(mask);
+    doc.effects.saturation = 0.;
+    doc.adjust()?;
+    Ok(doc)
+}
+
+#[test]
+fn output_adjusts_the_complete_selection_once_and_ocr_still_sees_censors() -> Result<()> {
+    let mut doc = marked_document()?;
+    let raw = doc.raw_composite();
+    assert_ne!(raw[(56, 66)], doc.canvas.base()[(56, 66)]);
+    assert!(raw.pixels().any(|p| p[0] > 200 && p[1] < 100));
+    let project = doc.project()?;
+    assert_eq!(project.composite(), &doc.effects.adjust(&raw));
+    assert!(
+        project
+            .composite()
+            .pixels()
+            .all(|p| p[0] == p[1] && p[1] == p[2])
+    );
+    assert_eq!(project.image, *doc.canvas.base());
+    let mut reopened = Document::from_project(
+        Project::from_bytes(&project.to_bytes()?)?,
+        &Prefs::default(),
+        true,
+    )?;
+    assert_eq!(reopened.raw_composite(), raw);
+    assert_eq!(reopened.project()?.composite(), project.composite());
+    doc.effects.beautify = Some(Beautify::default());
+    assert_eq!(doc.removal_input(false)?, raw);
+    assert_eq!(&doc.removal_input(true)?, doc.project()?.composite());
+    assert_ne!(doc.removal_input(true)?.dimensions(), raw.dimensions());
+    Ok(())
+}
+
+fn finish(doc: &mut Document, host: &mut Host, task: Task<Change>) -> Result<Option<Completion>> {
+    doc.pending = Some(Pending {
+        key: doc.canvas.base_id(),
+        task,
+        message: "Remove Background",
+    });
+    let ctx = egui::Context::default();
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut result = Ok(None);
+    while doc.busy() {
+        let _ = ctx.run(Default::default(), |ctx| {
+            result = doc.update(ctx, host, true)
+        });
+        if result.is_err() || !doc.busy() {
+            break;
+        }
+        ensure!(Instant::now() < until, "Task did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    result
+}
+
+#[test]
+fn removal_creates_an_independent_flat_result_and_ocr_failure_preserves_edits() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let mut host = Host::create(Paths::isolated(folder.path()), Prefs::default(), true)?;
+    let mut doc = marked_document()?;
+    doc.saved();
+    let original = doc.project()?;
+    let cutout = RgbaImage::from_pixel(90, 80, Rgba([153, 72, 90, 219]));
+    let worker = cutout.clone();
+    let done = finish(
+        &mut doc,
+        &mut host,
+        Task::start(move || Ok(Change::Background(worker))),
+    )?;
+    let Some(Completion::Background(result)) = done else {
+        panic!("Missing cutout");
+    };
+    assert_eq!(result.composite(), &cutout);
+    assert_eq!(result.scale, 1.5);
+    assert!(!result.has_edits() && result.flattened.is_none());
+    assert!(
+        finish(
+            &mut doc,
+            &mut host,
+            Task::start(|| anyhow::bail!("OCR failed"))
+        )
+        .is_err()
+    );
+    assert!(!doc.busy() && !doc.dirty());
+    assert_eq!(doc.project()?.composite(), original.composite());
+    assert_eq!(doc.project()?.annotations, original.annotations);
+    assert_eq!(*doc.canvas.base(), original.image);
+    Ok(())
+}

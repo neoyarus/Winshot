@@ -5,6 +5,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use image::ImageFormat;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::color::Color;
@@ -26,14 +27,35 @@ fn rect(r: Rect) -> Value {
     json!([r.x, r.y, r.w, r.h])
 }
 
-pub(crate) fn encode_png(picture: &Picture) -> Result<Vec<u8>> {
+fn encode_png(picture: &Picture) -> Result<Cow<'_, [u8]>> {
+    if let Some(png) = picture.original_png() {
+        return Ok(Cow::Borrowed(png));
+    }
     let mut png = std::io::Cursor::new(Vec::new());
     picture.image().write_to(&mut png, ImageFormat::Png)?;
-    Ok(png.into_inner())
+    Ok(Cow::Owned(png.into_inner()))
 }
 
 fn png(p: &Option<Picture>) -> Result<Option<Value>> {
     p.as_ref().map(|p| Ok(Value::String(BASE64.encode(encode_png(p)?)))).transpose()
+}
+
+// A WPF pHYs chunk for 192 dpi (7,559 pixels per metre), including the CRC.
+const DPI_192: &[u8] =
+    &[0, 0, 0, 9, b'p', b'H', b'Y', b's', 0, 0, 0x1d, 0x87, 0, 0, 0x1d, 0x87, 1, 0x8f, 0xe5, 0xf1, 0x65];
+
+fn snapshot_png(p: &Option<Picture>, rect: Option<Rect>) -> Result<Option<Value>> {
+    if let (Some(image), Some(rect)) = (p, rect)
+        && image.original_png().is_none()
+        && (rect.w * 2.0 - f64::from(image.width())).abs() < 1.
+        && (rect.h * 2.0 - f64::from(image.height())).abs() < 1.
+    {
+        let mut bytes = encode_png(image)?.into_owned();
+        // The PNG signature and fixed-size IHDR occupy the first 33 bytes.
+        bytes.splice(33..33, DPI_192.iter().copied());
+        return Ok(Some(Value::String(BASE64.encode(bytes))));
+    }
+    png(p)
 }
 
 // Generate the known names from the writer, including nullable fields that it
@@ -79,7 +101,7 @@ annotation_codec! {
         ("textGlyphStrokeColorRGBA", a.text_stroke.map(color)),
         ("textAlignment", Some(json!(a.align as i32))),
         ("fontFamilyName", a.font_family.as_ref().map(|f| json!(&**f))),
-        ("textImagePNG", png(&a.text_image)?),
+        ("textImagePNG", snapshot_png(&a.text_image, a.text_rect)?),
         ("number", a.number.map(|n| json!(n))),
         ("numberFormat", Some(json!(a.number_format as i32))),
         ("points", a.points.as_ref().map(|p| p.iter().copied().map(point).collect())),
@@ -96,7 +118,7 @@ annotation_codec! {
         ("outlineColorRGBA", a.outline_color.map(color)),
         ("stampImagePNG", png(&a.stamp)?),
         ("isCaptureStamp", a.is_image_layer.then_some(json!(true))),
-        ("bakedBlurPNG", png(&a.baked)?),
+        ("bakedBlurPNG", snapshot_png(&a.baked, (a.tool.is_censor() && a.effective_censor() == CensorMode::Pixelate).then(|| a.bounds()))?),
         ("loupeMagnification", Some(json!(a.loupe_magnification))),
         ("loupeSourceRect", a.loupe_source.map(rect)),
         ("loupeOutlineEnabled", Some(json!(a.loupe_outline))),
@@ -185,16 +207,45 @@ impl Fields<'_> {
         if text.len() > limit.div_ceil(3) * 4 {
             bail!("{key} is too large");
         }
-        Ok(Some(BASE64.decode(text).with_context(|| format!("{key} is not base64"))?))
+        let bytes = BASE64.decode(text).with_context(|| format!("{key} is not base64"))?;
+        if bytes.len() > limit {
+            bail!("{key} is too large");
+        }
+        Ok(Some(bytes))
     }
     fn picture(&self, key: &str, remaining: &mut u64) -> Result<Option<Picture>> {
         let Some(bytes) = self.payload(key, 128 * 1024 * 1024)? else { return Ok(None) };
+        if !complete_png(&bytes) {
+            bail!("{key} is not a complete single PNG");
+        }
         let reader = || image::ImageReader::with_format(std::io::Cursor::new(&bytes), ImageFormat::Png);
         let (w, h) = reader().into_dimensions().with_context(|| format!("{key} is not a PNG"))?;
         *remaining = remaining.checked_sub(u64::from(w) * u64::from(h)).context("too many embedded pixels")?;
         let image = reader().decode().with_context(|| format!("{key} is damaged"))?;
-        Ok(Some(image.into_rgba8().into()))
+        Ok(Some(Picture::new(image.into_rgba8(), Some(bytes.into_boxed_slice()))))
     }
+}
+
+/// A decoder can return the first frame without reading the last chunk.
+/// Match WPF's SavedCaptureValidation before preserving the original bytes.
+fn complete_png(bytes: &[u8]) -> bool {
+    let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else { return false };
+    if !rest.starts_with(b"\0\0\0\rIHDR") {
+        return false;
+    }
+    let mut pixels = false;
+    while let Some((header, body)) = rest.split_first_chunk::<8>() {
+        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let Some(next) = body.get(length.saturating_add(4)..) else { return false };
+        match &header[4..] {
+            b"acTL" => return false,
+            b"IDAT" => pixels = true,
+            b"IEND" => return pixels && length == 0 && next.is_empty(),
+            _ => {}
+        }
+        rest = next;
+    }
+    false
 }
 
 fn numbers(value: &Value) -> Option<Vec<f64>> {
@@ -226,13 +277,7 @@ pub(crate) fn decode_all<T>(value: &Value, wrap: impl Fn(Annotation) -> T) -> Re
             if bounds.w * bounds.h > MAX_PIXELS as f64 {
                 bail!("censor {index} is too large");
             }
-            let (w, h) = (bounds.w.round().max(1.) as u64, bounds.h.round().max(1.) as u64);
-            let pixels = match a.effective_censor() {
-                CensorMode::Solid => 1,
-                CensorMode::Pixelate => (w / 16).max(1) * (h / 16).max(1),
-                CensorMode::Blur => w.div_ceil(2) * h.div_ceil(2),
-                CensorMode::Erase => w * h,
-            };
+            let pixels = crate::effects::baked_pixels(&a);
             censors = censors.checked_sub(pixels).context("too many censor pixels")?;
         }
         annotations.push(wrap(a));
@@ -282,7 +327,7 @@ fn decode_layer(value: &Value, pictures: &mut u64) -> Result<Annotation> {
         Some(bytes) => Some(rtf::read(&bytes).context("attributedTextRTF is damaged")?),
         None => None,
     };
-    a.text_image = f.picture("textImagePNG", pictures)?.filter(|_| a.styled_text().is_none());
+    a.text_image = f.picture("textImagePNG", pictures)?.filter(|_| tool == Tool::Text || !a.has_text());
     a.text_rect = f.rect("textDrawRect");
     a.font_family = f.text("fontFamilyName").map(Into::into);
     a.font_size = f.number("fontSize", (1.0, 4096.0), 20.0);
@@ -313,7 +358,8 @@ fn decode_layer(value: &Value, pictures: &mut u64) -> Result<Annotation> {
         .filter(|c| c.is_valid());
     let dim = f.get("dimOpacity").and_then(Value::as_f64).filter(|d| *d > 0.0);
     a.dim_opacity = dim.map_or(Annotation::DEFAULT_DIM, |d| d.min(1.0));
-    a.group = f.text("groupID").map(str::to_owned);
+    a.group =
+        f.text("groupID").filter(|value| windows_core::GUID::try_from(*value).is_ok()).map(str::to_ascii_lowercase);
     a.extra_fields = extra_fields(f.0);
     Ok(a)
 }
@@ -455,6 +501,21 @@ mod tests {
         assert_eq!((a.dim_opacity, a.loupe_magnification), (0.55, 2.0));
         assert_eq!((a.control, a.text_rect, a.arrow_style), (None, None, ArrowStyle::Single));
         assert_ne!(a.random_seed, 0);
+    }
+
+    #[test]
+    fn embedded_png_metadata_survives_and_incomplete_files_are_rejected() -> Result<()> {
+        let picture = Picture::from(image::RgbaImage::new(32, 24));
+        let mut png = encode_png(&picture)?.into_owned();
+        // pHYs for a 192 dpi WPF bitmap (7,559 pixels per metre).
+        png.splice(33..33, DPI_192.iter().copied());
+        let record = |png: &[u8]| json!({"tool":Tool::Stamp,"stampImagePNG":BASE64.encode(png)});
+        let layer = decode(&record(&png))?;
+        assert_eq!(encode(&layer)?["stampImagePNG"], record(&png)["stampImagePNG"]);
+        assert!(decode(&record(&png[..png.len() - 5])).is_err());
+        png.push(0);
+        assert!(decode(&record(&png)).is_err());
+        Ok(())
     }
 
     #[test]

@@ -18,16 +18,41 @@ use winshot_storage::Project;
 const ZOOM: (f32, f32) = (0.1, 5.);
 const SCREEN_FRACTION: f32 = 0.8;
 
-pub fn open(host: &mut Host, image: Arc<RgbaImage>, scale: Option<f32>, origin: Option<Region>) {
+#[derive(Clone, Copy)]
+pub(crate) struct PinSource {
+    area: Region,
+    inset: Option<Vec2>,
+}
+
+impl PinSource {
+    pub(crate) fn capture(area: Region, project: &Project) -> Self {
+        let inset = if project
+            .edit
+            .get("beautifyEnabled")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            winshot_imaging::Beautify::from_edit_state(&project.edit).map(|frame| {
+                let (x, y) = frame.content_offset(project.scale);
+                vec2(x as f32, y as f32)
+            })
+        } else {
+            None
+        };
+        Self { area, inset }
+    }
+}
+
+pub fn open(host: &mut Host, image: Arc<RgbaImage>, scale: Option<f32>, origin: Option<PinSource>) {
     let here = desktop::monitor(desktop::cursor());
-    let captured = origin.map(|area| desktop::monitor(area.center()).scale);
+    let captured = origin.map(|source| desktop::monitor(source.area.center()).scale);
     let scale = scale.or(captured);
     // Show the capture as large as it was, also on a display with another scale.
     let ratio = scale.map_or(1., |scale| here.scale / scale);
     let pixels = vec2(image.width() as f32, image.height() as f32);
     let frame = origin
         .filter(|_| host.prefs.int("pinPlacement", 0) == 1)
-        .and_then(|area| at_capture(pixels, area, &native::screens()))
+        .and_then(|source| at_capture(pixels, source, &native::screens()))
         .unwrap_or_else(|| in_center(pixels * ratio, here.work));
     host.open(Pin::new(image, scale.unwrap_or(1.), frame));
 }
@@ -59,9 +84,11 @@ fn in_center(size: Vec2, work: Region) -> Rect {
     Rect::from_center_size(work.center(), size * fit_scale(size, work))
 }
 
-/// Where the image was captured. An image with added margins stays centered on
-/// that spot. `None` if the display is gone.
-fn at_capture(size: Vec2, area: Region, screens: &[Region]) -> Option<Rect> {
+/// Align the photographed content with the selection, including when the
+/// frame has more padding above the content than below it. A multi-screen
+/// selection stays at its captured size. Return None if the display is gone.
+fn at_capture(size: Vec2, source: PinSource, screens: &[Region]) -> Option<Rect> {
+    let area = source.area;
     let overlaps: Vec<(Region, u64)> = screens
         .iter()
         .filter_map(|screen| {
@@ -70,11 +97,19 @@ fn at_capture(size: Vec2, area: Region, screens: &[Region]) -> Option<Rect> {
         })
         .collect();
     let screen = rect(overlaps.iter().max_by_key(|(_, overlap)| *overlap)?.0);
-    let center = rect(area).center();
+    let selection = rect(area);
+    let fit = if overlaps.len() > 1 {
+        1.
+    } else {
+        fit_scale(size, screen)
+    };
+    let content_center = source
+        .inset
+        .map_or(size * 0.5, |offset| offset + selection.size() * 0.5);
+    let frame = Rect::from_min_size(selection.center() - content_center * fit, size * fit);
     if overlaps.len() > 1 {
-        return Some(Rect::from_center_size(center, size));
+        return Some(frame);
     }
-    let frame = Rect::from_center_size(center, size * fit_scale(size, screen));
     let min = pos2(
         frame
             .min
@@ -326,6 +361,10 @@ mod tests {
     const EXTERNAL: Region = Region::new(-1920, -480, 1920, 1080);
     const SCREENS: [Region; 2] = [MAIN, EXTERNAL];
 
+    fn unframed(area: Region) -> PinSource {
+        PinSource { area, inset: None }
+    }
+
     fn close(a: Rect, b: Rect) -> bool {
         (a.min - b.min).length() < 0.01 && (a.max - b.max).length() < 0.01
     }
@@ -342,32 +381,69 @@ mod tests {
     #[test]
     fn capture_stays_on_its_display() {
         let area = Region::new(-1800, -420, 400, 150);
-        let same = at_capture(vec2(400., 150.), area, &SCREENS).unwrap();
+        let same = at_capture(vec2(400., 150.), unframed(area), &SCREENS).unwrap();
         assert!(close(same, rect(area)));
-        let padded = at_capture(vec2(550., 340.), area, &SCREENS).unwrap();
+        let padded = at_capture(vec2(550., 340.), unframed(area), &SCREENS).unwrap();
         assert_eq!(padded.top(), -480.);
         assert!(rect(EXTERNAL).contains_rect(padded));
     }
 
     #[test]
+    fn framed_pin_aligns_source_content_including_the_window_title() {
+        let area = Region::new(400, 300, 300, 200);
+        let mut project = Project::new(RgbaImage::new(area.w, area.h));
+        project.edit = serde_json::json!({"beautifyEnabled":true,"beautifyPadding":48.});
+        let pin = |doc: &Project, size| {
+            at_capture(size, PinSource::capture(area, doc), &SCREENS).unwrap()
+        };
+        let with_title = pin(&project, vec2(396., 324.));
+        assert_eq!(with_title.min, pos2(352., 224.));
+        assert_eq!(with_title.min + vec2(48., 76.), rect(area).min);
+        project.edit["beautifyIsWindowSnap"] = serde_json::json!(true);
+        assert_eq!(pin(&project, vec2(396., 296.)).min, pos2(352., 252.));
+        project.edit["beautifyEnabled"] = serde_json::json!(false);
+        assert_eq!(pin(&project, vec2(300., 200.)), rect(area));
+    }
+
+    #[test]
+    fn pin_scales_the_content_offset_and_preserves_fractional_dpi_across_monitors() {
+        let area = Region::new(220, 180, 1000, 540);
+        let mut project = Project::new(RgbaImage::new(area.w, area.h));
+        project.scale = 1.5;
+        project.edit = serde_json::json!({"beautifyEnabled":true,"beautifyPadding":81.});
+        let source = PinSource::capture(area, &project);
+        assert_eq!(source.inset, Some(vec2(121.5, 163.5)));
+        let size = vec2(1243., 825.);
+        let pin = at_capture(size, source, &SCREENS).unwrap();
+        let k = fit_scale(size, rect(MAIN));
+        assert!(k < 1.);
+        let center = pin.min + (source.inset.unwrap() + rect(area).size() * 0.5) * k;
+        assert!(center.distance(rect(area).center()) < 0.001);
+        let spanning = Region::new(-300, 180, 1000, 540);
+        let combined = at_capture(size, PinSource::capture(spanning, &project), &SCREENS).unwrap();
+        assert_eq!(combined.size(), size);
+        assert_eq!(combined.min + source.inset.unwrap(), rect(spanning).min);
+    }
+
+    #[test]
     fn capture_across_displays_stays_in_place() {
         let area = Region::new(-200, 140, 600, 300);
-        let same = at_capture(vec2(600., 300.), area, &SCREENS).unwrap();
+        let same = at_capture(vec2(600., 300.), unframed(area), &SCREENS).unwrap();
         assert!(close(same, rect(area)));
-        let padded = at_capture(vec2(696., 396.), area, &SCREENS).unwrap();
+        let padded = at_capture(vec2(696., 396.), unframed(area), &SCREENS).unwrap();
         assert!(close(padded, rect(Region::new(-248, 92, 696, 396))));
     }
 
     #[test]
     fn a_missing_display_has_no_place() {
         let area = Region::new(5000, 5000, 300, 200);
-        assert_eq!(at_capture(vec2(300., 200.), area, &SCREENS), None);
-        assert_eq!(at_capture(vec2(1., 1.), MAIN, &[]), None);
+        assert_eq!(at_capture(vec2(300., 200.), unframed(area), &SCREENS), None);
+        assert_eq!(at_capture(vec2(1., 1.), unframed(MAIN), &[]), None);
     }
 
     #[test]
     fn full_display_capture_is_capped() {
-        let frame = at_capture(vec2(1440., 900.), MAIN, &SCREENS).unwrap();
+        let frame = at_capture(vec2(1440., 900.), unframed(MAIN), &SCREENS).unwrap();
         assert!((frame.size() - vec2(1152., 720.)).length() < 0.01);
         assert!(rect(MAIN).contains_rect(frame));
     }

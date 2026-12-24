@@ -116,11 +116,19 @@ impl Recorder {
             .webcam
             .as_ref()
             .and_then(|camera| webcam::separate_file(camera, &video));
-        for file in [Some(&path), Some(&video), camera.as_ref()]
-            .into_iter()
-            .flatten()
+        let sidecar = config.write_sidecar.then(|| Sidecar::path_for(&video));
+        let partial = sidecar.as_ref().map(|path| path.with_extension("partial"));
+        for file in [
+            Some(&path),
+            Some(&video),
+            camera.as_ref(),
+            sidecar.as_ref(),
+            partial.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
-            ensure!(!file.exists(), "{} already exists", file.display());
+            ensure!(!file.try_exists()?, "{} already exists", file.display());
         }
         let folder = path.parent().context("the file has no folder")?;
         std::fs::create_dir_all(folder)
@@ -188,6 +196,26 @@ impl Recorder {
         self.live.clone()
     }
 
+    /// Watch the existing recording input without registering another hook.
+    /// Returns a single preview handle, only for explicitly enabled effects.
+    pub fn live_effects(&self, highlight: bool, scale: f32) -> Option<crate::LiveEffects> {
+        let clicks = self.config.highlight_clicks || (highlight && self.config.write_sidecar);
+        let shortcuts = self.config.show_shortcuts
+            || (self.config.write_sidecar && self.config.record_shortcuts);
+        if !clicks && !shortcuts {
+            return None;
+        }
+        let (send, receive) = mpsc::sync_channel(32);
+        self.shared.preview.set((send, clicks)).ok()?;
+        Some(crate::LiveEffects::new(
+            receive,
+            self.region,
+            scale,
+            clicks,
+            shortcuts,
+        ))
+    }
+
     pub fn pause(&self) {
         lock(&self.shared.timeline).pause(clock::now());
     }
@@ -224,6 +252,14 @@ impl Recorder {
         self.stop_with_progress(|_| {})
     }
 
+    /// Includes warnings emitted while flushing the final samples or sidecar.
+    pub fn stop_with_warnings(self) -> (Result<PathBuf>, Vec<String>) {
+        let warnings = self.shared.warnings.clone();
+        let result = self.stop();
+        let final_warnings = std::mem::take(&mut *lock(&warnings));
+        (result, final_warnings)
+    }
+
     /// Like [`Self::stop`]. `progress` gets 0 to 1 while a GIF is made.
     pub fn stop_with_progress(mut self, mut progress: impl FnMut(f64)) -> Result<PathBuf> {
         let audio_tracks = self.finish()?;
@@ -237,7 +273,9 @@ impl Recorder {
             let _ = std::fs::remove_file(&self.video);
         } else if audio_tracks > 1 && self.config.audio_tracks == AudioTracks::Mixed {
             let volumes = [self.config.microphone_volume, self.config.system_volume];
-            let mixed = sibling(&self.video, "mixed");
+            let mixed = self
+                .video
+                .with_file_name(format!("{:?}.mixed.mp4", windows::core::GUID::new()?));
             mix_audio(&self.video, &mixed, &volumes)
                 .and_then(|()| Ok(std::fs::rename(&mixed, &self.video)?))
                 .map_err(|error| {

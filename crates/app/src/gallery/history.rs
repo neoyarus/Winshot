@@ -141,7 +141,7 @@ impl Strip {
     }
 }
 
-fn time_ago(entry: &Entry) -> String {
+pub(crate) fn time_ago(entry: &Entry) -> String {
     let elapsed = SystemTime::now().duration_since(SystemTime::from(entry.timestamp));
     match elapsed.unwrap_or_default().as_secs() {
         ..5 => tr("just now"),
@@ -242,9 +242,8 @@ impl Previews {
             *used = self.clock;
         } else if self.loading.len() < LOADERS && !self.loading.contains_key(&key) {
             let (history, id) = (host.history.clone(), entry.id.clone());
-            let task = Task::start(move || {
-                Ok(picture::card(&history.preview(&id)?, pixels, false, false))
-            });
+            let task =
+                Task::start(move || Ok(picture::card(&history.preview(&id)?, pixels, false, true)));
             self.loading.insert(key, task);
         }
     }
@@ -269,7 +268,7 @@ struct Panel {
     scroll: f32,
     previews: Previews,
     was_active: bool,
-    saving: Option<Task<Flat>>,
+    saving: Option<(Task<Flat>, String)>,
     /// The sheet, when it opened, and whether it has taken the focus.
     share: Option<(Share, Instant, bool)>,
 }
@@ -363,8 +362,13 @@ impl Panel {
         let id = entry.id.clone();
         match command {
             Command::Copy if is_gif(&entry) => {
-                // As a file, so that it stays animated.
-                clipboard::copy_file(&host.history.path(&id)?)?;
+                // File consumers can open or move the delivered file after
+                // retention has removed the original. Never expose the index's copy.
+                if !host.isolated {
+                    let path = scratch_entry(&host.history, &entry, &template(&host.prefs))?;
+                    clipboard::copy_file(&path)?;
+                    host.capture_sound();
+                }
                 self.leave();
                 return Ok(Flow::Keep);
             }
@@ -374,7 +378,12 @@ impl Panel {
                 return Ok(Flow::Keep);
             }
             Command::Save => {
-                self.saving = Some(Task::start(load));
+                let stem = winshot_storage::NameContext {
+                    date: entry.timestamp.into(),
+                    ..Default::default()
+                }
+                .filename(&template(&host.prefs));
+                self.saving = Some((Task::start(load), stem));
                 return Ok(Flow::Keep);
             }
             Command::Edit => host.post(crate::action::Request::Edit(id)),
@@ -384,11 +393,8 @@ impl Panel {
                     Ok(())
                 });
             }
-            Command::Upload if is_gif(&entry) => {
-                if !host.upload_media(host.history.path(&id)?)? {
-                    return Ok(Flow::Keep);
-                }
-            }
+            // History uploads the displayed bitmap, including for GIFs. The
+            // rest of an animation may contain frames the user never saw.
             Command::Upload => host.job(load, |host, flat| {
                 host.try_upload_image(&flat.image).map(|_| ())
             }),
@@ -432,29 +438,33 @@ impl Panel {
     }
 
     fn keyboard(&mut self, ctx: &Context, strip: Strip) -> Option<Command> {
-        let (keys, modifiers, copy) = ctx.input(|i| {
-            let keys: Vec<Key> = i
-                .events
+        let keys = ctx.input(|i| {
+            i.events
                 .iter()
                 .filter_map(|event| match event {
                     Event::Key {
-                        key, pressed: true, ..
-                    } => Some(*key),
+                        key,
+                        modifiers,
+                        pressed: true,
+                        ..
+                    } => Some((*key, *modifiers)),
+                    Event::Copy => Some((Key::C, i.modifiers)),
                     _ => None,
                 })
-                .collect();
-            (keys, i.modifiers, i.events.contains(&Event::Copy))
+                .collect::<Vec<_>>()
         });
-        let mut command = copy.then_some(Command::Copy);
-        for key in keys {
+        let mut command = None;
+        for (key, modifiers) in keys {
+            let ctrl = modifiers.matches_exact(egui::Modifiers::COMMAND);
             let last = self.shown.len().saturating_sub(1);
             let current = self.selected.unwrap_or(0);
             let mut select = None;
             match key {
-                Key::S if modifiers.command => command = Some(Command::Save),
-                Key::E if modifiers.command => command = Some(Command::Edit),
+                Key::C if ctrl => command = Some(Command::Copy),
+                Key::S if ctrl => command = Some(Command::Save),
+                Key::E if ctrl => command = Some(Command::Edit),
                 Key::Enter => command = Some(Command::Copy),
-                Key::Space if !modifiers.command => command = Some(Command::Look),
+                Key::Space if !ctrl => command = Some(Command::Look),
                 Key::Delete | Key::Backspace => command = Some(Command::Delete),
                 Key::Escape => self.leave(),
                 Key::Tab => self.set_filter(self.filter.next(modifiers.shift)),
@@ -510,7 +520,7 @@ impl Panel {
         );
         let response = ui.interact(area, ui.id().with("clear"), Sense::CLICK);
         let tint = white(if response.hovered() { 0.85 } else { 0.45 });
-        let glyph = Rect::from_center_size(area.center(), Vec2::splat(14.));
+        let glyph = Rect::from_center_size(area.center(), Vec2::splat(12.));
         symbol(ui, "trash", glyph, tint);
         if response.on_hover_text(tr("Clear History")).clicked() {
             host.later(clear_history);
@@ -533,11 +543,7 @@ impl Panel {
         );
         if let Some(texture) = self.previews.get(entry) {
             let [w, h] = texture.size();
-            let own = vec2(w as f32, h as f32) / ui.ctx().pixels_per_point();
-            let mut area = style::fit(room, (w as u32, h as u32));
-            if area.width() > own.x {
-                area = Rect::from_center_size(room.center(), own);
-            }
+            let area = style::fit(room, (w as u32, h as u32));
             let radius = 6_f32.min(area.width() / 2.).min(area.height() / 2.);
             egui::Image::new((texture.id(), area.size()))
                 .corner_radius(radius)
@@ -702,12 +708,14 @@ impl View for Panel {
             host.show_error(error);
         }
 
-        let ready = self.saving.as_ref().and_then(Task::poll);
+        let ready = self.saving.as_ref().and_then(|(task, _)| task.poll());
         if let Some(result) = ready {
+            let (_, stem) = self.saving.take().unwrap();
             let saved = result.and_then(|flat| {
-                native::below_dialog(hwnd, || host.save_image(&flat.image, flat.scale, true))
+                native::below_dialog(hwnd, || {
+                    host.save_image_named(&flat.image, flat.scale, true, Some(&stem))
+                })
             });
-            self.saving = None;
             // The dialog had the focus. Coming back must not close the panel.
             platform::focus(hwnd);
             self.was_active = false;
@@ -879,6 +887,99 @@ mod tests {
     fn widths(panel: &Panel) -> Vec<u32> {
         let shown = panel.shown.iter();
         shown.map(|&index| panel.entries[index].width).collect()
+    }
+
+    #[test]
+    fn history_copy_save_and_edit_require_exact_control_modifiers() {
+        let ctx = Context::default();
+        let mut panel = Panel::new(Region::new(0, 0, 1000, 240));
+        let ctrl = egui::Modifiers::COMMAND | egui::Modifiers::CTRL;
+        let run = |panel: &mut Panel, input| {
+            let mut command = None;
+            let _ = ctx.run(input, |ctx| {
+                command = panel.keyboard(
+                    ctx,
+                    Strip {
+                        width: 1000.,
+                        count: 0,
+                    },
+                );
+            });
+            command
+        };
+        for extra in [
+            egui::Modifiers::NONE,
+            egui::Modifiers::SHIFT,
+            egui::Modifiers::ALT,
+        ] {
+            let modifiers = ctrl | extra;
+            let expected = |command| extra.is_none().then_some(command);
+            assert_eq!(
+                run(
+                    &mut panel,
+                    egui::RawInput {
+                        modifiers,
+                        events: vec![Event::Copy],
+                        ..Default::default()
+                    }
+                ),
+                expected(Command::Copy)
+            );
+            for (key, command) in [
+                (Key::C, Command::Copy),
+                (Key::S, Command::Save),
+                (Key::E, Command::Edit),
+            ] {
+                let event = Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                };
+                assert_eq!(
+                    run(
+                        &mut panel,
+                        egui::RawInput {
+                            events: vec![event],
+                            ..Default::default()
+                        }
+                    ),
+                    expected(command)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_upload_loads_one_rendered_bitmap_even_for_a_multiframe_gif() {
+        let (_folder, host) = testing::host();
+        let root = host.paths.data.join("History");
+        let id = "d82e1431-0b7d-490c-8422-2ea8e70f178d";
+        let path = root.join(format!("{id}.gif"));
+        let mut gif =
+            image::codecs::gif::GifEncoder::new(std::fs::File::create_new(&path).unwrap());
+        for pixel in [[240, 10, 10, 255], [10, 10, 240, 255]] {
+            gif.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                4,
+                4,
+                image::Rgba(pixel),
+            )))
+            .unwrap();
+        }
+        drop(gif);
+        let index =
+            serde_json::json!([{"id":id,"fileExtension":"gif","pixelWidth":4,"pixelHeight":4}]);
+        std::fs::write(root.join("index.json"), index.to_string()).unwrap();
+        let entry = host.history.list(true).unwrap().remove(0);
+        assert!(is_gif(&entry));
+        let flat = Flat::load(&host.history, &entry.id).unwrap();
+        assert_eq!(flat.image.dimensions(), (4, 4));
+        assert!(
+            flat.image
+                .pixels()
+                .all(|pixel| pixel.0 == [240, 10, 10, 255])
+        );
     }
 
     #[test]

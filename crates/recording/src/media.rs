@@ -194,6 +194,7 @@ pub fn convert_to_gif(
     scale: f32,
     mut progress: impl FnMut(f64) -> bool,
 ) -> Result<()> {
+    check_destination(source, output)?;
     let mut reader = FrameReader::open(source)?;
     let fps = i64::from(fps.clamp(5, 30));
     let scale = if scale.is_finite() {
@@ -201,7 +202,7 @@ pub fn convert_to_gif(
     } else {
         1.0
     };
-    let size = |value: usize| ((value as f32 * scale).round() as usize).max(1);
+    let size = |value: usize| ((value as f32 * scale).round() as usize).max(2);
     let (width, height) = (size(reader.width), size(reader.height));
     let mut current = reader.next()?.context("the recording has no frames")?.1;
     let mut next = reader.next()?;
@@ -230,10 +231,9 @@ pub fn convert_to_gif(
         }
         let file = gif.finish(centiseconds(end))?;
         file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        ensure!(progress(1.0), "cancelled");
         Ok(())
-    })?;
-    progress(1.0);
-    Ok(())
+    })
 }
 
 fn centiseconds(ticks: i64) -> u64 {
@@ -243,8 +243,22 @@ fn centiseconds(ticks: i64) -> u64 {
 /// Combines a recording's audio tracks into one. The video is copied without re-encoding.
 /// `volumes` follow the track order: microphone, then system audio. Missing entries are 1.
 pub fn mix_audio(source: &Path, output: &Path, volumes: &[f32]) -> Result<()> {
+    mix_audio_with_progress(source, output, volumes, |_| true)
+}
+
+/// Like [`mix_audio`]. Returning false stops the mix before publication,
+/// leaving both the original recording and any existing destination alone.
+pub fn mix_audio_with_progress(
+    source: &Path,
+    output: &Path,
+    volumes: &[f32],
+    mut progress: impl FnMut(f64) -> bool,
+) -> Result<()> {
+    check_destination(source, output)?;
+    ensure!(progress(0.), "cancelled");
     let _media = MediaFoundation::new()?;
     let video = open(source)?;
+    let end = duration(source, &video)?.max(1);
     let mut tracks = audio_streams(&video)
         .into_iter()
         .enumerate()
@@ -280,6 +294,11 @@ pub fn mix_audio(source: &Path, output: &Path, volumes: &[f32]) -> Result<()> {
         let mut frame = next_sample(&video, VIDEO)?;
         while has_sound || frame.is_some() {
             let time = pcm::ticks(written);
+            let position = frame.as_ref().map_or(time, |(pts, _)| *pts);
+            ensure!(
+                progress((position as f64 / end as f64).clamp(0., 0.999)),
+                "cancelled"
+            );
             if let Some((_, sample)) = frame.take_if(|(start, _)| !has_sound || *start <= time) {
                 sink.WriteSample(picture, &sample)?;
                 frame = next_sample(&video, VIDEO)?;
@@ -304,6 +323,7 @@ pub fn mix_audio(source: &Path, output: &Path, volumes: &[f32]) -> Result<()> {
             }
         }
         sink.Finalize()?;
+        ensure!(progress(1.), "cancelled");
         Ok(())
     })
 }
@@ -390,9 +410,22 @@ impl AudioTrack {
     }
 }
 
+fn check_destination(source: &Path, output: &Path) -> Result<()> {
+    ensure!(
+        !output.try_exists()? || std::fs::canonicalize(source)? != std::fs::canonicalize(output)?,
+        "Choose a destination other than the original recording"
+    );
+    Ok(())
+}
+
 /// Writes to a temporary file next to `output` and moves it into place only when that succeeds.
 fn publish(output: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let staging = sibling(output, "partial");
+    // A sibling named "<stem>.partial.mp4" may be a user's existing file.
+    let staging = output.with_file_name(format!(
+        "{:?}.partial.{}",
+        windows::core::GUID::new()?,
+        output.extension().unwrap_or_default().to_string_lossy()
+    ));
     let result = write(&staging).and_then(|()| {
         std::fs::rename(&staging, output)
             .with_context(|| format!("could not save {}", output.display()))

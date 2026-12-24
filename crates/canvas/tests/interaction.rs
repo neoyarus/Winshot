@@ -71,6 +71,155 @@ fn drawing_an_arrow_selecting_moving_and_undoing_it() {
 }
 
 #[test]
+fn frozen_screen_eyedropper_copies_only_outside_the_capture_and_leaves_the_ink_alone() {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 150.));
+    let selected = egui::Rect::from_min_size(egui::pos2(20., 20.), egui::vec2(75., 80.));
+    let ctx = egui::Context::default();
+    let mut c = Canvas::new(page(75, 80));
+    c.set_tool(Tool::ColorSampler);
+    c.take_events();
+    let frozen = quadrants();
+    let frame = |point: egui::Pos2, pressed, canvas: &mut Canvas| {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                Event::PointerMoved(point),
+                Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed, modifiers: SHIFT },
+            ],
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                canvas.show_external_sampler(ui, &frozen, screen, selected);
+            });
+        })
+    };
+    let inside = egui::pos2(45., 55.);
+    frame(inside, false, &mut c);
+    frame(inside, true, &mut c);
+    frame(inside, false, &mut c);
+    assert!(c.take_events().is_empty());
+    let outside = egui::pos2(155., 130.);
+    let result = frame(outside, true, &mut c);
+    assert_eq!(c.take_events(), [CanvasEvent::ColorPicked(Color::rgb(255, 255, 0))]);
+    assert!(
+        result
+            .platform_output
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd,egui::OutputCommand::CopyText(text) if text=="#FFFF00"))
+    );
+    assert_eq!(c.settings().color, Color::RED);
+}
+
+#[test]
+fn the_stroke_preview_tracks_the_constrained_tip_until_the_mouse_moves() {
+    for tool in [Tool::Pencil, Tool::Marker] {
+        let mut h = harness(tool);
+        h.modifiers = SHIFT;
+        h.draw((100., 100.), (190., 124.));
+        assert_eq!(only(&h).points.unwrap().last(), Some(&pt(190., 100.)));
+        let before = h.screenshot();
+        h.canvas.config.interactive = false;
+        h.frames(1);
+        let without = h.screenshot();
+        let changed = |y: i32| {
+            (y - 12..=y + 12)
+                .any(|y| (178..=202).any(|x| before[(x + 40, (y + 40) as u32)] != without[(x + 40, (y + 40) as u32)]))
+        };
+        assert!(changed(100));
+        assert!(!changed(124));
+    }
+}
+
+#[test]
+fn space_shortcut_works_when_idle_and_carries_while_drawing() {
+    let mut h = harness(Tool::Arrow);
+    h.canvas.config.shortcuts.tools.push((Key::Space, Tool::Pencil));
+    h.key(Key::Space, Modifiers::NONE);
+    assert_eq!(h.canvas.tool(), Tool::Pencil);
+    h.canvas.set_tool(Tool::Rectangle);
+    h.press(h.at(40., 50.));
+    h.move_to(h.at(90., 100.));
+    h.key(Key::Space, Modifiers::NONE);
+    h.release();
+    assert_eq!(only(&h).tool, Tool::Rectangle);
+}
+
+#[test]
+fn moving_a_group_snaps_only_its_first_selected_corner() {
+    let mut h = harness(Tool::Rectangle);
+    h.draw((60., 60.), (160., 130.));
+    h.draw((240., 250.), (340., 320.));
+    let ids = h.canvas.annotations().map(Annotation::id).collect::<Vec<_>>();
+    h.canvas.select(&[ids[1], ids[0], ids[1]]);
+    assert_eq!(h.canvas.selection(), &[ids[1], ids[0]]);
+    // The left rectangle starts at 60. Its left edge moving to 3 must not snap
+    // when the right-hand rectangle was picked first.
+    h.draw((60., 91.), (3., 91.));
+    assert_eq!(h.canvas.annotations().next().unwrap().start, pt(3., 60.));
+    h.canvas.undo();
+    h.canvas.select(&ids);
+    h.draw((60., 91.), (3., 91.));
+    assert_eq!(h.canvas.annotations().next().unwrap().start, pt(0., 60.));
+}
+
+#[test]
+fn shift_does_not_constrain_number_tips_or_edited_endpoints() {
+    let mut h = harness(Tool::Number);
+    h.modifiers = SHIFT;
+    h.draw((80., 80.), (140., 121.));
+    assert_eq!(only(&h).end, pt(140., 121.));
+    let mut h = harness(Tool::Line);
+    h.draw((100., 100.), (300., 100.));
+    h.click(h.at(150., 100.));
+    h.draw((200., 100.), (200., 180.));
+    assert!(only(&h).control.is_some());
+    h.modifiers = SHIFT;
+    h.draw((300., 100.), (290., 166.));
+    let line = only(&h);
+    assert_eq!((line.end, line.control), (pt(290., 166.), None));
+}
+
+#[test]
+fn custom_undo_and_redo_can_use_clipboard_chords_including_in_text() {
+    let mut h = harness(Tool::Arrow);
+    h.canvas.config.shortcuts.undo = vec![egui::KeyboardShortcut::new(CTRL, Key::C)];
+    h.canvas.config.shortcuts.redo = vec![egui::KeyboardShortcut::new(CTRL, Key::V)];
+    h.draw((40., 50.), (175., 95.));
+    h.modifiers = CTRL;
+    h.frame(vec![Event::Copy]);
+    assert_eq!(count(&h), 0);
+    h.frame(vec![Event::Paste("ignored".into())]);
+    assert_eq!(count(&h), 1);
+    assert!(h.left_over.is_empty());
+    h.modifiers = Modifiers::NONE;
+    h.canvas.set_tool(Tool::Text);
+    h.click(h.at(80., 210.));
+    h.type_text("word");
+    h.modifiers = CTRL;
+    h.frame(vec![Event::Copy]);
+    h.frame(vec![Event::Paste("ignored".into())]);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(h.canvas.annotations().last().unwrap().text.as_deref(), Some("word"));
+}
+
+#[test]
+fn clipboard_events_and_their_key_down_are_only_handled_once() {
+    let mut h = harness(Tool::Text);
+    h.click(h.at(60., 60.));
+    let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: CTRL };
+    h.frame(vec![key(Key::V), Event::Paste("hello".into())]);
+    assert!(h.left_over.is_empty());
+    h.key(Key::A, CTRL);
+    h.frame(vec![Event::Paste(String::new())]);
+    h.frame(vec![Event::Copy, key(Key::C)]);
+    assert!(h.left_over.is_empty());
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(only(&h).text.as_deref(), Some("hello"));
+}
+
+#[test]
 fn shift_constrains_and_guides_align() {
     let mut h = harness(Tool::Rectangle);
     h.modifiers = SHIFT;
@@ -115,12 +264,12 @@ fn bending_anchoring_and_resizing_with_handles() {
     assert!((a.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{}", a.rotation);
     let image = h.save("rotated.png");
     assert!(image.width() > 0);
-    // Pulling the side that now points down keeps the opposite one in place.
+    // WPF rotates the drag delta into the annotation's local coordinates.
     let center = a.bounds().center();
     h.draw((center.x as f32, center.y as f32 + 79.0), (center.x as f32, center.y as f32 + 119.0));
     let b = only(&h);
     assert_eq!((b.bounds().w.round(), b.bounds().h.round()), (190.0, 100.0));
-    assert!((b.bounds().center() - center - pt(0.0, 20.0)).len() < 1.0);
+    assert!((b.bounds().center() - center - pt(20.0, 0.0)).len() < 1.0);
 }
 
 #[test]
@@ -195,6 +344,8 @@ fn typing_text_in_place() {
     let runs = a.rich_text.as_ref().unwrap().runs.clone();
     assert_eq!(runs.iter().map(|r| r.style.bold).collect::<Vec<_>>(), [false, true]);
     let r = a.text_rect.unwrap();
+    let bitmap = a.text_image.as_ref().expect("editable text also carries a rendered copy");
+    assert_eq!(bitmap.image().dimensions(), ((r.w * 2.) as u32, (r.h * 2.) as u32));
     assert!((r.x, r.y) == (100.0, 80.0) && r.w < 120.0 && r.h > 50.0, "{r:?}");
     let shown = h.save("typed.png");
     // The export has the same letters in the same place as the screen.
@@ -294,6 +445,19 @@ fn a_censor_covers_an_added_picture_too() {
 }
 
 #[test]
+fn cancelled_recognition_retries_without_replaying_old_redactions() {
+    let mut h = harness(Tool::Pixelate);
+    h.canvas.set_settings(Settings { censor_text_only: true, tool: Tool::Pixelate, ..Settings::default() });
+    h.draw((50.0, 50.0), (300.0, 100.0));
+    assert_eq!(h.canvas.take_events(), [CanvasEvent::RecognizeText]);
+    h.canvas.cancel_text_recognition();
+    h.draw((50.0, 200.0), (300.0, 300.0));
+    assert_eq!(h.canvas.take_events(), [CanvasEvent::RecognizeText]);
+    h.canvas.set_text_lines(&[[60., 60., 10., 12.], [60., 250., 10., 12.]]);
+    assert_eq!(only(&h).bounds(), Rect::new(58., 248., 14., 16.));
+}
+
+#[test]
 fn the_text_only_censor_and_the_smart_marker_wait_for_recognized_lines() {
     let mut h = harness(Tool::Pixelate);
     let settings =
@@ -354,7 +518,7 @@ fn freehand_stamps_loupes_rulers_and_the_eyedropper() {
     h.frame(vec![key]);
     h.click(h.at(50.0, 40.0));
     let ruler = only(&h);
-    assert_eq!((ruler.start, ruler.end), (pt(0.0, 40.5), pt(200.0, 40.5)));
+    assert_eq!((ruler.start, ruler.end), (pt(0.0, 40.0), pt(199.0, 40.0)));
 }
 
 #[test]

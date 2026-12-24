@@ -1,5 +1,4 @@
 //! What the saved preferences mean to the canvas and the recorder. The keys and values are the C# app's.
-use super::keys;
 use crate::{platform::wide, preferences::Prefs};
 use std::{ptr::null_mut, sync::Arc};
 use windows_sys::Win32::System::Registry::*;
@@ -184,25 +183,32 @@ fn windows_is_light() -> bool {
 }
 
 /// Applies the saved tool styles, colors, toolbar and shortcuts. `grow_to_fit` and `interactive` stay as they are.
-/// Call it on a new canvas, and again after the settings changed.
+/// Call on a new canvas. Existing editors should use refresh_canvas_controls.
 pub fn configure_canvas(canvas: &mut Canvas, prefs: &Prefs) {
-    let mut settings = winshot_canvas::Settings::from_json(&prefs.json());
+    let mut settings = winshot_canvas::Settings::from_json(prefs.as_json());
     if prefs.get::<i32>("pencilSmoothMode").is_none() {
         settings.pencil_smooth_mode = prefs.flag("pencilSmoothEnabled", true).into();
     }
     if canvas.settings() != &settings {
         canvas.set_settings(settings);
     }
+    canvas.config.translate = Some(Arc::new(winshot_resources::tr));
+    refresh_canvas_controls(canvas, prefs);
+}
+
+/// Apply live toolbar and shortcut changes without resetting the current tool,
+/// interrupting a drag, or committing in-progress text in an open editor.
+pub fn refresh_canvas_controls(canvas: &mut Canvas, prefs: &Prefs) {
     let enabled = ENABLED_TOOLS.read(prefs);
     canvas.config.theme = theme(prefs);
-    canvas.config.shortcuts = keys::canvas_shortcuts(prefs);
+    canvas.config.shortcuts = super::canvas_shortcuts(prefs);
+    canvas.config.show_tool_shortcuts = prefs.flag("showToolShortcutsInTooltips", false);
     canvas.config.tools = TOOLS
         .iter()
         .map(|(tool, _)| *tool)
         .filter(|t| enabled.contains(&(*t as i64)))
         .collect();
     canvas.config.auto_redact = ToolbarAction::AutoRedact.enabled(prefs);
-    canvas.config.translate = Some(Arc::new(winshot_resources::tr));
 }
 
 /// Side of the webcam bubble in points: 80 to 480.
@@ -386,7 +392,8 @@ mod tests {
         canvas.config.interactive = false;
         let mut p = prefs(json!({
             "lastUsedTool": 9, "currentStrokeWidth": 7, "pencilSmoothEnabled": false,
-            "overlayToolShortcuts": {"pencil": "k", "arrow": ""}
+            "overlayToolShortcuts": {"pencil": "k", "arrow": ""},
+            "showToolShortcutsInTooltips": true
         }));
         ENABLED_TOOLS.set(&mut p, Tool::Stamp as i64, false);
         ACTIONS.set(&mut p, ToolbarAction::AutoRedact as i64, false);
@@ -401,6 +408,7 @@ mod tests {
         assert_eq!(canvas.config.tools.len(), TOOLS.len() - 1);
         assert!(!canvas.config.tools.contains(&Tool::Stamp));
         assert!(!canvas.config.auto_redact && !canvas.config.interactive);
+        assert!(canvas.config.show_tool_shortcuts);
         assert!(
             canvas
                 .config
@@ -416,6 +424,33 @@ mod tests {
                 .iter()
                 .any(|(_, t)| *t == Tool::Arrow)
         );
+    }
+
+    #[test]
+    fn live_settings_preserve_the_active_tool_and_drawing_style() {
+        let mut canvas = Canvas::new(image::RgbaImage::new(4, 4));
+        let mut p = prefs(json!({"currentStrokeWidth": 7}));
+        configure_canvas(&mut canvas, &p);
+        canvas.set_tool(Tool::Pencil);
+        let before = canvas.settings().clone();
+        p.merge(json!({
+            "currentStrokeWidth": 3, "lastUsedTool": 9, "hudAppearance": "light",
+            "overlayToolShortcuts": {"pencil": "k"}, "showToolShortcutsInTooltips": true
+        }));
+        ENABLED_TOOLS.set(&mut p, Tool::Stamp as i64, false);
+        refresh_canvas_controls(&mut canvas, &p);
+        assert_eq!(canvas.settings(), &before);
+        assert_eq!(canvas.tool(), Tool::Pencil);
+        assert_eq!(canvas.config.theme, Theme::LIGHT);
+        assert!(canvas.config.show_tool_shortcuts);
+        assert!(
+            canvas
+                .config
+                .shortcuts
+                .tools
+                .contains(&(egui::Key::K, Tool::Pencil))
+        );
+        assert!(!canvas.config.tools.contains(&Tool::Stamp));
     }
 
     #[test]

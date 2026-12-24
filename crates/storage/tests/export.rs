@@ -4,8 +4,9 @@ use std::collections::HashSet;
 use std::fs;
 use tempfile::tempdir;
 use winshot_storage::{
-    Export, Format, NameContext, clipboard_formats, encode_image, load_image, save_image,
-    save_image_with_fallback, save_unique, save_unique_with,
+    Export, Format, NameContext, clipboard_formats, decode_image_with_scale, encode_image,
+    load_image, load_image_with_scale, save_image, save_image_with_fallback, save_unique,
+    save_unique_with,
 };
 
 fn pixels() -> RgbaImage {
@@ -188,6 +189,35 @@ fn native_clipboard_payloads_are_ordered_and_dib_is_top_down_bgra() -> Result<()
     assert_eq!(i32::from_le_bytes(dib[8..12].try_into()?), -24);
     assert_eq!(&dib[124..128], &[160, 70, 20, 128]);
     assert_eq!(clipboard_formats(&pixels(), &options, false)?, data[1..]);
+    Ok(())
+}
+
+#[test]
+fn saved_and_copied_images_keep_their_size_at_high_dpi() -> Result<()> {
+    let root = tempdir()?;
+    let image = pixels();
+    for (divisor, scale, size) in [(1., 1.5, (32, 24)), (1.5, 1., (21, 16))] {
+        let options = Export {
+            source_scale: 1.5,
+            scale: divisor,
+            format: Format::Jpeg,
+            ..Default::default()
+        };
+        let path = save_unique(root.path(), "sample", &image, &options)?;
+        let (saved, density) = load_image_with_scale(path)?;
+        assert_eq!((saved.dimensions(), density), (size, scale));
+        let formats = clipboard_formats(&image, &options, true)?;
+        for (format, data) in formats {
+            if format == "DIBV5" {
+                let ppm = (scale * 96. / 0.0254).round() as u32;
+                assert_eq!(u32::from_le_bytes(data[24..28].try_into()?), ppm);
+                assert_eq!(u32::from_le_bytes(data[28..32].try_into()?), ppm);
+            } else {
+                let (decoded, density) = decode_image_with_scale(&data)?;
+                assert_eq!((decoded.dimensions(), density), (size, scale), "{format}");
+            }
+        }
+    }
     Ok(())
 }
 

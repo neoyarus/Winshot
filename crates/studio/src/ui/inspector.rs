@@ -844,6 +844,7 @@ impl Studio {
         let Some(text) = self.doc.project.texts.iter_mut().find(|t| t.id == id) else {
             return;
         };
+        let original_style = text.style_only();
         let edit = egui::TextEdit::multiline(&mut text.text)
             .desired_rows(2)
             .desired_width(f32::INFINITY)
@@ -925,6 +926,10 @@ impl Studio {
             Icon::Info,
             "Double-click the text on the preview to edit it.",
         );
+        let style = text.style_only();
+        if style != original_style {
+            self.remember_title(style);
+        }
     }
 }
 

@@ -2,6 +2,7 @@
 //! saved by earlier Winshot versions still open.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
+use serde_json::Value;
 use uuid::Uuid;
 
 pub type Id = Uuid;
@@ -32,8 +33,20 @@ impl Serialize for Point {
 
 impl<'de> Deserialize<'de> for Point {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let [x, y] = <[f64; 2]>::deserialize(d)?;
+        let (x, y) = pair(&Value::deserialize(d)?, "x", "y")
+            .ok_or_else(|| serde::de::Error::custom("expected a point"))?;
         Ok(Self { x, y })
+    }
+}
+
+fn pair(value: &Value, x: &str, y: &str) -> Option<(f64, f64)> {
+    match value {
+        Value::Array(a) if a.len() == 2 => Some((a[0].as_f64()?, a[1].as_f64()?)),
+        Value::Object(_) => Some((
+            value[x].as_f64().unwrap_or(0.),
+            value[y].as_f64().unwrap_or(0.),
+        )),
+        _ => None,
     }
 }
 
@@ -94,7 +107,24 @@ impl Serialize for Rect {
 
 impl<'de> Deserialize<'de> for Rect {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let [[x, y], [w, h]] = <[[f64; 2]; 2]>::deserialize(d)?;
+        let value = Value::deserialize(d)?;
+        let invalid = || serde::de::Error::custom("expected a rectangle");
+        let ((x, y), (w, h)) = if value.is_object() {
+            (
+                pair(&value, "x", "y").unwrap(),
+                (
+                    value["width"].as_f64().unwrap_or(1.),
+                    value["height"].as_f64().unwrap_or(1.),
+                ),
+            )
+        } else if let Some([origin, size]) = value.as_array().map(Vec::as_slice) {
+            (
+                pair(origin, "x", "y").ok_or_else(invalid)?,
+                pair(size, "width", "height").ok_or_else(invalid)?,
+            )
+        } else {
+            return Err(invalid());
+        };
         Ok(Self { x, y, w, h })
     }
 }
@@ -212,14 +242,40 @@ impl ZoomTransition {
     }
 }
 
+// WPF deserialized each property independently. One unknown enum must not
+// reset a whole recording, drop an otherwise valid censor or discard a title.
+fn optional_field<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
+fn tolerant<'de, T: DeserializeOwned + Default, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+    Ok(optional_field(d)?.unwrap_or_default())
+}
+
 macro_rules! style {
     ($name:ident { $($field:ident: $ty:ty = $value:expr),+ $(,)? }) => {
-        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-        #[serde(default, rename_all = "camelCase")]
+        #[derive(Clone, Debug, PartialEq, Serialize)]
+        #[serde(rename_all = "camelCase")]
         pub struct $name { $(pub $field: $ty),+ }
 
         impl Default for $name {
             fn default() -> Self { Self { $($field: $value),+ } }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize, Default)]
+                #[serde(default, rename_all = "camelCase")]
+                struct Fields {
+                    $(#[serde(deserialize_with = "optional_field")] $field: Option<$ty>),+
+                }
+                let fields = Fields::deserialize(d)?;
+                let mut item = Self::default();
+                $(if let Some(value) = fields.$field { item.$field = value; })+
+                Ok(item)
+            }
         }
     };
 }
@@ -227,13 +283,19 @@ macro_rules! style {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BackgroundStyle {
+    #[serde(deserialize_with = "tolerant")]
     pub kind: BackgroundKind,
-    #[serde(rename = "gradientID")]
+    #[serde(rename = "gradientID", deserialize_with = "tolerant")]
     pub gradient_id: String,
+    #[serde(deserialize_with = "tolerant")]
     pub color: Rgba,
     /// An absolute path for a wallpaper, or a file name inside the project directory for an image.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_field"
+    )]
     pub image_name: Option<String>,
+    #[serde(deserialize_with = "tolerant")]
     pub blur: f64,
 }
 
@@ -319,11 +381,17 @@ style!(CaptionStyle {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Look {
+    #[serde(deserialize_with = "tolerant")]
     pub frame: FrameStyle,
+    #[serde(deserialize_with = "tolerant")]
     pub cursor: CursorStyle,
+    #[serde(deserialize_with = "tolerant")]
     pub zoom: ZoomStyle,
+    #[serde(deserialize_with = "tolerant")]
     pub keystrokes: KeystrokeStyle,
+    #[serde(deserialize_with = "tolerant")]
     pub camera: CameraStyle,
+    #[serde(deserialize_with = "tolerant")]
     pub captions: CaptionStyle,
 }
 
@@ -423,18 +491,24 @@ pub fn fade_opacity(time: f64, start: f64, end: f64, fade_in: f64, fade_out: f64
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Project {
+    #[serde(deserialize_with = "tolerant")]
     pub version: u32,
     pub source_duration: f64,
+    #[serde(deserialize_with = "tolerant")]
     pub trim_start: f64,
+    #[serde(deserialize_with = "trim_end")]
     pub trim_end: f64,
+    #[serde(deserialize_with = "tolerant")]
     pub muted: bool,
+    #[serde(deserialize_with = "tolerant")]
     pub crop: Rect,
+    #[serde(deserialize_with = "tolerant")]
     pub look: Look,
     #[serde(deserialize_with = "valid_items")]
     pub zooms: Vec<Zoom>,
     #[serde(deserialize_with = "valid_items")]
     pub censors: Vec<Censor>,
-    #[serde(deserialize_with = "valid_items")]
+    #[serde(deserialize_with = "valid_texts")]
     pub texts: Vec<Text>,
     #[serde(deserialize_with = "valid_items")]
     pub cuts: Vec<Cut>,
@@ -445,9 +519,13 @@ pub struct Project {
     #[serde(deserialize_with = "valid_items")]
     pub captions: Vec<Caption>,
     /// A camera video the user chose. `None` uses the one recorded beside the video.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_field"
+    )]
     pub camera_path: Option<std::path::PathBuf>,
     /// Seconds into the recording at which the camera video starts.
+    #[serde(deserialize_with = "tolerant")]
     pub camera_offset: f64,
 }
 
@@ -475,11 +553,37 @@ impl Default for Project {
     }
 }
 
-/// Keeps the segments that parse, so one damaged entry does not lose the whole project.
-fn valid_items<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
-    let values = Vec::<serde_json::Value>::deserialize(d)?;
+fn trim_end<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(optional_field(d)?.unwrap_or(f64::MAX))
+}
+
+/// Before titles gained styling, their appearance was regular with no box.
+/// Defaults for newly created titles are different.
+fn valid_texts<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Text>, D::Error> {
+    let values: Vec<Value> = tolerant(d)?;
     Ok(values
         .into_iter()
+        .filter_map(|value| {
+            if !value.is_object() {
+                return None;
+            }
+            let bold = value["bold"].as_bool().unwrap_or(false);
+            let bg_style = TextBackground::deserialize(&value["bgStyle"]).unwrap_or_default();
+            Some(Text {
+                bold,
+                bg_style,
+                ..serde_json::from_value(value).ok()?
+            })
+        })
+        .collect())
+}
+
+/// Keeps the segments that parse, so one damaged entry does not lose the whole project.
+fn valid_items<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
+    let values: Vec<Value> = tolerant(d)?;
+    Ok(values
+        .into_iter()
+        .filter(Value::is_object)
         .filter_map(|value| serde_json::from_value(value).ok())
         .collect())
 }
@@ -519,7 +623,8 @@ impl Project {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut project: Self = serde_json::from_slice(bytes).ok()?;
+        let mut project: Self =
+            serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).ok()?;
         if !(project.source_duration > 0.0 && project.source_duration.is_finite()) {
             return None;
         }
@@ -611,6 +716,70 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wpf_fixture_keeps_every_edit_and_its_identity() {
+        let original = include_bytes!("../tests/fixtures/wpf-v1.project.json");
+        let project = Project::decode(original).unwrap();
+        let decoded = Project::decode(&project.encoded()).unwrap();
+        assert_eq!(decoded, project);
+        // WPF serializes 1.0 as 1, while serde_json distinguishes the two.
+        fn normalize_numbers(value: &mut Value) {
+            match value {
+                Value::Array(items) => items.iter_mut().for_each(normalize_numbers),
+                Value::Object(fields) => fields.values_mut().for_each(normalize_numbers),
+                Value::Number(n) => *value = Value::from(n.as_f64().unwrap()),
+                _ => {}
+            }
+        }
+        let mut wpf: Value = serde_json::from_slice(original).unwrap();
+        let mut rust = serde_json::to_value(&decoded).unwrap();
+        rust.as_object_mut().unwrap().remove("cameraOffset");
+        normalize_numbers(&mut wpf);
+        normalize_numbers(&mut rust);
+        assert_eq!(wpf, rust);
+    }
+
+    #[test]
+    fn old_projects_salvage_good_segments_and_default_damaged_fields() {
+        let project = Project::decode(
+            br#"{
+            "sourceDuration":9,"trimStart":8.99,"trimEnd":9,
+            "crop":{"x":0.91,"y":0.74,"width":0.09,"height":0.26},
+            "look":{"frame":{"enabled":true,"padding":80,"background":{"gradientID":"mesh-4"}},
+                    "cursor":{"appearance":"unknown","size":0,"show":false},
+                    "camera":{"size":0.32},"keystrokes":null},
+            "zooms":[false,{"startTime":2,"endTime":10,"center":["broken",0.2]},null],
+            "texts":[{"startTime":1,"endTime":2,"fontSize":"NaN","text":"Text"}],
+            "cuts":[{"startTime":4,"endTime":4},{"startTime":6,"endTime":7}],
+            "censors":[{"startTime":1,"endTime":3,"style":"unknown",
+                        "rect":[{"x":0.1,"y":0.2},{"width":0.3,"height":0.4}]}],
+            "freezes":[{"atTime":4,"holdDuration":-1},{"atTime":9}],
+            "captions":false,"unknown":{"value":true}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!((project.trim_start, project.trim_end), (0., 9.));
+        assert_eq!(project.crop.x, 0.91);
+        assert_eq!(project.look.frame.padding, 0.35);
+        assert_eq!(project.look.frame.background.gradient_id, "mesh-4");
+        assert_eq!(project.look.cursor.appearance, CursorAppearance::System);
+        assert_eq!(project.look.cursor.size, 0.5);
+        assert!(!project.look.cursor.show);
+        assert_eq!(project.look.camera.size, 0.32);
+        assert_eq!(project.zooms.len(), 1);
+        assert_eq!(project.zooms[0].center, Point::default());
+        assert_eq!(project.zooms[0].end_time, 9.);
+        assert_eq!(project.texts[0].font_size, 48.);
+        assert!(!project.texts[0].bold);
+        assert_eq!(project.texts[0].bg_style, TextBackground::None);
+        assert_eq!(project.censors[0].style, CensorStyle::Blur);
+        assert_eq!(project.censors[0].rect, Rect::new(0.1, 0.2, 0.3, 0.4));
+        assert_eq!(project.cuts.len(), 1);
+        assert_eq!(project.freezes.len(), 1);
+        assert_eq!(project.freezes[0].hold_duration, 0.1);
+        assert!(project.captions.is_empty());
+    }
 
     #[test]
     fn projects_from_the_csharp_studio_open_and_survive_a_round_trip() {

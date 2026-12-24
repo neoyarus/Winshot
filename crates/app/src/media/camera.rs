@@ -76,10 +76,11 @@ impl CameraPreview {
     }
 
     /// Hold the record request until Media Foundation has released the camera
-    /// and the preview worker has joined. Back and Escape remain responsive.
+    /// and the preview worker has joined. Escape remains responsive.
     pub(super) fn action(&mut self, ctx: &egui::Context, action: RecordAction) -> RecordAction {
         match action {
-            RecordAction::Back | RecordAction::Cancel => {
+            RecordAction::Move(_) => return action,
+            RecordAction::Cancel => {
                 self.pending = None;
                 self.stop();
                 return action;

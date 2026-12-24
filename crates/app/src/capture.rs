@@ -2,7 +2,7 @@
 //! frame, so a copy or export can never capture Winshot's own handles.
 use crate::{
     action::Action,
-    document::{Document, Edit},
+    document::{Document, Edit, buttons},
     host::{Flow, Host, Layout, Role, View},
     media::{RecordAction, RecordPanel},
     operations::Task,
@@ -16,7 +16,7 @@ use crate::{
     style::{self, Tiles},
 };
 use anyhow::{Context, Result, ensure};
-use egui::{self, Key, Rect, pos2, vec2};
+use egui::{self, Key, Rect, vec2};
 use image::RgbaImage;
 use std::{
     sync::Arc,
@@ -24,7 +24,14 @@ use std::{
 };
 use windows_sys::Win32::Foundation::HWND;
 use winshot_imaging::BoundarySnapIndex;
-use winshot_resources::{icon_button, tr};
+use winshot_resources::tr;
+
+mod countdown;
+pub(crate) use countdown::{countdown_layout, countdown_ui};
+
+mod hint;
+mod layout;
+pub(crate) mod zoom;
 
 pub enum Goal {
     Capture(Action),
@@ -33,6 +40,7 @@ pub enum Goal {
 }
 struct Start {
     goal: Goal,
+    auto_record: bool,
     previous: HWND,
     source: Source,
 }
@@ -45,22 +53,20 @@ impl Host {
             !self.isolated,
             "Live captures are disabled in isolated mode"
         );
+        crate::document::appearance::reset_for_capture(&mut self.prefs);
+        let seconds = self.prefs.delay();
+        let previous = self.foreground();
         let start = Start {
+            auto_record: seconds > 0 && matches!(goal, Goal::Capture(Action::RecordScreen)),
             goal,
-            previous: self.foreground(),
-            source: Source::foreground(),
+            previous,
+            source: Source::foreground(previous),
         };
         self.set_capture_hidden(true);
-        let seconds = if matches!(start.goal,Goal::Capture(a) if a.is_record()) {
-            0
-        } else {
-            self.prefs.delay()
-        };
         if seconds > 0 {
             self.open(Countdown {
                 start: Some(start),
                 until: Instant::now() + Duration::from_secs(seconds.into()),
-                seconds,
             });
         } else if let Err(e) = self.freeze(start) {
             self.set_capture_hidden(false);
@@ -72,7 +78,7 @@ impl Host {
         platform::desktop_sync();
         let desktop = desktop::desktop();
         let screen = desktop::monitor(desktop::cursor()).bounds;
-        let windows = desktop::windows();
+        let windows = desktop::windows(self.prefs.flag("browserElementSnapEnabled", true));
         let image = desktop::capture(desktop, self.prefs.flag("captureCursor", false))?;
         self.open(Overlay::new(
             start,
@@ -89,40 +95,21 @@ impl Host {
 struct Countdown {
     start: Option<Start>,
     until: Instant,
-    seconds: u32,
 }
 impl View for Countdown {
     fn layout(&self) -> Layout {
         let m = desktop::monitor(desktop::cursor());
-        let bounds = m
-            .work
-            .centered((236. * m.scale) as u32, (68. * m.scale) as u32);
-        Layout::float(Role::Countdown, "Winshot", bounds, true).excluded()
+        countdown_layout(m.bounds, m.scale, false)
     }
     fn show(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<Flow> {
-        let left = self.until.saturating_duration_since(Instant::now());
-        let mut cancel = ctx.input(|i| i.key_pressed(Key::Escape));
-        egui::CentralPanel::default()
-            .frame(style::surface().inner_margin(12))
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{}", left.as_secs_f32().ceil() as u32))
-                            .monospace()
-                            .size(24.),
-                    );
-                    ui.add(
-                        egui::ProgressBar::new(1. - left.as_secs_f32() / self.seconds as f32)
-                            .desired_width(128.)
-                            .desired_height(6.),
-                    );
-                    cancel |= icon_button(ui, "xmark", "Cancel", false).clicked();
-                });
-            });
-        if cancel {
+        if countdown_ui(ctx, self.until) {
+            if let Some(start) = self.start.take() {
+                platform::hide(host.current_hwnd);
+                platform::focus(start.previous);
+            }
             return Ok(Flow::Close);
         }
-        if left.is_zero() {
+        if Instant::now() >= self.until {
             platform::hide(host.current_hwnd);
             if let Some(start) = self.start.take() {
                 platform::focus(start.previous);
@@ -132,7 +119,6 @@ impl View for Countdown {
             }
             return Ok(Flow::Close);
         }
-        ctx.request_repaint_after(Duration::from_millis(40));
         Ok(Flow::Keep)
     }
 }
@@ -152,8 +138,11 @@ pub struct Overlay {
     snapped_frame: Option<Task<RgbaImage>>,
     requested_frame: bool,
     recording: Option<RecordPanel>,
+    record_move_remainder: egui::Vec2,
     initial: bool,
     copy_clicks: CopyClicks,
+    zoom: zoom::Zoom,
+    theme: winshot_canvas::Theme,
 }
 /// egui counts rapid clicks across an entire widget. On a desktop-sized
 /// canvas, two different numbered markers must not confirm the capture.
@@ -210,22 +199,38 @@ impl CopyClicks {
         false
     }
 }
+fn stored_rect(prefs: &Prefs, key: &str) -> Option<[f64; 4]> {
+    // Earlier releases stored WPF Rect.ToString() values. A later
+    // release switched to a four-element JSON array.
+    let values = prefs.get::<[f64; 4]>(key).or_else(|| {
+        prefs
+            .text(key, "")
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|s| !s.is_empty())
+            .take(5)
+            .map(|s| s.parse::<f64>().ok())
+            .collect::<Option<Vec<_>>>()?
+            .try_into()
+            .ok()
+    })?;
+    (values.iter().all(|n| n.is_finite()) && values[2] >= 0. && values[3] >= 0.).then_some(values)
+}
 fn last_selection(prefs: &Prefs, bounds: Region) -> Option<Region> {
-    let [x, y, w, h] = prefs.get::<[f64; 4]>("lastSelectionRect")?;
+    let [x, y, w, h] = stored_rect(prefs, "lastSelectionRect")?;
     let rect = Region::new(
         x.round() as i32,
         y.round() as i32,
         w.round() as u32,
         h.round() as u32,
     );
-    if let Some([sx, sy, sw, sh]) = prefs.get::<[f64; 4]>("lastSelectionScreenFrame") {
+    if let Some([sx, sy, sw, sh]) = stored_rect(prefs, "lastSelectionScreenFrame") {
         let prior = Region::new(
             sx.round() as i32,
             sy.round() as i32,
             sw.round() as u32,
             sh.round() as u32,
         );
-        if prior != desktop::monitor(rect.center()).bounds {
+        if prior != desktop::monitor(prior.center()).bounds {
             return None;
         }
     }
@@ -235,23 +240,6 @@ fn last_selection(prefs: &Prefs, bounds: Region) -> Option<Region> {
 }
 fn bounded(pos: egui::Pos2, size: egui::Vec2, screen: Rect) -> egui::Pos2 {
     pos.max(screen.min).min((screen.max - size).max(screen.min))
-}
-/// Place the tools on the same monitor as the selection. Try the bottom and
-/// top edges first, falling back to the inside for a full-screen selection.
-fn toolbar_layout(selection: Rect, screen: Rect, size: egui::Vec2) -> (egui::Pos2, bool) {
-    let below = selection.bottom() + 12.;
-    let above = selection.top() - 12. - size.y;
-    let y = if below + size.y <= screen.bottom() {
-        below
-    } else if above >= screen.top() {
-        above
-    } else {
-        screen.bottom() - size.y
-    };
-    (
-        bounded(pos2(selection.center().x - size.x / 2., y), size, screen),
-        y < selection.top(),
-    )
 }
 impl Overlay {
     fn new(
@@ -263,7 +251,11 @@ impl Overlay {
         prefs: &Prefs,
     ) -> Self {
         let mut selection = Selection::new(
-            prefs.int("captureSnapMode", 0),
+            match prefs.int("captureSnapMode", -1) {
+                value @ 0..=2 => value,
+                _ if !prefs.flag("windowSnapEnabled", true) => 2,
+                _ => 0,
+            },
             prefs.flag("startCapturesInMoveMode", false),
         );
         selection.load_presets(prefs);
@@ -294,8 +286,11 @@ impl Overlay {
             snapped_frame: None,
             requested_frame: false,
             recording: None,
+            record_move_remainder: egui::Vec2::ZERO,
             initial: true,
             copy_clicks: Default::default(),
+            zoom: Default::default(),
+            theme: crate::settings::theme(prefs),
         }
     }
     pub fn fixture(image: RgbaImage, selection: Option<Region>, prefs: &Prefs) -> Self {
@@ -303,6 +298,7 @@ impl Overlay {
         let mut result = Self::new(
             Start {
                 goal: Goal::Capture(Action::Area),
+                auto_record: false,
                 previous: std::ptr::null_mut(),
                 source: Source::default(),
             },
@@ -317,6 +313,14 @@ impl Overlay {
     }
     pub(crate) fn fixture_recording(&mut self) {
         self.start.goal = Goal::Capture(Action::Record);
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_document(&mut self, host: &mut Host) -> Result<&mut Document> {
+        if self.initial {
+            self.initial = false;
+            self.select(host)?;
+        }
+        self.doc.as_mut().context("Missing test document")
     }
     pub(crate) fn fixture_result(&mut self) -> Result<winshot_storage::Project> {
         self.doc
@@ -359,6 +363,7 @@ impl Overlay {
         if self.selected == Some(rect) {
             return Ok(None);
         }
+        self.zoom = Default::default();
         self.snapped_frame = None;
         self.requested_frame = false;
         let raw = rect.crop(&self.image)?;
@@ -366,14 +371,28 @@ impl Overlay {
             let _ = tx.send(raw);
             return Ok(Some(Edit::Close));
         }
+        let area = rect.global(self.desktop);
+        let monitor = desktop::monitor(area.center());
+        let scale = if host.isolated { 1. } else { monitor.scale };
+        let snap = if self.selection.snapped_window {
+            self.windows
+                .iter()
+                .find(|w| w.bounds.clip(self.desktop) == Some(area))
+                .map(|w| desktop::process_name(w.process_id))
+        } else {
+            None
+        };
+        let screen = if host.isolated {
+            self.desktop
+        } else {
+            monitor.bounds
+        };
+        let source = self.start.source.for_selection(area, screen, scale, snap);
         if let (Some(doc), Some(old)) = (&mut self.doc, self.selected) {
-            let moving = old.w == rect.w && old.h == rect.h;
-            let (dx, dy) = if moving {
-                (0, 0)
-            } else {
-                (old.x - rect.x, old.y - rect.y)
-            };
-            doc.reselect(raw, dx, dy);
+            doc.source = source;
+            // Annotations belong to the frozen desktop, even when the
+            // selection changes position without changing its dimensions.
+            doc.reselect(raw, old.x - rect.x, old.y - rect.y);
             doc.is_window = self.selection.snapped_window;
             if let Some(frame) = &mut doc.effects.beautify {
                 frame.is_window_snap = doc.is_window;
@@ -381,12 +400,7 @@ impl Overlay {
             self.selected = Some(rect);
             return Ok(None);
         }
-        let scale = if host.isolated {
-            1.
-        } else {
-            desktop::monitor(rect.global(self.desktop).center()).scale
-        };
-        let mut doc = Document::capture(raw, scale, self.start.source.clone(), &host.prefs)?;
+        let mut doc = Document::capture(raw, scale, source, &host.prefs)?;
         doc.is_window = self.selection.snapped_window;
         if let Some(frame) = &mut doc.effects.beautify {
             frame.is_window_snap = doc.is_window;
@@ -399,7 +413,11 @@ impl Overlay {
             Goal::Capture(Action::Scroll) => Some(Edit::Scroll),
             Goal::Capture(a) if a.is_record() => Some(Edit::Record),
             Goal::Translate(_) => Some(Edit::Translate),
-            _ if host.prefs.flag("openEditorAfterSelection", false) => Some(Edit::Detach),
+            _ if self.selection.allow_detach
+                && host.prefs.flag("openEditorAfterSelection", false) =>
+            {
+                Some(Edit::Detach)
+            }
             _ => None,
         })
     }
@@ -440,26 +458,34 @@ impl Overlay {
                 if host.output(&project, &doc.source, out, Some(rect))? {
                     self.remember(host);
                     self.restore(host);
-                    host.remember(project, out, Some(rect));
+                    // Save As finishes with no automatic thumbnail, history entry
+                    // or detached editor. The user already chose a destination.
+                    if !host.asks_for_path(out) {
+                        host.remember(project, out);
+                    }
                     return Ok(Flow::Close);
                 }
             }
-            Edit::Ocr | Edit::Translate => {
-                let target = if action == Edit::Ocr {
-                    None
-                } else {
-                    Some(match &self.start.goal {
-                        Goal::Translate(language) => language.clone(),
-                        _ => host.prefs.string("translateTargetLang", "en"),
-                    })
+            Edit::Translate | Edit::Retranslate => {
+                let target = match &self.start.goal {
+                    Goal::Translate(language) => language.clone(),
+                    _ => host.prefs.string("translateTargetLang", "en"),
                 };
-                let image = doc.project()?.composite().clone();
-                self.remember(host);
-                self.restore(host);
-                host.ocr(image, target);
-                return Ok(Flow::Close);
+                if matches!(self.start.goal, Goal::Translate(_)) {
+                    self.start.goal = Goal::Capture(Action::Area);
+                }
+                doc.translate(host, target, action == Edit::Retranslate)?;
             }
-            Edit::Move => self.selection.moving = !self.selection.moving,
+            Edit::Ocr => {
+                doc.recognize(&host.prefs);
+                if matches!(self.start.goal, Goal::Capture(Action::Ocr)) {
+                    self.start.goal = Goal::Capture(Action::Area);
+                }
+            }
+            Edit::Move => {
+                self.selection.moving = !self.selection.moving;
+                doc.canvas.select(&[]);
+            }
             Edit::Adjust => self.adjust_selection(host)?,
             Edit::Detach => {
                 self.remember(host);
@@ -487,12 +513,15 @@ impl Overlay {
                 }
             }
             Edit::Paste => doc.paste()?,
-            Edit::Share => doc.share(host)?,
+            Edit::Share => {
+                doc.share(host)?;
+            }
             _ => {}
         }
         Ok(Flow::Keep)
     }
     fn set_snap_preference(&self, prefs: &mut Prefs) {
+        prefs.set("windowSnapEnabled", self.selection.mode != Mode::Off);
         prefs.set(
             "captureSnapMode",
             match self.selection.mode {
@@ -501,41 +530,6 @@ impl Overlay {
                 Mode::Off => 2,
             },
         );
-    }
-    fn preselect(&mut self, ctx: &egui::Context, screen: Rect, prefs: &mut Prefs) -> bool {
-        let bounds = Region::new(0, 0, self.desktop.w, self.desktop.h);
-        let old = self.selection.mode;
-        let mut close = false;
-        egui::Area::new(egui::Id::new("capture options"))
-            .movable(false)
-            .pivot(egui::Align2::CENTER_BOTTOM)
-            .fixed_pos(screen.center_bottom() - vec2(0., 24.))
-            .show(ctx, |ui| {
-                style::surface().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.;
-                        for (mode, icon, label) in [
-                            (Mode::Window, "app", "Window"),
-                            (Mode::Element, "rectangle.dashed", "UI Element"),
-                            (Mode::Off, "scope", "Freeform"),
-                        ] {
-                            if icon_button(ui, icon, label, self.selection.mode == mode).clicked() {
-                                self.selection.mode = mode;
-                                self.selection.hover = None;
-                            }
-                        }
-                        ui.separator();
-                        self.selection.resolution(ui, bounds);
-                        ui.separator();
-                        close = icon_button(ui, "xmark", "Cancel", false).clicked();
-                    });
-                });
-            });
-        if self.selection.mode != old {
-            self.set_snap_preference(prefs);
-        }
-        self.selection.save_presets(prefs);
-        close
     }
     fn controls(
         &mut self,
@@ -553,25 +547,39 @@ impl Overlay {
             .as_ref()
             .map(|d| d.canvas.toolbar_size())
             .unwrap_or_default();
-        let (tools, above) = toolbar_layout(area, screen, size);
-        let upper = if above && !hidden {
-            tools.y
-        } else {
-            area.top()
-        };
-        let y = if upper >= screen.top() + 54. {
-            upper - 54.
-        } else {
-            area.top() + 12.
-        };
-        let pos = bounded(pos2(area.left(), y), vec2(218., 42.), screen);
+        let anchor = self.doc.as_ref().map_or(area, |doc| doc.frame_rect(area));
+        let layout = layout::Controls::layout(
+            area,
+            anchor,
+            screen,
+            if hidden { egui::Vec2::ZERO } else { size },
+            buttons::size(true, &host.prefs),
+        );
+        let pos = layout.resolution;
         egui::Area::new(egui::Id::new(("resolution", ctx.viewport_id())))
             .movable(false)
             .fixed_pos(pos)
             .show(ctx, |ui| {
-                style::surface().show(ui, |ui| {
-                    resized = self.selection.resolution(ui, bounds);
-                });
+                let theme = self
+                    .doc
+                    .as_ref()
+                    .map(|d| d.canvas.config.theme)
+                    .unwrap_or(winshot_canvas::Theme::DARK);
+                ui.visuals_mut().override_text_color = Some(theme.icon.into());
+                egui::Frame::new()
+                    .fill(theme.background.into())
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.set_width(166.);
+                        ui.spacing_mut().interact_size = vec2(56., 22.);
+                        ui.spacing_mut().button_padding = vec2(3., 1.);
+                        ui.style_mut()
+                            .text_styles
+                            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.));
+                        ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                        resized = self.selection.resolution(ui, bounds);
+                    });
             });
         self.selection.save_presets(&mut host.prefs);
         if resized {
@@ -583,9 +591,9 @@ impl Overlay {
         let Some(doc) = self.doc.as_mut() else {
             return Ok(action);
         };
-        let pos = tools;
+        let pos = layout.tools;
         let previous = doc.canvas.tool();
-        doc.canvas.config.options_above = above;
+        doc.canvas.config.options_above = false;
         let toolbar = if hidden {
             Rect::from_min_size(pos, vec2(size.x, 0.))
         } else {
@@ -618,50 +626,42 @@ impl Overlay {
         {
             self.selection.moving = false;
         }
-        let width = 42.;
-        let height = 394_f32.min(screen.height());
-        let x = if area.right() + 12. + width <= screen.right() {
-            area.right() + 12.
-        } else if area.left() - 12. - width >= screen.left() {
-            area.left() - 12. - width
-        } else {
-            screen.right() - width
-        };
-        let pos = bounded(
-            pos2(x, area.center().y - height / 2.),
-            vec2(width, height),
-            screen,
-        );
-        egui::Area::new(egui::Id::new(("outputs", ctx.viewport_id())))
-            .movable(false)
-            .fixed_pos(pos)
-            .show(ctx, |ui| {
-                let colors = doc.canvas.config.theme;
-                ui.visuals_mut().override_text_color = Some(colors.icon.into());
-                ui.visuals_mut().selection.bg_fill = colors.accent.into();
-                style::surface()
-                    .fill(colors.background.into())
-                    .show(ui, |ui| {
-                        ui.set_max_width(30.);
-                        ui.spacing_mut().item_spacing.y = 2.;
-                        egui::ScrollArea::vertical()
-                            .max_height((screen.height() - 12.).max(30.))
-                            .show(ui, |ui| {
-                                if let Some(a) =
-                                    doc.outputs(ui, true, self.selection.moving, &host.prefs)
-                                {
-                                    action = Some(a);
-                                }
-                            });
-                    });
-            });
-        doc.popover(ctx, &host.prefs, toolbar)?;
-        doc.update(ctx, host)?;
+        if let Some(cmd) = doc.outputs(ctx, layout.output, true, self.selection.moving, host) {
+            action = Some(cmd);
+        }
+        if let Some(result) = doc.update(ctx, host, true)? {
+            use crate::document::Completion;
+            match result {
+                Completion::Background(project) => {
+                    let rect = self
+                        .selection
+                        .rect
+                        .context("Select a region first")?
+                        .global(self.desktop);
+                    if !host.output(&project, &doc.source, Output::Confirm, Some(rect))? {
+                        return Ok(None);
+                    }
+                    host.remember(project, Output::Confirm);
+                }
+                Completion::Ocr(preview) => {
+                    host.capture_sound();
+                    host.deliver_ocr(*preview, None);
+                }
+            }
+            self.remember(host);
+            return Ok(Some(Edit::Close));
+        }
         Ok(action.or_else(|| doc.keys(ctx, true, &host.prefs)))
     }
 }
 
 impl View for Overlay {
+    fn preferences_changed(&mut self, prefs: &Prefs) {
+        self.theme = crate::settings::theme(prefs);
+        if let Some(doc) = self.doc.as_mut() {
+            crate::settings::refresh_canvas_controls(&mut doc.canvas, prefs);
+        }
+    }
     fn layout(&self) -> Layout {
         Layout::float(
             Role::Overlay,
@@ -773,10 +773,27 @@ impl View for Overlay {
                     .as_ref()
                     .is_some_and(|d| d.canvas.is_editing_text() || d.busy());
                 let old = self.selection.mode;
-                change = self.selection.interact(ui, &surface, blocked);
+                let moving = self.selection.moving;
+                let panning = !blocked
+                    && !self.selection.dragging()
+                    && self.recording.is_none()
+                    && self.selected.is_some_and(|r| {
+                        self.zoom
+                            .navigate(ui, surface.map(r), &mut self.selection.moving)
+                    });
+                if moving != self.selection.moving
+                    && let Some(doc) = &mut self.doc
+                {
+                    doc.canvas.select(&[]);
+                }
+                if self.recording.is_some() {
+                    self.selection.moving = true;
+                }
+                change = self.selection.interact(ui, &surface, blocked || panning);
                 if old != self.selection.mode {
                     self.set_snap_preference(&mut host.prefs);
                 }
+                let mut dim = !host.prefs.flag("disableSelectionOutsideShadow", false);
                 if let Some(region) = self.selection.rect {
                     let area = surface.map(region);
                     let monitor = desktop::monitor(region.global(self.desktop).center());
@@ -792,11 +809,17 @@ impl View for Overlay {
                             .map(|r| surface.map(r.local(self.desktop)))
                             .unwrap_or(bounds)
                     };
-                    mapped = Some((area, screen.shrink(8.)));
+                    mapped = Some((area, screen));
                     if change == Change::Idle
                         && self.recording.is_none()
                         && let Some(doc) = &mut self.doc
                     {
+                        // Dim before painting a frame. Its padding extends outside
+                        // the selection and must retain its original colors.
+                        if dim {
+                            style::shadow_outside(ui.painter(), bounds, area, 115);
+                            dim = false;
+                        }
                         // Cover the original desktop if the image contains transparent pixels.
                         ui.painter().rect_filled(area, 0, style::CANVAS);
                         let previous = doc.canvas.tool();
@@ -805,16 +828,30 @@ impl View for Overlay {
                                 && !doc.busy())
                             .then(|| doc.canvas.revision());
                         }
-                        let response = doc.show(ui, area, true)?;
+                        let response = doc.show_view(
+                            ui,
+                            doc.frame_rect(area),
+                            !panning,
+                            self.zoom.view(area),
+                        )?;
+                        if !self.selection.moving {
+                            doc.canvas
+                                .show_external_sampler(ui, &self.image, bounds, area);
+                        }
+                        self.zoom.badge(ctx, area, doc.canvas.config.theme);
                         if doc.canvas.tool() != previous {
                             self.selection.moving = false;
                         }
                         if ui.input(|i| i.pointer.primary_released())
                             && host.prefs.flag("doubleClickToCopy", true)
                         {
-                            let point = response
-                                .interact_pointer_pos()
-                                .filter(|_| response.clicked_by(egui::PointerButton::Primary));
+                            let point = ctx.pointer_interact_pos().filter(|p| {
+                                response.clicked_by(egui::PointerButton::Primary)
+                                    || (!area.contains(*p)
+                                        && ui.rect_contains_pointer(bounds)
+                                        && ui.input(|i| i.pointer.primary_clicked())
+                                        && !panning)
+                            });
                             double = self.copy_clicks.release(
                                 &mut doc.canvas,
                                 point,
@@ -826,8 +863,10 @@ impl View for Overlay {
                 self.selection.paint(
                     ui,
                     &surface,
-                    !host.prefs.flag("disableSelectionOutsideShadow", false),
-                    !host.prefs.flag("hideCaptureInstructions", false),
+                    dim,
+                    self.theme.accent.into(),
+                    self.doc.as_ref().is_none_or(|d| d.effects.is_identity())
+                        || self.selection.dragging(),
                 );
                 Ok(())
             })
@@ -837,6 +876,7 @@ impl View for Overlay {
             ctx.request_repaint();
         }
         if let Some(action) = command {
+            ctx.request_repaint();
             return self.perform(action, host);
         }
         if let Some((area, screen)) = mapped
@@ -844,7 +884,12 @@ impl View for Overlay {
         {
             if let Some(rec) = &mut self.recording {
                 let region = self.selection.rect.unwrap().global(self.desktop);
-                match rec.show(ctx, host, area, screen, region, self.selection.pixel_scale) {
+                let action = if std::mem::take(&mut self.start.auto_record) && !host.isolated {
+                    RecordAction::Start(false)
+                } else {
+                    rec.show(ctx, host, area, screen, region, self.selection.pixel_scale)
+                };
+                match action {
                     RecordAction::Start(gif) => {
                         let options = rec.options;
                         if let Err(e) = host.check_recording(region) {
@@ -854,16 +899,43 @@ impl View for Overlay {
                         self.remember(host);
                         self.restore(host);
                         platform::desktop_sync();
-                        if let Err(error) =
-                            host.start_recording(region, gif, options, &self.start.source)
-                        {
+                        if let Err(error) = host.start_recording(
+                            region,
+                            gif,
+                            options,
+                            self.doc
+                                .as_ref()
+                                .map_or(&self.start.source, |doc| &doc.source),
+                        ) {
                             host.show_error(error);
                         }
                         return Ok(Flow::Close);
                     }
-                    RecordAction::Back => {
-                        self.recording = None;
-                        ctx.request_repaint();
+                    RecordAction::Move(delta) => {
+                        let limit = if host.isolated {
+                            self.desktop
+                        } else {
+                            desktop::monitor(region.center())
+                                .bounds
+                                .clip(self.desktop)
+                                .unwrap_or(self.desktop)
+                        };
+                        let scale = vec2(region.w as f32, region.h as f32) / area.size();
+                        let distance = self.record_move_remainder + delta * scale;
+                        let pixels = distance.round();
+                        self.record_move_remainder = distance - pixels;
+                        let moved = Region {
+                            x: region.x.saturating_add(pixels.x as i32),
+                            y: region.y.saturating_add(pixels.y as i32),
+                            ..region
+                        }
+                        .inside(limit);
+                        if moved != region {
+                            self.selection.snapped_window = false;
+                            self.selection.rect = Some(moved.local(self.desktop));
+                            self.select(host)?;
+                            ctx.request_repaint();
+                        }
                     }
                     RecordAction::Cancel => return self.perform(Edit::Close, host),
                     RecordAction::Wait => {}
@@ -871,15 +943,26 @@ impl View for Overlay {
             } else {
                 let cmd = self.controls(ctx, area, screen, host)?;
                 if let Some(action) = cmd.or(double.then_some(Edit::Output(Output::Copy))) {
+                    ctx.request_repaint();
                     return self.perform(action, host);
                 }
             }
-        } else if (change == Change::Idle
-            && self.selection.rect.is_none()
-            && self.preselect(ctx, active_screen, &mut host.prefs))
-            || (!egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(Key::Escape)))
-        {
-            return self.perform(Edit::Close, host);
+        } else {
+            if change == Change::Idle
+                && self.selection.rect.is_none()
+                && !host.prefs.flag("hideCaptureInstructions", false)
+            {
+                self.preselect(ctx, active_screen, &mut host.prefs);
+            }
+            if change == Change::Dragging
+                && let Some((area, screen)) = mapped
+                && !host.prefs.flag("hideCaptureInstructions", false)
+            {
+                self.selecting_hint(ctx, area, screen);
+            }
+            if !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                return self.perform(Edit::Close, host);
+            }
         }
         Ok(Flow::Keep)
     }
@@ -887,6 +970,21 @@ impl View for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::pos2;
+    #[test]
+    fn last_selection_accepts_legacy_strings_on_negative_coordinates() {
+        let desktop = Region::new(-900, -200, 1800, 1600);
+        let mut prefs = Prefs::default();
+        prefs.set("lastSelectionRect", "-400, -72, 120, 330");
+        assert_eq!(
+            last_selection(&prefs, desktop),
+            Some(Region::new(500, 128, 120, 330))
+        );
+        for bad in ["-400,NaN,2,30", "1,2,3,4,5", "Empty", "0 0 -2 9"] {
+            prefs.set("lastSelectionRect", bad);
+            assert_eq!(last_selection(&prefs, desktop), None);
+        }
+    }
     #[test]
     fn double_click_is_local_and_does_not_leave_a_number() {
         use winshot_canvas::{Annotation, Canvas, Color, Tool, pt};
@@ -918,22 +1016,5 @@ mod tests {
         assert!(last_selection(&prefs, desktop).is_none());
         prefs.set("lastSelectionRect", [50, 60, -1, 0]);
         assert!(last_selection(&prefs, desktop).is_none());
-    }
-    #[test]
-    fn tools_stay_on_monitor_and_avoid_the_selection_when_possible() {
-        let m = Rect::from_min_size(pos2(1280., 10.), vec2(1920., 1080.));
-        let size = vec2(780., 78.);
-        for x in [1280., 1588., 2950.] {
-            for y in [10., 300., 780.] {
-                let rect = Rect::from_min_size(pos2(x, y), vec2(250., 300.));
-                let (p, above) = toolbar_layout(rect, m, size);
-                assert!(m.contains_rect(Rect::from_min_size(p, size)));
-                assert!(if above {
-                    p.y + size.y < rect.top()
-                } else {
-                    p.y > rect.bottom()
-                });
-            }
-        }
     }
 }

@@ -309,3 +309,38 @@ fn only_the_manifest_video_imports_the_camera_and_cursor() {
     assert!(named.camera.is_none() && named.clicks.is_empty());
     assert_eq!(fs::read(track).unwrap(), bytes);
 }
+
+#[test]
+fn sibling_camera_requires_a_named_track_or_a_matching_session() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&root).unwrap();
+    let _bundle = Bundle(root.clone());
+    let movie = root.join("Demo.mp4");
+    let lens = root.join("Demo.camera.mp4");
+    fs::write(&movie, []).unwrap();
+    fs::write(&lens, []).unwrap();
+    let load = || {
+        Telemetry::load(&movie, 800., 400.)
+            .camera
+            .map(|clip| clip.path)
+    };
+    assert_eq!(load(), None);
+    let sidecar = Telemetry::path(&movie);
+    for data in [
+        "{",
+        "{}",
+        r#"{"camera":"../Demo.camera.mp4"}"#,
+        r#"{"camera":"missing.mp4"}"#,
+    ] {
+        fs::write(&sidecar, data).unwrap();
+        assert_eq!(load(), None);
+    }
+    fs::write(&sidecar, r#"{"camera":"Demo.camera.mp4"}"#).unwrap();
+    assert_eq!(load().as_ref(), Some(&lens));
+    fs::remove_file(&sidecar).unwrap();
+    let session = root.join("session.json");
+    fs::write(&session, r#"{"version":1,"filename":"Different.mp4"}"#).unwrap();
+    assert_eq!(load(), None);
+    fs::write(&session, r#"{"version":1,"filename":"Demo.mp4"}"#).unwrap();
+    assert_eq!(load(), Some(lens));
+}

@@ -30,6 +30,9 @@ struct Pattern {
 }
 
 impl FrameSource for Pattern {
+    fn restore_cursor(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn gpu(&self) -> Option<&Gpu> {
         self.gpu.as_ref()
     }

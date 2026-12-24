@@ -3,7 +3,7 @@
 use crate::model::*;
 use crate::scene::auto_zooms;
 use crate::source::Source;
-use crate::telemetry::{CursorTrack, Telemetry};
+use crate::telemetry::{CursorTrack, Telemetry, read_bounded, session_directory, valid_file_name};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,6 +31,9 @@ pub struct Document {
     clean: Project,
     saved: Option<Project>,
     file: PathBuf,
+    pub recording: bool,
+    opened_project: bool,
+    pub title_style: Option<Text>,
 }
 
 const NO_ROOM: &str = "Not enough room here";
@@ -52,16 +55,14 @@ pub fn projects_root() -> PathBuf {
     base.join("Winshot").join("VideoProjects")
 }
 
-fn initial_look(telemetry: &Telemetry) -> Look {
+fn initial_look(telemetry: &Telemetry, recording: bool) -> Look {
     let mut look = Look::default();
-    if telemetry.has_pointer() {
+    if recording {
         // A new recording starts framed. Other videos open as they are.
         look.frame.enabled = true;
         look.frame.background.gradient_id = "mesh-0".into();
     }
     if let Some(clip) = &telemetry.camera {
-        // The recorder has already mirrored the picture.
-        look.camera.mirror = false;
         look.camera.follows_recording = clip.placement.is_some();
         if clip.rounded {
             look.camera.shape = CameraShape::RoundedSquare;
@@ -78,6 +79,39 @@ fn initial_look(telemetry: &Telemetry) -> Look {
     look
 }
 
+/// WPF kept a recording's project beside its MP4. The first Rust builds used
+/// the path-based project directory for every movie. Prefer an existing Rust
+/// edit, then import a matching session as a read-only source. Keep all new
+/// writes private, including when the user moved a session to removable media.
+fn session_project(video: &Path, directory: &Path, duration: f64) -> Option<Project> {
+    let file = video.with_extension("project.json");
+    let bytes = read_bounded(&file, 64 * 1024 * 1024)?;
+    let mut project = Project::decode(&bytes)?;
+    if (project.source_duration - duration).abs() >= 0.05 {
+        return None;
+    }
+    // A sidecar from another machine may only select assets in that session.
+    // Replacement camera paths were introduced after WPF and are local only.
+    project.camera_path = None;
+    project.camera_offset = 0.;
+    let background = &mut project.look.frame.background;
+    match (&background.kind, &background.image_name) {
+        (BackgroundKind::Image, Some(name))
+            if valid_file_name(name)
+                && std::fs::symlink_metadata(directory.join(name)).is_ok_and(|m| m.is_file()) => {}
+        (BackgroundKind::Wallpaper, Some(name))
+            if std::env::var_os("WINDIR").is_some_and(|windows| {
+                let root = Path::new(&windows).join("Web").join("Wallpaper");
+                Path::new(name).starts_with(&root)
+                    && std::fs::canonicalize(name).is_ok_and(|path| {
+                        std::fs::canonicalize(root).is_ok_and(|root| path.starts_with(root))
+                    })
+            }) => {}
+        _ => background.image_name = None,
+    }
+    Some(project)
+}
+
 /// The camera bubble's size relative to the shorter side of the video.
 fn camera_size(source: &Source) -> Option<f64> {
     let frame = source.telemetry.camera.as_ref()?.frame?;
@@ -91,30 +125,53 @@ impl Document {
         let directory = project_directory(root, video);
         let name = video.file_stem().unwrap_or_default().to_string_lossy();
         let file = directory.join(format!("{name}.project.json"));
+        let session = session_directory(video);
+        // Both recorders use the v1 session folder. Only WPF stores an
+        // unmirrored camera.mp4. Rust's named camera is already mirrored.
+        let legacy = session.is_some()
+            && telemetry.camera.as_ref().is_some_and(|clip| {
+                clip.path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("camera.mp4"))
+            });
+        let recording = session.is_some()
+            || telemetry.has_pointer()
+            || telemetry.camera.is_some()
+            || Telemetry::path(video).is_file();
         let source = Arc::new(Source {
             media,
             telemetry,
             directory,
         });
         let duration = source.media.duration;
-        let saved = std::fs::read(&file).ok().and_then(|bytes| {
-            let project = Project::decode(&bytes);
-            if project.is_none() {
+        let saved = read_bounded(&file, 64 * 1024 * 1024).and_then(|bytes| {
+            let mut project = Project::decode(&bytes);
+            if let Some(saved) = &mut project {
+                // The first Rust projects store the physical flip applied to
+                // the file. Preferences and the checkbox describe the result.
+                saved.look.camera.mirror ^= source.telemetry.camera_mirror_baked(saved);
+            } else {
                 // Kept for a rescue by hand rather than overwritten by the next save.
                 let _ = std::fs::copy(&file, file.with_extension("damaged"));
             }
             project
         });
-        let project = match saved.clone() {
+        let saved = saved
+            .filter(|p| (p.source_duration - duration).abs() < 0.05)
+            .or_else(|| session.and_then(|dir| session_project(video, dir, duration)));
+        let opened_project = saved.is_some();
+        let project = match saved {
             // A different length means another video took over the name.
-            Some(mut project) if (project.source_duration - duration).abs() < 0.05 => {
+            Some(mut project) => {
                 project.source_duration = duration;
                 project.sanitize();
                 project
             }
-            _ => {
-                let mut look = initial_look(&source.telemetry);
-                look.camera.size = camera_size(&source).unwrap_or(look.camera.size);
+            None => {
+                let mut look = initial_look(&source.telemetry, recording);
+                if !legacy {
+                    look.camera.size = camera_size(&source).unwrap_or(look.camera.size);
+                }
                 Project::new(duration, look)
             }
         };
@@ -128,7 +185,24 @@ impl Document {
             undo: vec![],
             redo: vec![],
             file,
+            recording,
+            opened_project,
+            title_style: None,
         }
+    }
+
+    /// Only freshly made recordings inherit a remembered appearance. Existing
+    /// projects and ordinary movies keep their own look.
+    pub fn apply_recording_look(&mut self, mut look: Look) {
+        if !self.recording || self.opened_project {
+            return;
+        }
+        look.camera.follows_recording = self.project.look.camera.follows_recording;
+        self.project.look = look;
+        self.project.sanitize();
+        self.committed = self.project.clone();
+        self.clean = self.project.clone();
+        self.saved = Some(self.project.clone());
     }
 
     pub fn duration(&self) -> f64 {
@@ -200,15 +274,46 @@ impl Document {
 
     /// Writes the project next to earlier ones, if it changed. Untouched videos leave no file.
     pub fn save(&mut self) -> std::io::Result<()> {
-        if self.saved.as_ref() == Some(&self.project) {
+        if !self.needs_save() {
             return Ok(());
         }
         std::fs::create_dir_all(&self.source.directory)?;
-        let partial = self.file.with_extension("partial");
-        std::fs::write(&partial, self.project.encoded())?;
-        std::fs::rename(&partial, &self.file)?;
-        self.saved = Some(self.project.clone());
+        let assets = self.source.background_directory(&self.project);
+        if let Some(name) = &self.project.look.frame.background.image_name
+            && assets != self.source.directory
+        {
+            let destination = self.source.directory.join(name);
+            let mut original = std::fs::File::open(assets.join(name))?;
+            let mut copy = std::fs::File::create_new(&destination)?;
+            if let Err(error) =
+                std::io::copy(&mut original, &mut copy).and_then(|_| copy.sync_all())
+            {
+                drop(copy);
+                let _ = std::fs::remove_file(destination);
+                return Err(error);
+            }
+        }
+        let partial = crate::media::Temp(
+            self.file
+                .with_extension(format!("{}.partial", Id::new_v4())),
+        );
+        let mut saved = self.project.clone();
+        {
+            use std::io::Write;
+            let mut out = std::fs::File::create_new(&partial.0)?;
+            // Keep private projects compatible with existing Rust builds.
+            saved.look.camera.mirror ^= self.source.telemetry.camera_mirror_baked(&saved);
+            out.write_all(&saved.encoded())?;
+            out.sync_all()?;
+        }
+        std::fs::rename(&partial.0, &self.file)?;
+        saved.look.camera.mirror = self.project.look.camera.mirror;
+        self.saved = Some(saved);
         Ok(())
+    }
+
+    pub fn needs_save(&self) -> bool {
+        self.saved.as_ref() != Some(&self.project)
     }
 
     /// Copies a picture into the project, so the project survives the original being moved.
@@ -440,7 +545,12 @@ impl Document {
     }
 
     pub fn add_freeze(&mut self, time: f64) {
-        let at_time = time.clamp(0.0, (self.duration() - 0.001).max(0.0));
+        let duration = self.duration();
+        let at_time = if duration < 0.002 {
+            duration / 2.
+        } else {
+            time.clamp(0.001, duration - 0.001)
+        };
         let p = &mut self.project;
         if let Some(freeze) = p
             .freezes
@@ -467,7 +577,7 @@ impl Document {
     /// Adds a title styled like the last one. Returns a moment at which it is fully visible.
     pub fn add_text(&mut self, time: f64) -> f64 {
         let (start_time, end_time) = self.overlay_range(time);
-        let style = self.project.texts.last().cloned().unwrap_or_default();
+        let style = self.title_style.clone().unwrap_or_default();
         let text = Text {
             id: Id::new_v4(),
             start_time,
@@ -666,6 +776,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_interrupted_take_recovers_only_complete_cursor_samples_in_its_own_session() {
+        let fixture = Fixture::recorded_camera();
+        let partial = fixture.root.join("Screen.winshot.partial");
+        let data = br#"{"cursor":[{"ms":0,"x":40,"y":45},{"ms":10,"x":80,"y":90,"click":true},{"ms":20,"x":"#;
+        std::fs::write(&partial, data).unwrap();
+        let track = Telemetry::load(&fixture.video.0, 160., 90.);
+        assert_eq!(
+            track.raw_position(0.),
+            Some(crate::model::Point::new(0.25, 0.50))
+        );
+        assert_eq!(track.clicks.len(), 1);
+        assert_eq!(std::fs::read(&partial).unwrap(), data);
+        std::fs::remove_file(fixture.root.join("session.json")).unwrap();
+        assert!(!Telemetry::load(&fixture.video.0, 160., 90.).has_pointer());
+    }
+
+    #[test]
+    fn named_camera_in_a_v1_session_keeps_its_recorded_orientation_and_size() {
+        let fixture = Fixture::recorded_camera();
+        std::fs::rename(
+            fixture.root.join("camera.mp4"),
+            fixture.root.join("Screen.camera.mp4"),
+        )
+        .unwrap();
+        std::fs::write(fixture.root.join("Screen.winshot.json"),
+            r#"{"camera":"Screen.camera.mp4","camera_frame":{"x":10,"y":10,"width":36,"height":36}}"#).unwrap();
+        let mut document = fixture.open();
+        assert!(document.recording);
+        assert!(document.project.look.camera.mirror);
+        assert!(
+            document
+                .source
+                .telemetry
+                .camera_mirror_baked(&document.project)
+        );
+        assert!((document.project.look.camera.size - 0.4).abs() < 0.001);
+        // A WPF look, including one remembered without a camera, carries
+        // the user's desired orientation regardless of the recorded pixels.
+        document.apply_recording_look(Look::default());
+        assert!(document.project.look.camera.mirror);
+        document.project.muted = true;
+        for mirror in [true, false] {
+            document.project.look.camera.mirror = mirror;
+            document.save().unwrap();
+            assert!(!document.needs_save());
+            let disk = Project::decode(&std::fs::read(&document.file).unwrap()).unwrap();
+            assert_eq!(disk.look.camera.mirror, !mirror, "original Rust transform");
+            let mut reopened = fixture.open();
+            reopened.apply_recording_look(Look::default());
+            assert_eq!(reopened.project, document.project);
+        }
+        document.project.camera_path = Some(fixture.root.join("replacement.mp4"));
+        document.save().unwrap();
+        let disk = Project::decode(&std::fs::read(&document.file).unwrap()).unwrap();
+        assert_eq!(disk, document.project);
+        assert_eq!(fixture.open().project, document.project);
+    }
+
+    #[test]
+    fn a_recording_reopens_its_wpf_edit_and_keeps_private_edits_on_reopen() {
+        let fixture = Fixture::recorded_camera();
+        let project = fixture.video.0.with_extension("project.json");
+        let original = include_bytes!("../tests/fixtures/wpf-v1.project.json");
+        let mut wpf = Project::decode(original).unwrap();
+        wpf.source_duration = 2.;
+        wpf.look.frame.background.kind = BackgroundKind::Image;
+        wpf.look.frame.background.image_name = Some("background-legacy.png".into());
+        wpf.camera_path = Some("not-from-wpf.mp4".into());
+        let session_bytes = wpf.encoded();
+        std::fs::write(&project, &session_bytes).unwrap();
+        let background = fixture.root.join("background-legacy.png");
+        image::RgbaImage::new(8, 8).save(&background).unwrap();
+        let mut doc = fixture.open();
+        assert_eq!(doc.project.zooms.len(), 1);
+        assert_eq!(doc.project.zooms[0].id, wpf.zooms[0].id);
+        assert_eq!(doc.project.camera_path, None);
+        assert_eq!(doc.source.background_directory(&doc.project), fixture.root);
+        doc.save().unwrap();
+        assert!(!doc.file.exists());
+        doc.project.muted = true;
+        doc.save().unwrap();
+        assert_eq!(std::fs::read(&project).unwrap(), session_bytes);
+        assert_eq!(
+            doc.source.background_directory(&doc.project),
+            doc.source.directory
+        );
+        std::fs::remove_file(background).unwrap();
+        assert_eq!(fixture.open().project, doc.project);
+    }
+
+    #[test]
+    fn recording_sidecars_must_belong_to_the_movie_being_edited() {
+        let fixture = Fixture::recorded_camera();
+        let project = fixture.video.0.with_extension("project.json");
+        std::fs::write(&project, br#"{"sourceDuration":70,"muted":true}"#).unwrap();
+        assert!(!fixture.open().project.muted, "different duration");
+        std::fs::write(
+            &project,
+            br#"{"sourceDuration":2,"muted":true,"look":{"frame":{
+            "background":{"kind":"image","imageName":"../foreign.png"}}}}"#,
+        )
+        .unwrap();
+        let doc = fixture.open();
+        assert!(doc.project.muted);
+        assert!(doc.project.look.frame.background.image_name.is_none());
+        std::fs::remove_file(fixture.root.join("session.json")).unwrap();
+        assert!(!fixture.open().project.muted, "generic folder");
+    }
+
+    #[test]
     fn a_gesture_is_one_undo_step() {
         let fixture = Fixture::new(4);
         let mut d = fixture.open();
@@ -761,7 +981,7 @@ mod tests {
         std::fs::write(&sidecar, json.to_string()).unwrap();
         let mut d = fixture.open();
         let look = &d.project.look;
-        assert!(look.frame.enabled && !look.camera.mirror);
+        assert!(look.frame.enabled && look.camera.mirror);
         assert!(!look.camera.follows_recording);
         assert_eq!(
             (look.camera.position, look.camera.size),

@@ -60,14 +60,14 @@ pub(crate) fn strip_button_with(
 }
 
 /// One choice of a segmented control.
-pub(crate) enum Segment<'a> {
+pub enum Segment<'a> {
     Text(&'a str),
     /// A sample drawn in a box of this size, and its name.
     Sample(Vec2, &'a str, &'a dyn Fn(&Painter, Rect, Color32)),
 }
 
 /// Lays out one row of controls from left to right.
-pub(crate) struct Row<'u> {
+pub struct Row<'u> {
     pub ui: &'u mut Ui,
     pub theme: Theme,
     pub x: f32,
@@ -137,6 +137,24 @@ impl<'u> Row<'u> {
         let fade = if enabled { 1.0 } else { 0.35 };
         self.label(name, 0.5 * fade);
         self.x += 4.0;
+        let changed = self.slider_track(name, value, (min, max), width, enabled);
+        self.x += 4.0;
+        let text = format(changed.unwrap_or(value));
+        let r = self.place(value_width.max(self.width(&text, &VALUE)), 20.0);
+        self.text(r, Align2::RIGHT_CENTER, &text, VALUE, faded(self.theme.icon, 0.7 * fade));
+        changed
+    }
+
+    /// Just the interactive track, for pickers with a fixed-width label column.
+    pub fn slider_track(
+        &mut self,
+        name: &str,
+        value: f64,
+        (min, max): (f64, f64),
+        width: f32,
+        enabled: bool,
+    ) -> Option<f64> {
+        let fade = if enabled { 1.0 } else { 0.35 };
         let r = self.place(width, 20.0);
         let response = self.interact(r, if enabled { Sense::click_and_drag() } else { Sense::hover() });
         let track = r.shrink2(vec2(6.0, 8.0));
@@ -167,19 +185,25 @@ impl<'u> Row<'u> {
         let grey = Color32::from_gray(if enabled { 248 } else { 140 });
         painter.circle(knob, 6.0, grey, Stroke::new(0.5_f32, Color32::from_black_alpha(48)));
         response.widget_info(|| egui::WidgetInfo::slider(enabled, shown, name));
-        self.x += 4.0;
-        let text = format(shown);
-        let r = self.place(value_width.max(self.width(&text, &VALUE)), 20.0);
-        self.text(r, Align2::RIGHT_CENTER, &text, VALUE, faded(self.theme.icon, 0.7 * fade));
         changed
     }
 
     /// A row of exclusive choices. Returns the one clicked. Choices from `enabled` on cannot be picked.
     pub fn segments(&mut self, items: &[Segment<'_>], selected: Option<usize>, enabled: usize) -> Option<usize> {
+        self.segments_with_min_width(items, selected, enabled, 0.)
+    }
+
+    pub fn segments_with_min_width(
+        &mut self,
+        items: &[Segment<'_>],
+        selected: Option<usize>,
+        enabled: usize,
+        min: f32,
+    ) -> Option<usize> {
         let widths: Vec<f32> = items
             .iter()
             .map(|item| match item {
-                Segment::Text(text) => self.width(text, &LABEL) + 16.0,
+                Segment::Text(text) => (self.width(text, &LABEL) + 16.0).max(min),
                 Segment::Sample(size, ..) => size.x + 8.0,
             })
             .collect();

@@ -11,6 +11,8 @@ struct Harness {
     size: egui::Vec2,
     time: f64,
     screen: snapshot::Screen,
+    command: Option<WindowCommand>,
+    viewport: Vec<egui::ViewportCommand>,
 }
 
 impl Harness {
@@ -26,13 +28,14 @@ impl Harness {
             size: vec2(1400.0, 900.0),
             time: 0.0,
             screen: Default::default(),
+            command: None,
+            viewport: vec![],
         };
         harness.wait("the first picture", |s| s.picture.is_some());
         harness
     }
 
     fn frame(&mut self, events: Vec<Input>) -> Vec<egui::ClippedPrimitive> {
-        self.time += 1.0 / 60.0;
         let modifiers = events
             .iter()
             .find_map(|e| {
@@ -43,6 +46,15 @@ impl Harness {
                 }
             })
             .unwrap_or_default();
+        self.frame_with_modifiers(events, modifiers)
+    }
+
+    fn frame_with_modifiers(
+        &mut self,
+        events: Vec<Input>,
+        modifiers: Modifiers,
+    ) -> Vec<egui::ClippedPrimitive> {
+        self.time += 1.0 / 60.0;
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
@@ -53,10 +65,17 @@ impl Harness {
         };
         let studio = &mut self.studio;
         let output = self.ctx.run(input, |ctx| {
-            egui::CentralPanel::default()
+            let command = egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| studio.show(ui));
+                .show(ctx, |ui| studio.show_window(ui))
+                .inner;
+            if command.is_some() {
+                self.command = command;
+            }
         });
+        if let Some(viewport) = output.viewport_output.get(&egui::ViewportId::ROOT) {
+            self.viewport.extend(viewport.commands.clone());
+        }
         self.screen.update(&output.textures_delta);
         self.ctx.tessellate(output.shapes, output.pixels_per_point)
     }
@@ -234,6 +253,284 @@ fn a_title_is_typed_and_placed_on_the_preview() {
     // Typing was one undo step and the move another.
     h.key(Key::Z, Modifiers::COMMAND);
     assert_eq!(h.project().texts[0].rect, before);
+}
+
+#[test]
+fn window_caption_dispatches_native_controls_and_leaves_editor_commands_clickable() {
+    let fixture = Fixture::new(2);
+    let mut h = Harness::new(&fixture);
+    h.click(pos2(1400. - 23., 26.));
+    assert_eq!(h.command.take(), Some(WindowCommand::Close));
+    h.click(pos2(1400. - 69., 26.));
+    h.click(pos2(1400. - 115., 26.));
+    assert!(
+        h.viewport
+            .iter()
+            .any(|v| matches!(v, egui::ViewportCommand::Maximized(true)))
+    );
+    assert!(
+        h.viewport
+            .iter()
+            .any(|v| matches!(v, egui::ViewportCommand::Minimized(true)))
+    );
+    h.drag(pos2(700., 25.), pos2(750., 70.));
+    assert!(
+        h.viewport
+            .iter()
+            .any(|v| matches!(v, egui::ViewportCommand::StartDrag))
+    );
+    h.click(pos2(1400. - 185., 26.));
+    assert!(h.studio.export_panel);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!h.studio.export_panel);
+    h.click(pos2(1400. - 268., 26.));
+    h.wait("copy from the title bar", |s| s.action.is_some());
+    assert!(matches!(
+        h.studio.take_action(),
+        Some(StudioAction::Copy(_))
+    ));
+}
+
+#[test]
+fn double_click_edits_a_title_in_place_and_commits_only_once() {
+    let fixture = Fixture::new(4);
+    let mut h = Harness::new(&fixture);
+    h.key(Key::T, Modifiers::NONE);
+    h.frame(vec![Input::Text("Original title".into())]);
+    let canvas = stage::fit(
+        Rect::from_min_max(
+            pos2(360.0, TOP_BAR + STAGE_BAR),
+            pos2(1400.0, 900.0 - 230.0 - TRANSPORT),
+        ),
+        &h.studio.stage.layout(&h.studio.doc),
+    );
+    let at = canvas.min + vec2(canvas.width() * 0.5, canvas.height() * 0.85);
+    h.click(at);
+    h.pointer(at, true);
+    h.pointer(at, false);
+    h.frame(vec![]);
+    let id = h.project().texts[0].id;
+    assert_eq!(h.studio.stage.editing(), Some(id));
+    assert_eq!(h.studio.shown.as_ref().unwrap().1.hidden_text, Some(id));
+    h.frame(vec![Input::Text("Discard me".into())]);
+    h.frame(vec![Input::Copy]);
+    assert!(!h.studio.is_busy());
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.studio.stage.editing().is_none());
+    assert_eq!(h.project().texts[0].text, "Original title");
+
+    h.studio.edit_text();
+    h.frame(vec![]);
+    h.frame(vec![Input::Text("First".into())]);
+    h.key(Key::Enter, Modifiers::SHIFT);
+    h.frame(vec![Input::Text("Second".into())]);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(h.project().texts[0].text, "First\nSecond");
+    assert!(h.studio.shown.as_ref().unwrap().1.hidden_text.is_none());
+    assert!(h.studio.save_at.is_some());
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(h.project().texts[0].text, "Original title");
+    h.studio.edit_text();
+    h.frame(vec![]);
+    h.frame(vec![Input::Text("Save on close".into())]);
+    drop(h);
+    assert_eq!(fixture.open().project.texts[0].text, "Save on close");
+}
+
+#[test]
+fn remapped_commands_and_timeline_zoom_work_from_the_keyboard() {
+    let fixture = Fixture::new(8);
+    let mut h = Harness::new(&fixture);
+    h.studio.set_command_keys(
+        vec![egui::KeyboardShortcut::new(Modifiers::ALT, Key::U)],
+        vec![egui::KeyboardShortcut::new(Modifiers::ALT, Key::R)],
+    );
+    h.key(Key::C, Modifiers::NONE);
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(h.project().cuts.len(), 1);
+    h.key(Key::U, Modifiers::ALT);
+    assert!(h.project().cuts.is_empty());
+    h.key(Key::R, Modifiers::ALT);
+    assert_eq!(h.project().cuts.len(), 1);
+    h.key(Key::U, Modifiers::ALT);
+    h.key(Key::Home, Modifiers::NONE);
+    h.key(Key::Plus, Modifiers::SHIFT);
+    h.click(h.on_timeline(4., 0.));
+    assert!((h.studio.time() - 2.5).abs() < 0.02);
+    h.key(Key::Minus, Modifiers::NONE);
+    h.click(h.on_timeline(4., 0.));
+    assert!((h.studio.time() - 4.).abs() < 0.02);
+    h.studio.add_blur(8.);
+    assert!((h.studio.time() - 5.3).abs() < 0.02);
+}
+
+#[test]
+fn direct_copy_and_upload_keep_temporary_renders_out_of_the_recordings_folder() {
+    let fixture = Fixture::new(2);
+    let mut h = Harness::new(&fixture);
+    let folder = fixture.root.join("Recordings");
+    std::fs::create_dir_all(&folder).unwrap();
+    h.studio.configure(&serde_json::json!({}), folder.clone());
+    assert!(
+        h.studio.default_destination().is_none(),
+        "without a folder Save opens Save As"
+    );
+    h.studio.configure(
+        &serde_json::json!({"recordingSaveDirectory": folder}),
+        folder.clone(),
+    );
+    let existing = folder.join(format!("{}.mp4", h.studio.title));
+    let expected = folder.join(format!("{} 2.mp4", h.studio.title));
+    std::fs::write(&existing, b"keep").unwrap();
+    h.key(Key::C, Modifiers::NONE);
+    h.frame(vec![Input::Copy]);
+    h.wait("temporary copy", |studio| studio.action.is_some());
+    let Some(StudioAction::Copy(copy)) = h.studio.take_action() else {
+        panic!("Copy should queue the rendered file")
+    };
+    let temporary = copy.path().to_owned();
+    assert!(temporary.is_file() && !temporary.starts_with(&folder));
+    assert!(h.studio.is_dirty() && h.studio.take_export().is_none());
+    assert!(!expected.exists());
+    drop(copy);
+    assert!(!temporary.exists());
+    h.studio.deliver(&h.ctx, StudioAction::Upload);
+    h.wait("temporary upload", |studio| studio.action.is_some());
+    let Some(StudioAction::Upload(upload)) = h.studio.take_action() else {
+        panic!("Upload should queue the rendered file")
+    };
+    let temporary = upload.path().to_owned();
+    assert!(temporary.is_file() && !expected.exists());
+    drop(upload);
+    assert!(!temporary.exists());
+    h.key(Key::S, Modifiers::COMMAND);
+    h.wait("saving to the recordings folder", |studio| {
+        studio.exported.is_some()
+    });
+    assert_eq!(h.studio.take_export(), Some(expected.clone()));
+    assert_eq!(std::fs::read(existing).unwrap(), b"keep");
+    h.key(Key::C, Modifiers::COMMAND);
+    assert!(!h.studio.is_busy(), "copy should reuse a saved render");
+    let Some(StudioAction::Copy(saved)) = h.studio.take_action() else {
+        panic!("saved file should be available")
+    };
+    assert_eq!(saved.path(), expected);
+    #[cfg(windows)]
+    assert!(std::fs::write(&expected, b"external replacement").is_err());
+    drop(saved);
+    assert!(expected.exists());
+    std::fs::write(&expected, b"other private content").unwrap();
+    assert!(h.studio.current_export().is_none());
+    h.studio.deliver(&h.ctx, StudioAction::Upload);
+    assert!(h.studio.take_action().is_none());
+    h.wait("rerender after external replacement", |s| {
+        s.action.is_some()
+    });
+    let Some(StudioAction::Upload(copy)) = h.studio.take_action() else {
+        panic!("expected re-render")
+    };
+    assert_ne!(copy.path(), expected);
+    assert!(Media::open(copy.path()).is_ok());
+    assert_eq!(std::fs::read(&expected).unwrap(), b"other private content");
+    h.key(Key::S, Modifiers::COMMAND);
+    h.wait("save after external replacement", |s| s.exported.is_some());
+    assert_ne!(h.studio.take_export().unwrap(), expected);
+}
+
+#[test]
+fn clipboard_shortcuts_override_copy_with_exact_modifiers_and_consume_duplicates_once() {
+    let fixture = Fixture::new(8);
+    let mut h = Harness::new(&fixture);
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let bind = |key| egui::KeyboardShortcut::new(Modifiers::COMMAND, key);
+    h.studio
+        .set_command_keys(vec![bind(Key::C), bind(Key::V)], vec![bind(Key::X)]);
+    h.key(Key::C, Modifiers::NONE);
+    h.key(Key::Z, Modifiers::NONE);
+    assert_eq!((h.project().cuts.len(), h.project().zooms.len()), (1, 1));
+    h.frame_with_modifiers(vec![Input::Copy], ctrl | Modifiers::SHIFT);
+    assert!(!h.studio.is_busy() && h.studio.take_action().is_none());
+    assert_eq!(h.project().zooms.len(), 1);
+    let duplicate = |key| Input::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: ctrl,
+    };
+    h.frame_with_modifiers(vec![Input::Copy, duplicate(Key::C)], ctrl);
+    assert_eq!((h.project().cuts.len(), h.project().zooms.len()), (1, 0));
+    assert!(!h.studio.is_busy() && h.studio.take_action().is_none());
+    h.frame_with_modifiers(vec![Input::Cut], ctrl);
+    assert_eq!(h.project().zooms.len(), 1);
+    h.frame_with_modifiers(vec![Input::Paste(String::new()), duplicate(Key::V)], ctrl);
+    assert_eq!((h.project().cuts.len(), h.project().zooms.len()), (1, 0));
+    h.frame_with_modifiers(vec![Input::Copy], ctrl);
+    assert!(h.project().cuts.is_empty());
+    assert!(!h.studio.is_busy() && h.studio.take_action().is_none());
+}
+
+#[test]
+fn a_pending_native_picker_blocks_edits_and_a_stale_or_misnamed_export() {
+    let fixture = Fixture::new(3);
+    let mut h = Harness::new(&fixture);
+    h.studio.dialog = Some(Picker {
+        kind: Dialog::Export,
+        settings: h.studio.settings,
+        project: h.studio.doc.project.clone(),
+    });
+    assert!(h.studio.is_busy());
+    h.key(Key::C, Modifiers::NONE);
+    h.key(Key::E, Modifiers::COMMAND);
+    h.click(pos2(1400. - 185., 26.));
+    assert!(!h.studio.export_panel && h.project().cuts.is_empty());
+    assert!(h.studio.export.is_none());
+    std::fs::create_dir_all(&fixture.root).unwrap();
+    let chosen = fixture.root.join("chosen.mp4");
+    h.studio.settings.format = Format::Gif;
+    h.studio
+        .post(&h.ctx)
+        .send(Event::Picked(Dialog::Export, Some(chosen.clone())));
+    h.frame(vec![]);
+    assert!(!h.studio.is_busy() && !chosen.exists());
+    assert!(h.studio.status.as_ref().unwrap().error);
+    h.studio.picked(&h.ctx, Dialog::Export, chosen.clone());
+    h.wait("bad output extension", |s| s.export.is_none());
+    assert!(h.studio.status.as_ref().unwrap().error);
+    assert!(!chosen.exists());
+}
+
+#[test]
+fn late_speech_results_preserve_edits_and_subtitles_are_published_by_a_worker() {
+    let fixture = Fixture::new(3);
+    let mut h = Harness::new(&fixture);
+    h.studio.doc.add_caption(0.).unwrap();
+    let original = h.project().captions.clone();
+    h.studio.transcribing = Some(Task {
+        id: 31,
+        original: original.clone(),
+        cancel: Default::default(),
+    });
+    h.studio.doc.project.captions[0].text = "A manual edit".to_owned();
+    h.studio
+        .post(&h.ctx)
+        .send(Event::Captions(31, Ok(original)));
+    h.frame(vec![]);
+    assert_eq!(h.project().captions[0].text, "A manual edit");
+    assert!(!h.studio.is_busy());
+    assert!(h.studio.status.as_ref().unwrap().error);
+    std::fs::create_dir_all(&fixture.root).unwrap();
+    let path = fixture.root.join("export.SRT");
+    std::fs::write(&path, b"old").unwrap();
+    h.studio
+        .picked(&h.ctx, Dialog::ExportSubtitles, path.clone());
+    assert!(h.studio.is_busy());
+    h.wait("subtitles", |s| !s.saving_subtitles);
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("A manual edit")
+    );
 }
 
 #[test]
@@ -520,8 +817,11 @@ fn studio_localizes_controls_and_preserves_user_content() {
                                 Rect::from_min_max(pos2(0., 740.), pos2(1200., 1040.)),
                                 None,
                             );
-                            studio
-                                .show_top_bar(ui, Rect::from_min_max(Pos2::ZERO, pos2(1200., 52.)));
+                            studio.show_top_bar(
+                                ui,
+                                Rect::from_min_max(Pos2::ZERO, pos2(1200., 52.)),
+                                true,
+                            );
                         });
                 },
             )
@@ -616,10 +916,10 @@ fn snapshots() {
             .finish(&crate::media::testing::NEVER)
             .unwrap();
     };
-    make("testsrc2=s=1556x942:r=30", "16.4", &video);
+    make("testsrc2=s=1556x942:r=30", "16.43", &video);
     make(
         "mandelbrot=s=320x240:r=30",
-        "16.4",
+        "16.43",
         &video.with_extension("camera.mp4"),
     );
     let cursor: Vec<_> = (0..160)
@@ -638,7 +938,10 @@ fn snapshots() {
 
     let mut h = Harness::open(video, &folder.join("projects"));
     h.size = vec2(1680.0, 1080.0);
-    h.studio.doc.project.look.frame.background.gradient_id = "mesh-8".into();
+    // Exercise the very same nine segments used by the original Windows
+    // RenderStudio fixture. The source picture and camera remain synthetic.
+    h.studio.doc.project =
+        Project::decode(include_bytes!("../../tests/fixtures/wpf-v1.project.json")).unwrap();
     h.wait("everything to load", |s| {
         s.track.is_some()
             && s.families.len() > 1
@@ -651,20 +954,14 @@ fn snapshots() {
             h.frame(vec![]);
             std::thread::sleep(Duration::from_millis(5));
         }
+        // A software decode can take longer than the UI animation on a busy
+        // machine. Wait for this edit's frame before painting its handles.
+        h.studio.player.as_ref().unwrap().wait_for_picture();
         let shapes = h.frame(vec![]);
         h.screen
             .paint(&shapes, h.size)
             .save(&to.join(format!("{name}.png")));
     };
-    let doc = &mut h.studio.doc;
-    doc.add_cut(3.4).unwrap();
-    doc.add_zoom(11.0).unwrap();
-    doc.add_speed(7.5).unwrap();
-    doc.add_freeze(14.5);
-    doc.add_censor(11.1);
-    doc.add_text(5.6);
-    doc.add_caption(1.6).unwrap();
-    doc.selection = None;
     h.studio.seek(1.96);
     shoot(&mut h, "background");
     for (section, _, name) in &Section::ALL[1..] {
@@ -675,10 +972,25 @@ fn snapshots() {
     h.studio.doc.selection = Some(Selection::Text(h.project().texts[0].id));
     shoot(&mut h, "text");
     h.studio.seek(12.0);
-    h.studio.doc.selection = Some(Selection::Zoom(h.project().zooms[0].id));
+    h.studio.doc.selection = Some(Selection::Zoom(h.project().zooms[1].id));
     shoot(&mut h, "zoom-item");
     h.studio.doc.selection = Some(Selection::Censor(h.project().censors[0].id));
     shoot(&mut h, "blur");
+    for (selected, label) in [
+        (Selection::Cut(h.project().cuts[0].id), "selected-cut"),
+        (Selection::Speed(h.project().speeds[0].id), "selected-speed"),
+        (
+            Selection::Freeze(h.project().freezes[0].id),
+            "selected-freeze",
+        ),
+        (
+            Selection::Caption(h.project().captions[0].id),
+            "selected-caption",
+        ),
+    ] {
+        h.studio.doc.selection = Some(selected);
+        shoot(&mut h, label);
+    }
     h.studio.doc.selection = None;
     shoot(&mut h, "zoomed");
     h.studio.export_panel = true;
@@ -687,6 +999,7 @@ fn snapshots() {
     shoot(&mut h, "export");
     h.studio.export_panel = false;
     h.studio.stage.cropping = true;
+    shoot(&mut h, "crop");
     h.size = vec2(980.0, 640.0);
     shoot(&mut h, "crop-small");
     drop(h);

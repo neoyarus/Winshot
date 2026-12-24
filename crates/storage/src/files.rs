@@ -97,7 +97,8 @@ pub(crate) fn check_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn create_subdirs(root: &Path, relative: &Path) -> Result<()> {
+/// Create only ordinary template subdirectories below an existing save root.
+pub fn create_subdirs(root: &Path, relative: &Path) -> Result<()> {
     ensure!(root.is_dir(), "The save folder does not exist.");
     let mut path = root.to_owned();
     for component in relative.components() {

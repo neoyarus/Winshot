@@ -6,9 +6,9 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageDecoder, RgbaImage};
 use std::ffi::OsString;
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::null_mut;
@@ -28,6 +28,7 @@ const MAX_PIXELS: u64 = 128 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LINK_BYTES: usize = 64 * 1024;
 const MAX_GIF_BYTES: u64 = 32_000_000;
+const MAX_MEDIA_BYTES: u64 = 150_000_000;
 /// Encoded formats in order of preference.
 #[rustfmt::skip]
 const IMAGE_FORMATS: [&str; 9] = [
@@ -48,40 +49,91 @@ pub fn copy_image(image: &RgbaImage, options: &Export, configured: bool) -> Resu
     let mut data = Vec::with_capacity(formats.len());
     for (name, bytes) in formats {
         let format = if name == "DIBV5" {
-            u32::from(CF_DIBV5)
+            Ok(u32::from(CF_DIBV5))
         } else {
-            register(name)?
+            register(name)
         };
-        data.push((format, bytes));
+        if let Ok(format) = format {
+            data.push((format, bytes));
+        }
     }
-    publish(data, || {
+    publish(data, None, || {
         COPIES.load(Ordering::Acquire) == ticket
             && unsafe { GetClipboardSequenceNumber() } == sequence
     })
 }
 
 pub fn copy_text(text: &str) -> Result<()> {
-    publish(vec![(u32::from(CF_UNICODETEXT), text_bytes(text))], || true)
+    publish(
+        vec![(u32::from(CF_UNICODETEXT), text_bytes(text))],
+        None,
+        || true,
+    )
 }
 
-/// Copy a file as Explorer does. A small GIF also carries its own bytes, so it
-/// can be pasted into programs that accept only animated image data.
+/// Studio also offers a MIME payload to clients that cannot paste a file drop.
+fn media_formats(path: &Path, size: u64) -> &'static [&'static str] {
+    if size == 0 || size > MAX_MEDIA_BYTES {
+        return &[];
+    }
+    let Some(extension) = path.extension() else {
+        return &[];
+    };
+    if extension.eq_ignore_ascii_case("gif") {
+        if size <= MAX_GIF_BYTES {
+            &["image/gif", "GIF"]
+        } else {
+            &["image/gif"]
+        }
+    } else if extension.eq_ignore_ascii_case("mp4") {
+        &["video/mp4"]
+    } else {
+        &[]
+    }
+}
+
 pub fn copy_file(path: &Path) -> Result<()> {
     let path = shell_path(path)?;
     let size = std::fs::metadata(&path)
         .with_context(|| format!("Could not open {}", path.display()))?
         .len();
     let mut data = vec![(u32::from(CF_HDROP), drop_files(&path))];
-    let gif = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-    if gif
-        && size <= MAX_GIF_BYTES
-        && let Ok(bytes) = std::fs::read(&path)
+    let formats = media_formats(&path, size);
+    if !formats.is_empty()
+        && let Ok(file) = std::fs::File::open(&path)
     {
-        data.push((register("GIF")?, bytes));
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(size as usize + 1);
+        if file.take(size + 1).read_to_end(&mut bytes).is_ok() && bytes.len() as u64 == size {
+            if let Some(extra) = formats.get(1)
+                && let Ok(id) = register(extra)
+            {
+                data.push((id, bytes.clone()));
+            }
+            if let Ok(id) = register(formats[0]) {
+                data.push((id, bytes));
+            }
+        }
     }
-    publish(data, || true)
+    publish(data, Some(u32::from(CF_HDROP)), || true)
+}
+
+#[test]
+fn exported_media_also_offers_bytes_up_to_studios_limit() {
+    assert_eq!(
+        media_formats(Path::new("copy.MP4"), 150_000_000),
+        ["video/mp4"]
+    );
+    assert_eq!(
+        media_formats(Path::new("copy.GIF"), 250),
+        ["image/gif", "GIF"]
+    );
+    assert_eq!(
+        media_formats(Path::new("copy.gif"), 80_000_000),
+        ["image/gif"]
+    );
+    assert!(media_formats(Path::new("copy.gif"), 150_000_001).is_empty());
+    assert!(media_formats(Path::new("copy.png"), 90).is_empty());
 }
 
 fn text_bytes(text: &str) -> Vec<u8> {
@@ -137,29 +189,55 @@ fn register(name: &str) -> Result<u32> {
     Ok(id)
 }
 
-/// Replace the clipboard in one step. Allocate everything first so that running
-/// out of memory cannot cost the user what they had copied.
-fn publish(formats: Vec<(u32, Vec<u8>)>, current: impl Fn() -> bool) -> Result<()> {
-    let mut blocks = Vec::with_capacity(formats.len());
-    for (format, bytes) in formats {
-        blocks.push((format, Global::new(&bytes)?));
+/// One unsupported representation must not prevent the others from reaching
+/// applications. File copies always require CF_HDROP, even with MIME extras.
+fn representations<T, U>(
+    formats: Vec<(u32, T)>,
+    required: Option<u32>,
+    mut apply: impl FnMut(u32, T) -> Result<U>,
+) -> Result<Vec<(u32, U)>> {
+    let mut ready = Vec::with_capacity(formats.len());
+    let mut failure = None;
+    for (format, data) in formats {
+        match apply(format, data) {
+            Ok(result) => ready.push((format, result)),
+            Err(error) if required == Some(format) => return Err(error),
+            Err(error) => failure = Some(error),
+        }
     }
+    if ready.is_empty() || required.is_some_and(|id| !ready.iter().any(|(format, _)| *format == id))
+    {
+        return Err(failure.unwrap_or_else(|| anyhow::anyhow!("No clipboard format was available")));
+    }
+    Ok(ready)
+}
+
+/// Allocate before replacing anything. Opening the clipboard may involve a
+/// retry, so check the generation again under the lock, before EmptyClipboard.
+fn publish(
+    formats: Vec<(u32, Vec<u8>)>,
+    required: Option<u32>,
+    current: impl Fn() -> bool,
+) -> Result<()> {
+    let blocks = representations(formats, required, |_, bytes| Global::new(&bytes))?;
     let owner = Owner::new()?;
     let _open = Open::new(owner.0)?;
-    if !current() {
-        return Ok(());
-    }
+    ensure!(
+        current(),
+        "The clipboard changed while the image was being copied. Please try again."
+    );
     unsafe {
         if EmptyClipboard() == 0 {
             return Err(std::io::Error::last_os_error()).context("Could not clear the clipboard");
         }
-        for (format, block) in blocks {
+        representations(blocks, required, |format, block| {
             if SetClipboardData(format, block.0).is_null() {
                 return Err(std::io::Error::last_os_error())
                     .context("Could not write to the clipboard");
             }
             std::mem::forget(block); // Windows owns it now.
-        }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -228,16 +306,22 @@ struct Open;
 impl Open {
     /// Clipboard managers and remote sessions hold the clipboard for moments.
     fn new(owner: HWND) -> Result<Self> {
-        for attempt in 1..=6 {
-            if unsafe { OpenClipboard(owner) } != 0 {
-                return Ok(Self);
-            }
-            if attempt < 6 {
-                std::thread::sleep(Duration::from_millis(20 * attempt));
-            }
-        }
-        bail!("Another program is using the clipboard")
+        retry_open(|| unsafe { OpenClipboard(owner) != 0 }, std::thread::sleep)?;
+        Ok(Self)
     }
+}
+
+fn retry_open(mut try_open: impl FnMut() -> bool, mut wait: impl FnMut(Duration)) -> Result<()> {
+    // Keep the short WPF retries, with two extra chances for a busy manager.
+    for attempt in 1..=8 {
+        if try_open() {
+            return Ok(());
+        }
+        if attempt < 8 {
+            wait(Duration::from_millis(20 * attempt));
+        }
+    }
+    bail!("Another program is using the clipboard")
 }
 
 impl Drop for Open {
@@ -252,6 +336,11 @@ impl Drop for Open {
 /// Read an image, or the first copied file if it is one. With `allow_text`,
 /// fall back to a picture of the copied text and its formatting.
 pub fn image(allow_text: bool) -> Result<RgbaImage> {
+    image_with_scale(allow_text).map(|(image, _)| image)
+}
+
+/// Preserve the physical size of clipboard content when pinning or editing.
+pub fn image_with_scale(allow_text: bool) -> Result<(RgbaImage, f32)> {
     if let Some(image) = copied_image()? {
         return Ok(image);
     }
@@ -264,7 +353,7 @@ pub fn image(allow_text: bool) -> Result<RgbaImage> {
     bail!(tr("No Image on Clipboard"))
 }
 
-fn copied_image() -> Result<Option<RgbaImage>> {
+fn copied_image() -> Result<Option<(RgbaImage, f32)>> {
     for name in IMAGE_FORMATS {
         if let Some(bytes) = read(register(name)?, MAX_IMAGE_BYTES)?
             && let Some(image) = decode(&bytes)
@@ -277,7 +366,7 @@ fn copied_image() -> Result<Option<RgbaImage>> {
         if let Some(bytes) = read(format.into(), MAX_PIXELS as usize * 4 + 4096)?
             && let Some(image) = decode_dib(&bytes)
         {
-            return Ok(Some(image));
+            return Ok(Some((image, dib_scale(&bytes))));
         }
     }
     if let Some(bytes) = read(CF_TIFF.into(), MAX_IMAGE_BYTES)?
@@ -299,26 +388,34 @@ fn copied_image() -> Result<Option<RgbaImage>> {
     Ok(None)
 }
 
-fn copied_text() -> Result<Option<RgbaImage>> {
+fn copied_text() -> Result<Option<(RgbaImage, f32)>> {
     let limits = text::Limits::primary_screen();
     if let Some(bytes) = read(register("Rich Text Format")?, MAX_TEXT_BYTES)?
         && let Ok(Some(image)) = text::render_rtf(&bytes, limits)
     {
-        return Ok(Some(image));
+        return Ok(Some((image, limits.scale)));
     }
     if let Some(bytes) = read(register("HTML Format")?, MAX_TEXT_BYTES)?
         && let Ok(Some(image)) = text::render_html(&bytes, limits)
     {
-        return Ok(Some(image));
+        return Ok(Some((image, limits.scale)));
     }
-    match read(CF_UNICODETEXT.into(), MAX_IMAGE_BYTES)? {
-        Some(bytes) => text::render_plain(&wide_text(&bytes), limits),
+    // Even a supplementary character needs at most two UTF-16 units. The
+    // renderer shows 20,000 characters and an ellipsis for longer text.
+    match read_block(CF_UNICODETEXT.into(), (text::MAX_CHARACTERS + 1) * 4, true)? {
+        Some(bytes) => {
+            Ok(text::render_plain(&wide_text(&bytes), limits)?.map(|image| (image, limits.scale)))
+        }
         None => Ok(None),
     }
 }
 
 /// Copy one format out. Decoding happens after the clipboard is closed again.
 fn read(format: u32, limit: usize) -> Result<Option<Vec<u8>>> {
+    read_block(format, limit, false)
+}
+
+fn read_block(format: u32, limit: usize, prefix_only: bool) -> Result<Option<Vec<u8>>> {
     unsafe {
         if IsClipboardFormatAvailable(format) == 0 {
             return Ok(None);
@@ -329,14 +426,14 @@ fn read(format: u32, limit: usize) -> Result<Option<Vec<u8>>> {
             return Ok(None);
         }
         let size = GlobalSize(block);
-        if size == 0 || size > limit {
+        if size == 0 || (!prefix_only && size > limit) {
             return Ok(None);
         }
         let source = GlobalLock(block);
         if source.is_null() {
             return Ok(None);
         }
-        let bytes = std::slice::from_raw_parts(source.cast::<u8>(), size).to_vec();
+        let bytes = std::slice::from_raw_parts(source.cast::<u8>(), size.min(limit)).to_vec();
         GlobalUnlock(block);
         Ok(Some(bytes))
     }
@@ -385,9 +482,9 @@ fn linked_file(data: &[u8], wide: bool) -> Option<PathBuf> {
         .flatten()
 }
 
-fn from_file(path: &Path) -> Option<RgbaImage> {
+fn from_file(path: &Path) -> Option<(RgbaImage, f32)> {
     path.is_file()
-        .then(|| winshot_storage::load_image(path).ok())
+        .then(|| winshot_storage::load_image_with_scale(path).ok())
         .flatten()
 }
 
@@ -395,19 +492,21 @@ fn fits(width: u32, height: u32) -> bool {
     (1..=MAX_PIXELS).contains(&(u64::from(width) * u64::from(height)))
 }
 
-fn decode(bytes: &[u8]) -> Option<RgbaImage> {
-    if bytes.get(4..8) == Some(b"ftyp") {
-        // HEIF needs a Windows codec, which storage reads from a file.
-        let mut file = tempfile::NamedTempFile::new().ok()?;
-        file.write_all(bytes).ok()?;
-        return winshot_storage::load_image(file.into_temp_path()).ok();
+fn decode(bytes: &[u8]) -> Option<(RgbaImage, f32)> {
+    winshot_storage::decode_image_with_scale(bytes).ok()
+}
+
+fn dib_scale(data: &[u8]) -> f32 {
+    if data.len() < 32 || u32::from_le_bytes(data[0..4].try_into().unwrap()) < 40 {
+        return 1.;
     }
-    let decoder = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_decoder()
-        .ok()?;
-    finish_decoding(decoder)
+    let density = u32::from_le_bytes(data[24..28].try_into().unwrap());
+    let scale = density as f32 * 0.0254 / 96.;
+    if (0.25..=8.).contains(&scale) {
+        (scale * 1000.).round() / 1000.
+    } else {
+        1.
+    }
 }
 
 fn finish_decoding(mut decoder: impl ImageDecoder) -> Option<RgbaImage> {
@@ -474,9 +573,10 @@ fn decode_dib32(data: &[u8]) -> Option<RgbaImage> {
             pixels.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
         }
     }
-    // Programs often leave the fourth byte unset, even when they declare alpha.
+    // Respect an explicit alpha mask even if the entire image is transparent.
+    // Revealing previously invisible RGB in that case changes the capture.
     let alpha = header >= 56 && field(52)? == 0xff00_0000;
-    if !alpha || pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+    if !alpha {
         pixels
             .as_chunks_mut::<4>()
             .0
@@ -510,7 +610,7 @@ mod text {
     };
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
-    const MAX_CHARACTERS: usize = 20_000;
+    pub(super) const MAX_CHARACTERS: usize = 20_000;
     const MAX_NODES: usize = 20_000;
     const MAX_DEPTH: usize = 64;
     /// Tables are measured before they are placed, so nesting multiplies work.
@@ -531,7 +631,7 @@ mod text {
     pub struct Limits {
         width: f32,
         height: f32,
-        scale: f32,
+        pub(super) scale: f32,
     }
 
     impl Limits {
@@ -3016,6 +3116,69 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_contention_retries_then_reports_a_busy_program() {
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        retry_open(
+            || {
+                attempts += 1;
+                attempts == 7
+            },
+            |delay| waits.push(delay.as_millis()),
+        )
+        .unwrap();
+        assert_eq!(waits, [20, 40, 60, 80, 100, 120]);
+        let mut waited = Duration::ZERO;
+        assert!(retry_open(|| false, |delay| waited += delay).is_err());
+        assert_eq!(waited, Duration::from_millis(560));
+        retry_open(|| true, |_| panic!("No delay when available")).unwrap();
+    }
+
+    #[test]
+    fn optional_format_failure_does_not_block_png_dib_or_file_drop() {
+        let dib = u32::from(CF_DIBV5);
+        let file = u32::from(CF_HDROP);
+        let reject = |format, data| {
+            ensure!(format != 1234, "Synthetic clipboard rejection");
+            Ok(data)
+        };
+        let images = vec![(1234, "JPEG"), (1235, "PNG"), (dib, "DIBV5")];
+        let kept = representations(images, None, reject).unwrap();
+        assert_eq!(kept, [(1235, "PNG"), (dib, "DIBV5")]);
+        let media = vec![(file, "file"), (1234, "video/mp4")];
+        assert_eq!(
+            representations(media.clone(), Some(file), reject).unwrap(),
+            [(file, "file")]
+        );
+        assert!(
+            representations(media, Some(file), |id, data| {
+                ensure!(id != file, "File drop rejected");
+                Ok(data)
+            })
+            .is_err()
+        );
+        assert!(representations(vec![(1234, "unsupported")], None, reject).is_err());
+    }
+
+    #[test]
+    fn clipboard_image_densities_match_at_non_integral_scale() {
+        let options = Export {
+            source_scale: 1.25,
+            ..Default::default()
+        };
+        let pixels = RgbaImage::new(11, 8);
+        for (name, data) in winshot_storage::clipboard_formats(&pixels, &options, false).unwrap() {
+            let scale = if name == "DIBV5" {
+                dib_scale(&data)
+            } else {
+                decode(&data).unwrap().1
+            };
+            assert_eq!(scale, 1.25);
+        }
+        assert_eq!(dib_scale(&[]), 1.);
+    }
+
+    #[test]
     fn stored_formats_round_trip() {
         let image = RgbaImage::from_fn(3, 2, |x, y| {
             image::Rgba([x as u8 * 40, y as u8 * 90, 7, 100 + x as u8])
@@ -3025,7 +3188,7 @@ mod tests {
         for (name, bytes) in formats {
             let decoded = match name {
                 "DIBV5" => decode_dib(&bytes),
-                _ => decode(&bytes),
+                _ => decode(&bytes).map(|(image, _)| image),
             };
             assert_eq!(decoded.unwrap(), image, "{name}");
         }
@@ -3047,11 +3210,11 @@ mod tests {
             read(dib(40, 2, 0, 0, &pixels)),
             [4, 5, 6, 255, 1, 2, 3, 255]
         );
-        // Declared but never written alpha.
+        // A fully transparent DIB with an explicit mask stays transparent.
         let empty = [3, 2, 1, 0, 6, 5, 4, 0];
         assert_eq!(
             read(dib(124, -2, 3, 0xff00_0000, &empty)),
-            [1, 2, 3, 255, 4, 5, 6, 255]
+            [1, 2, 3, 0, 4, 5, 6, 0]
         );
     }
 

@@ -18,6 +18,7 @@ pub(super) struct Document {
     history: Undoer<Revision>,
     pub selection: Range<usize>,
     pub focus: bool,
+    pub fonts_dirty: bool,
     pub counts: [usize; 2],
     pub find: Find,
 }
@@ -53,6 +54,7 @@ impl Document {
     }
 
     pub fn changed(&mut self) {
+        self.fonts_dirty = true;
         self.counts = [
             self.text().graphemes(true).count(),
             self.text().split_whitespace().count(),
@@ -72,7 +74,9 @@ impl Document {
         self.history.feed_state(0., &self.current);
         self.history.add_undo(&self.current);
         self.changed();
-        self.select(0..self.text().chars().count());
+        // Only a newly opened result starts with all text selected. Typing
+        // after Translate or Show Original must not replace the entire result.
+        self.select(0..0);
     }
 
     pub fn undo(&mut self, redo: bool) -> bool {

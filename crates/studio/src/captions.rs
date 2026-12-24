@@ -63,16 +63,20 @@ pub fn to_srt(captions: &[Caption], map: &TimeMap) -> String {
     let mut ordered: Vec<_> = captions.iter().collect();
     ordered.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
     let mut out = String::new();
-    let mut number = 0;
-    for caption in ordered {
+    for (index, caption) in ordered.into_iter().enumerate() {
         let (start, end) = (map.output(caption.start_time), map.output(caption.end_time));
-        if end - start > 0.001 {
-            number += 1;
+        if end > start {
+            // Keep the source cue number and text, even if intervening
+            // material was removed. This matches CaptionTimeline.Srt.
+            let number = index + 1;
+            if !out.is_empty() {
+                out.push('\n');
+            }
             out += &format!(
-                "{number}\n{} --> {}\n{}\n\n",
+                "{number}\n{} --> {}\n{}\n",
                 stamp(start),
                 stamp(end),
-                caption.text.trim()
+                caption.text
             );
         }
     }
@@ -129,9 +133,31 @@ pub fn transcribe(
     track: &crate::audio::Track,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<Vec<Word>> {
+    transcribe_chunks(track, cancel, |wave| sapi::recognize(wave, cancel))
+}
+
+#[cfg(windows)]
+fn transcribe_chunks(
+    track: &crate::audio::Track,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut recognize: impl FnMut(&std::path::Path) -> anyhow::Result<Vec<Word>>,
+) -> anyhow::Result<Vec<Word>> {
+    use crate::audio::RATE;
+    const CHUNK: usize = 50 * RATE;
     let wave = crate::media::Temp::new("speech.wav")?;
-    track.write_speech(&wave.0)?;
-    sapi::recognize(&wave.0, cancel)
+    let mut words = vec![];
+    for start in (0..track.len().saturating_sub(RATE / 20)).step_by(CHUNK) {
+        crate::media::check(cancel)?;
+        track.write_speech(&wave.0, start, CHUNK, cancel)?;
+        let offset = start as f64 / RATE as f64;
+        words.extend(recognize(&wave.0)?.into_iter().map(|word| Word {
+            start: word.start + offset,
+            end: word.end + offset,
+            ..word
+        }));
+    }
+    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    Ok(words)
 }
 
 #[cfg(not(windows))]
@@ -329,6 +355,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn transcription_limits_waves_to_fifty_seconds_and_keeps_absolute_times() {
+        use std::sync::atomic::AtomicBool;
+        let track = crate::audio::Track::silent_fixture(51);
+        let mut lengths = vec![];
+        let words = transcribe_chunks(&track, &AtomicBool::new(false), |path| {
+            lengths.push(std::fs::metadata(path)?.len());
+            Ok(vec![Word {
+                text: "marker".into(),
+                start: 0.25,
+                end: 0.5,
+            }])
+        })
+        .unwrap();
+        assert_eq!(lengths, [44 + 50 * 32_000, 44 + 32_000]);
+        assert_eq!((words[1].start, words[1].end), (50.25, 50.5));
+        assert!(transcribe_chunks(&track, &AtomicBool::new(true), |_| unreachable!()).is_err());
+    }
+
+    #[test]
     fn subtitles_follow_cuts_and_can_be_read_back() {
         let caption = |start_time, end_time, text: &str| Caption {
             start_time,
@@ -350,7 +396,7 @@ mod tests {
         let srt = to_srt(&captions, &TimeMap::new(&project));
         assert_eq!(
             srt,
-            "1\n00:00:01,000 --> 00:00:02,000\nFirst\n\n2\n00:00:04,000 --> 00:00:05,750\nSecond\nline\n\n"
+            "1\n00:00:01,000 --> 00:00:02,000\nFirst\n\n3\n00:00:04,000 --> 00:00:05,750\nSecond\nline\n"
         );
         let read = from_srt(&format!("\u{feff}{}", srt.replace('\n', "\r\n")));
         assert_eq!(read.len(), 2);

@@ -59,10 +59,46 @@ fn modifiers() -> u32 {
     result
 }
 
+fn register(index: usize) -> bool {
+    let (key, mods, _) = KEYS[index];
+    // A null HWND routes WM_HOTKEY to this capture thread's message queue.
+    unsafe {
+        RegisterHotKey(
+            null_mut(),
+            index as i32 + 1,
+            mods | MOD_NOREPEAT,
+            key as u32,
+        ) != 0
+    }
+}
+
+fn document_focused(target: HWND) -> bool {
+    let active = unsafe { GetForegroundWindow() };
+    if active.is_null() {
+        return false;
+    }
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(active, &mut pid);
+    }
+    active == target || pid == std::process::id()
+}
+
+// Speed four sends four (or three on a retry) double notches. Applications
+// that accelerate consecutive events distinguish those from eight singles.
+fn wheel_burst(ticks: u8) -> (i8, u8) {
+    if matches!(ticks, 6 | 8) {
+        (2, ticks / 2)
+    } else {
+        (1, ticks)
+    }
+}
+
 pub(super) struct Desktop {
     region: Region,
     commands: Receiver<Command>,
     registered: [bool; 3],
+    document_shortcuts: bool,
     held: [bool; 3],
     target: HWND,
     helper: Option<winshot_elevated::ScrollGuard>,
@@ -73,25 +109,18 @@ pub(super) struct Desktop {
 impl Desktop {
     pub(super) fn new(region: Region, commands: Receiver<Command>) -> Self {
         let held = KEYS.map(|(key, _, _)| down(key));
-        let registered = std::array::from_fn(|index| {
-            let (key, mods, _) = KEYS[index];
-            // A null HWND routes WM_HOTKEY to *this thread's* queue.
-            unsafe {
-                RegisterHotKey(
-                    null_mut(),
-                    index as i32 + 1,
-                    mods | MOD_NOREPEAT,
-                    key as u32,
-                ) != 0
-            }
-        });
         platform::desktop_sync();
-        Self {
+        let target = window_at(region.center());
+        if !target.is_null() {
+            platform::focus(target);
+        }
+        let mut this = Self {
             region,
             commands,
-            registered,
+            registered: [register(0), false, false],
+            document_shortcuts: false,
             held,
-            target: null_mut(),
+            target,
             helper: winshot_elevated::ScrollGuard::begin([
                 region.x,
                 region.y,
@@ -100,6 +129,29 @@ impl Desktop {
             ]),
             via_helper: false,
             initial_axis: Axis::Vertical,
+        };
+        this.update_shortcuts();
+        this
+    }
+
+    // The HUD doesn't take focus from the document. Keep Enter and Ctrl+C
+    // available there, but release them if the user switches to another app.
+    fn update_shortcuts(&mut self) {
+        let enabled = document_focused(self.target);
+        if enabled == self.document_shortcuts {
+            return;
+        }
+        self.document_shortcuts = enabled;
+        for (index, &(key, _, _)) in KEYS.iter().enumerate().skip(1) {
+            if enabled {
+                self.held[index] = down(key);
+                self.registered[index] = register(index);
+            } else if self.registered[index] {
+                unsafe {
+                    UnregisterHotKey(null_mut(), index as i32 + 1);
+                }
+                self.registered[index] = false;
+            }
         }
     }
 
@@ -111,10 +163,12 @@ impl Desktop {
         {
             return Some(Command::Cancel);
         }
+        self.update_shortcuts();
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0 } {
             if msg.message == WM_HOTKEY
-                && let Some((_, _, command)) = KEYS.get(msg.wParam.wrapping_sub(1))
+                && let Some((key, _, command)) = KEYS.get(msg.wParam.wrapping_sub(1))
+                && (*key == VK_ESCAPE || self.document_shortcuts)
             {
                 return Some(*command);
             }
@@ -122,7 +176,7 @@ impl Desktop {
         // Registrations can be unavailable, for example when another tool
         // owns a shortcut. Fall back to edges of just these keys.
         for (index, &(key, mods, command)) in KEYS.iter().enumerate() {
-            if self.registered[index] && key != VK_ESCAPE {
+            if key != VK_ESCAPE && (!self.document_shortcuts || self.registered[index]) {
                 continue;
             }
             let was_down = std::mem::replace(&mut self.held[index], down(key));
@@ -133,17 +187,24 @@ impl Desktop {
         None
     }
 
-    fn right(&self) -> bool {
+    fn wheel(&self, axis: Axis, notches: i8) -> bool {
+        if axis == Axis::Vertical && notches == 1 {
+            return desktop::scroll_down_if_inside(self.region);
+        }
         let (x, y) = desktop::cursor();
         if !self.region.contains(x, y) {
             return false;
         }
+        let (flags, delta) = match axis {
+            Axis::Horizontal => (MOUSEEVENTF_HWHEEL, 120),
+            Axis::Vertical => (MOUSEEVENTF_WHEEL, -120),
+        };
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    mouseData: 120,
-                    dwFlags: MOUSEEVENTF_HWHEEL,
+                    mouseData: (delta * i32::from(notches)) as u32,
+                    dwFlags: flags,
                     ..Default::default()
                 },
             },
@@ -205,7 +266,10 @@ impl Source for Desktop {
 
     fn center_cursor(&mut self) -> bool {
         let (x, y) = self.region.center();
-        self.target = window_at((x, y));
+        if self.target.is_null() || self.target != window_at((x, y)) {
+            return false;
+        }
+        platform::focus(self.target);
         self.via_helper = self
             .helper
             .as_ref()
@@ -214,6 +278,10 @@ impl Source for Desktop {
     }
 
     fn scroll(&self, axis: Axis, ticks: u8) -> bool {
+        let (notches, count) = wheel_burst(ticks);
+        if !document_focused(self.target) {
+            return false;
+        }
         if self.via_helper {
             // A lost reply may mean the wheel burst already ran. Never
             // issue another one locally when the helper disconnects.
@@ -221,20 +289,15 @@ impl Source for Desktop {
                 session.wheel(
                     self.target as isize,
                     matches!(axis, Axis::Horizontal),
-                    1,
-                    ticks,
+                    notches,
+                    count,
                 )
             });
         }
         // Never send a wheel to another location or turn a modifier-wheel
         // combination into zoom. A failed burst returns to manual mode.
-        (0..ticks).all(|_| {
-            modifiers() == 0
-                && self.target == window_at(self.cursor())
-                && match axis {
-                    Axis::Vertical => desktop::scroll_down_if_inside(self.region),
-                    Axis::Horizontal => self.right(),
-                }
+        (0..count).all(|_| {
+            modifiers() == 0 && self.target == window_at(self.cursor()) && self.wheel(axis, notches)
         })
     }
 }
@@ -248,5 +311,22 @@ impl Drop for Desktop {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_and_wheel_sizes_match_the_original_capture_session() {
+        assert_eq!(KEYS[0], (VK_ESCAPE, 0, Command::Cancel));
+        assert_eq!(KEYS[1], (VK_RETURN, 0, Command::Stop { copy: false }));
+        assert_eq!(KEYS[2], (VK_C, MOD_CONTROL, Command::Stop { copy: true }));
+        for n in 1..=3 {
+            assert_eq!(wheel_burst(n), (1, n));
+        }
+        assert_eq!(wheel_burst(8), (2, 4));
+        assert_eq!(wheel_burst(6), (2, 3));
     }
 }

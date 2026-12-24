@@ -22,7 +22,7 @@ struct Session {
 
 /// The generic sidecar names belong only to the main MP4 of a recording
 /// session. A camera track or an exported edit in the same folder is unrelated.
-pub(super) fn load(video: &Path, width: f64, height: f64) -> Option<Telemetry> {
+pub(crate) fn session_directory(video: &Path) -> Option<&Path> {
     let dir = video.parent()?;
     let id = dir.file_name()?.to_str()?;
     let name = video.file_name()?.to_str()?;
@@ -41,6 +41,11 @@ pub(super) fn load(video: &Path, width: f64, height: f64) -> Option<Telemetry> {
     if session.version != 1 || !name.eq_ignore_ascii_case(&session.filename) {
         return None;
     }
+    Some(dir)
+}
+
+pub(super) fn load(video: &Path, width: f64, height: f64) -> Option<Telemetry> {
+    let dir = session_directory(video)?;
     let mut telemetry = read_bounded(&dir.join("cursor.mstl"), MAX_TRACK)
         .and_then(|bytes| decode(&bytes))
         .unwrap_or_default();

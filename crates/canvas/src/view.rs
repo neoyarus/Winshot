@@ -117,7 +117,7 @@ impl View {
         let linear = TextureFilter::Linear;
         let options = TextureOptions {
             // Enlarged pixels stay sharp squares.
-            magnification: if screen_pixels >= 1.9 { TextureFilter::Nearest } else { linear },
+            magnification: if map.zoom > 1.00001 { TextureFilter::Nearest } else { linear },
             minification: linear,
             mipmap_mode: (screen_pixels < 0.7).then_some(linear),
             ..TextureOptions::LINEAR

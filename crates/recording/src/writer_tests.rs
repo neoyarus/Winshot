@@ -80,12 +80,25 @@ fn encodes_video_with_both_audio_tracks_and_mixes_them() {
 
     let info = video_info(&path).unwrap();
     assert_eq!((info.width, info.height, info.audio_tracks), (w, h, 2));
+    assert!(mix_audio(&path, &path, &[1., 1.]).is_err());
+    assert!(convert_to_gif(&path, &path, 15, 1., |_| true).is_err());
+    assert_eq!(video_info(&path).unwrap().audio_tracks, 2);
     close(info.duration, 2.0);
     assert_pattern(&path, SECOND / 2, 0);
     assert_pattern(&path, SECOND * 19 / 10, 2);
 
     let mixed = dir.file("mixed.mp4");
+    let existing = dir.file("mixed.partial.mp4");
+    std::fs::write(&existing, b"mine").unwrap();
+    std::fs::write(&mixed, b"previous").unwrap();
+    for cutoff in [0.25, 1.0] {
+        let cancelled = crate::mix_audio_with_progress(&path, &mixed, &[1., 0.5], |p| p < cutoff);
+        assert!(cancelled.is_err());
+        assert_eq!(std::fs::read(&mixed).unwrap(), b"previous");
+        assert_eq!(video_info(&path).unwrap().audio_tracks, 2);
+    }
     mix_audio(&path, &mixed, &[1.0, 0.5]).unwrap();
+    assert_eq!(std::fs::read(existing).unwrap(), b"mine");
     let info = video_info(&mixed).unwrap();
     assert_eq!((info.width, info.height, info.audio_tracks), (w, h, 1));
     close(info.duration, 2.0);

@@ -49,6 +49,7 @@ impl Target {
     fn label(self) -> String {
         match self {
             Self::Global(Action::Gif) => format!("{} {}", tr("Record"), tr("GIF")),
+            Self::Global(Action::History) => tr("History"),
             Self::Global(action) => tr(action.name()),
             Self::Command(command) => tr(command.label()),
             Self::Tool(action) => tr(action.label()),
@@ -153,7 +154,9 @@ impl Recorder {
             _ => {}
         }
         let chord = Chord::new(code, modifiers);
-        if !chord.valid() {
+        // WPF offered F1–F20 without modifiers. Continue loading F21–F24
+        // shortcuts that existing Rust users have already saved.
+        if !chord.valid() || (modifiers == 0 && matches!(code, 0x84..=0x87)) {
             return Step::Wait;
         }
         prefs.bind(
@@ -182,12 +185,7 @@ impl Recorder {
                 command.set(prefs, self.index, new);
             }
             Target::Tool(action) => {
-                // Space is reserved for moving a selection during a drag.
-                let letter =
-                    keys::character(key).filter(|c| c != " " || action == ToolAction::Move);
-                let Some(new) =
-                    letter.filter(|c| !held.shift || c.chars().all(char::is_alphabetic))
-                else {
+                let Some(new) = keys::character(key) else {
                     return Step::Wait;
                 };
                 if held.command || held.alt {
@@ -256,17 +254,47 @@ impl Settings {
             keys
         });
         if recorder.hook.is_none() && !recorder.done {
-            recorder.held = keys::modifier_label(keys::flags(ctx.input(|i| i.modifiers)));
+            let held = ctx.input(|i| i.modifiers);
+            let modifiers = keys::flags(held);
+            // An explicit menu command may carry no modifiers. A real key
+            // press retains Shift/Alt, and Shift+Insert/Delete are not Ctrl.
+            let clipboard = if held.is_none() {
+                Modifiers::COMMAND
+            } else {
+                held
+            };
+            if recorder.held != keys::modifier_label(modifiers) {
+                recorder.hold(modifiers);
+            }
             for event in events {
-                if let Event::Key {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } = event
-                    && recorder.key(&mut host.prefs, key, modifiers) == Step::Stop
-                {
+                // egui-winit translates the three Windows clipboard chords to
+                // commands before this window sees the underlying key event.
+                let (key, modifiers) = match event {
+                    Event::Copy if clipboard.command => (Key::C, clipboard),
+                    Event::Cut if clipboard.command => (Key::X, clipboard),
+                    Event::Paste(_) if clipboard.command => (Key::V, clipboard),
+                    Event::Key {
+                        key,
+                        physical_key,
+                        modifiers,
+                        pressed: true,
+                        repeat: false,
+                    } => {
+                        // Shift is allowed on tool shortcuts. Store the base key
+                        // when the logical key is shifted punctuation (e.g. "?").
+                        let key = if modifiers.shift
+                            && keys::character(key)
+                                .is_some_and(|s| s.chars().all(|c| c.is_ascii_punctuation()))
+                        {
+                            physical_key.unwrap_or(key)
+                        } else {
+                            key
+                        };
+                        (key, modifiers)
+                    }
+                    _ => continue,
+                };
+                if recorder.key(&mut host.prefs, key, modifiers) == Step::Stop {
                     recorder.done = true;
                     break;
                 }
@@ -302,6 +330,14 @@ impl Settings {
         }
 
         section(ui, "Overlay / Editor Shortcuts");
+        indented_toggle(
+            ui,
+            &mut host.prefs,
+            "Show shortcuts in tooltips",
+            "showToolShortcutsInTooltips",
+            false,
+        );
+        ui.add_space(6.);
         for action in ToolAction::all() {
             self.shortcut_row(ui, host, Target::Tool(action));
         }
@@ -330,6 +366,7 @@ impl Settings {
         let mut remove = None;
         let mut reset = false;
         row_text(ui, &format!("{label}:"), |ui| {
+            ui.spacing_mut().item_spacing.x = 7.;
             for index in 0..shown.len().max(1) + usize::from(adding) {
                 let active = recording == Some(index);
                 let text = if active {
@@ -359,7 +396,7 @@ impl Settings {
             }
             if target.can_add(shown.len())
                 && !adding
-                && small_button(ui, "plus.circle.fill", "Add", 22.).clicked()
+                && small_button(ui, "plus.circle.fill", "Add", 19.).clicked()
             {
                 start = Some(shown.len());
             }
@@ -375,6 +412,7 @@ impl Settings {
                 reset = true;
             }
         });
+        ui.add_space(3.);
         if reset {
             self.stop_recording(host);
             target.reset(&mut host.prefs);
@@ -391,12 +429,21 @@ impl Settings {
 
 /// One shortcut. Hovering it shows a button that removes it. Returns whether it and that button were clicked.
 fn field(ui: &mut Ui, label: &str, text: &str, active: bool, removable: bool) -> (bool, bool) {
-    let color = if active { style::SOFT } else { style::TEXT };
+    let color = if active {
+        ui.visuals().weak_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
     let galley = ui
         .painter()
-        .layout_no_wrap(text.into(), FontId::proportional(12.5), color);
-    let size = vec2((galley.size().x + 18.).clamp(82., 170.), 24.);
+        .layout_no_wrap(text.into(), FontId::proportional(11.), color);
+    let size = vec2((galley.size().x + 18.).clamp(80., 132.), 22.);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = if galley.size().x > rect.width() - 6. {
+        response.on_hover_text(text)
+    } else {
+        response
+    };
     response.widget_info(|| {
         WidgetInfo::labeled(
             WidgetType::Button,
@@ -404,17 +451,13 @@ fn field(ui: &mut Ui, label: &str, text: &str, active: bool, removable: bool) ->
             format!("{label}: {text}"),
         )
     });
-    let fill = if response.hovered() {
-        Color32::from_rgb(62, 62, 67)
-    } else {
-        style::CONTROL
-    };
+    let fill = ui.style().interact(&response).bg_fill;
     let edge = if active {
-        Stroke::new(1.5_f32, style::ACCENT)
+        Stroke::new(1.5_f32, ui.visuals().selection.bg_fill)
     } else if response.has_focus() {
-        Stroke::new(1_f32, style::TEXT)
+        Stroke::new(1_f32, ui.visuals().text_color())
     } else {
-        Stroke::new(1_f32, Color32::from_white_alpha(14))
+        Stroke::NONE
     };
     ui.painter().rect(rect, 5, fill, edge, StrokeKind::Inside);
     ui.painter().with_clip_rect(rect.shrink(3.)).galley(
@@ -438,7 +481,7 @@ fn field(ui: &mut Ui, label: &str, text: &str, active: bool, removable: bool) ->
             if remove.hovered() {
                 style::RECORD
             } else {
-                style::TEXT
+                Color32::WHITE
             },
         );
         removed = remove.clicked();
@@ -531,7 +574,8 @@ mod tests {
             ),
             Step::Stop
         );
-        assert_eq!(target.shown(&p), ["Ctrl+Shift+X", "Shift+Win+S"]);
+        let keys = Action::Area.defaults();
+        assert_eq!(target.shown(&p), [keys[0].label(), keys[2].label()]);
         target.reset(&mut p);
         assert!(target.is_default(&p));
     }
@@ -541,12 +585,7 @@ mod tests {
         let mut p = Prefs::default();
         let target = Target::Tool(ToolAction::Tool(Tool::Measure));
         let mut recorder = Recorder::new(target, 0);
-        for (key, held) in [
-            (Key::K, Modifiers::COMMAND),
-            (Key::Space, Modifiers::NONE),
-            (Key::Enter, Modifiers::NONE),
-            (Key::Questionmark, Modifiers::SHIFT),
-        ] {
+        for (key, held) in [(Key::K, Modifiers::COMMAND), (Key::Enter, Modifiers::NONE)] {
             assert_eq!(recorder.key(&mut p, key, held), Step::Wait, "{key:?}");
         }
         assert_eq!(recorder.key(&mut p, Key::K, Modifiers::SHIFT), Step::Stop);
@@ -556,6 +595,43 @@ mod tests {
             Step::Stop
         );
         assert!(target.shown(&p).is_empty());
+        assert_eq!(
+            recorder.key(&mut p, Key::Space, Modifiers::NONE),
+            Step::Stop
+        );
+        assert_eq!(ToolAction::Move.key(&p), "");
+        assert_eq!(
+            keys::tool_action(&p, Key::Space),
+            Some(ToolAction::Tool(Tool::Measure))
+        );
+    }
+
+    #[test]
+    fn only_preexisting_bare_f21_through_f24_are_supported() {
+        let mut p = Prefs::default();
+        p.bind(Action::Scroll, &[Chord::new(0x87, 0)]);
+        let mut recorder = Recorder::new(Target::Global(Action::Scroll), 0);
+        assert_eq!(
+            recorder.press(
+                &mut p,
+                Press::Key {
+                    code: 0x84,
+                    modifiers: 0
+                }
+            ),
+            Step::Wait
+        );
+        assert_eq!(global(&p, Action::Scroll), [Chord::new(0x87, 0)]);
+        assert_eq!(
+            recorder.press(
+                &mut p,
+                Press::Key {
+                    code: 0x83,
+                    modifiers: 0
+                }
+            ),
+            Step::Stop
+        );
     }
 
     #[test]
@@ -569,6 +645,62 @@ mod tests {
         assert_eq!(ToolAction::AdjustSelection.key(&p), "j");
         assert_eq!(motion.key(&mut p, Key::Space, Modifiers::NONE), Step::Stop);
         assert!(ToolAction::Move.is_default(&p));
+    }
+
+    #[test]
+    fn clipboard_recording_keeps_exact_modifiers_and_rejects_shift_only_commands() {
+        use crate::preferences::Paths;
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Host::create(Paths::isolated(dir.path()), Prefs::default(), true).unwrap();
+        let ctx = Context::default();
+        let command = Modifiers::COMMAND | Modifiers::CTRL;
+        let mut view = Settings::default();
+        for (event, key, extra) in [
+            (Event::Copy, Key::C, Modifiers::SHIFT),
+            (Event::Cut, Key::X, Modifiers::ALT),
+            (
+                Event::Paste("example clipboard text".into()),
+                Key::V,
+                Modifiers::ALT | Modifiers::SHIFT,
+            ),
+        ] {
+            view.recorder = Some(Recorder::new(Target::Command(Command::Undo), 0));
+            let _ = ctx.run(
+                RawInput {
+                    modifiers: command | extra,
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| view.record_shortcut(ctx, &mut host),
+            );
+            assert!(view.recorder.is_none());
+            assert_eq!(
+                keys::canvas_shortcuts(&host.prefs).undo,
+                [KeyboardShortcut::new(Modifiers::COMMAND | extra, key)]
+            );
+            assert!(
+                !host
+                    .prefs
+                    .as_json()
+                    .to_string()
+                    .contains("example clipboard text")
+            );
+        }
+        let saved = keys::canvas_shortcuts(&host.prefs).undo;
+        for event in [Event::Cut, Event::Paste(String::new())] {
+            view.recorder = Some(Recorder::new(Target::Command(Command::Undo), 0));
+            let _ = ctx.run(
+                RawInput {
+                    modifiers: Modifiers::SHIFT,
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| view.record_shortcut(ctx, &mut host),
+            );
+            assert!(view.recorder.is_some());
+            assert_eq!(keys::canvas_shortcuts(&host.prefs).undo, saved);
+            view.stop_recording(&mut host);
+        }
     }
 
     #[test]

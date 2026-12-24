@@ -42,8 +42,9 @@ pub struct MenuState {
     pub prefs: Prefs,
     /// Shows a stop icon, even if the icon is hidden, and a click on it sends [`Action::Stop`].
     pub recording: bool,
-    /// History entries as (id, label), newest first. Choosing one sends [`Request::Edit`].
-    pub recent: Vec<(String, String)>,
+    /// Available only after the single-instance check. Open the index on
+    /// demand so hotkey changes never read screenshot files.
+    pub history: Option<winshot_storage::History>,
     /// Releases every global shortcut, so that Settings can be given one.
     pub suspended: bool,
 }
@@ -85,6 +86,8 @@ impl Tray {
             sync_posted: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             confirming: AtomicBool::new(false),
+            document_focused: AtomicBool::new(false),
+            shutdown_pending: AtomicBool::new(false),
             previous: AtomicIsize::new(0),
         });
         let (ready, started) = crossbeam_channel::bounded(1);
@@ -109,6 +112,21 @@ impl Tray {
     pub fn refresh(&self, state: MenuState) {
         *self.shared.state() = state;
         self.shared.post_sync(self.hwnd as HWND);
+    }
+
+    /// Keep the tray thread responsive while the UI is in a save dialog.
+    pub(crate) fn protect_pending_work(&self, pending: bool) {
+        self.shared
+            .shutdown_pending
+            .store(pending, Ordering::Release);
+    }
+
+    /// Ctrl+Shift+S belongs to the active overlay or editor. Keep all the
+    /// unrelated capture bindings available while the user is editing.
+    pub fn document_focused(&self, focused: bool) {
+        if self.shared.document_focused.swap(focused, Ordering::AcqRel) != focused {
+            self.shared.post_sync(self.hwnd as HWND);
+        }
     }
 
     /// The other app's window that was in front when the menu was opened for the latest request, or
@@ -158,6 +176,8 @@ struct Shared {
     sync_posted: AtomicBool,
     stopping: AtomicBool,
     confirming: AtomicBool,
+    document_focused: AtomicBool,
+    shutdown_pending: AtomicBool,
     previous: AtomicIsize,
 }
 
@@ -315,6 +335,7 @@ impl Window {
     /// `None` leaves the message to Windows.
     fn handle(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match message {
+            WM_INITMENUPOPUP => menu::initialize(wparam as HMENU),
             WM_HOTKEY | hotkeys::HOOK_HOTKEY => {
                 let action = self.hotkeys.borrow().action(wparam);
                 if let Some(action) = action {
@@ -357,12 +378,14 @@ impl Window {
             // The installer and taskkill close top-level windows to quit an app.
             WM_CLOSE => self.emit(Request::Action(Action::Quit)),
             WM_QUERYENDSESSION => {
-                // Stay until the recording is saved. The app then quits by itself.
-                let recording = self.shared.state().recording;
-                if recording {
+                // Ask the UI to finish recordings, drain history and media writes
+                // and resolve any unsaved documents before Windows tears us down.
+                let busy = self.shared.state().recording
+                    || self.shared.shutdown_pending.load(Ordering::Acquire);
+                if busy {
                     self.shared.send(Request::Action(Action::Quit));
                 }
-                return Some((!recording).into());
+                return Some((!busy).into());
             }
             WM_ENDSESSION if wparam != 0 => {
                 // Windows may end the process when this returns.
@@ -415,10 +438,10 @@ impl Window {
             self.emit(Request::Action(Action::Stop));
             return;
         }
-        let items = menu::items(&self.shared.state());
+        let state = self.shared.state().clone();
         let previous = unsafe { GetForegroundWindow() };
         self.menu_open.set(true);
-        let chosen = menu::show(self.hwnd, &items, anchor);
+        let chosen = menu::show(self.hwnd, &state, anchor);
         self.menu_open.set(false);
 
         let pending = self.pending.take();
@@ -489,7 +512,7 @@ impl Window {
                 symbol.to_owned(),
                 state.recording,
                 state.recording || !state.prefs.flag("hideMenuBarIcon", false),
-                wanted(&state),
+                wanted(&state, self.shared.document_focused.load(Ordering::Acquire)),
             )
         };
         self.hotkeys.borrow_mut().arm(bindings);
@@ -573,7 +596,7 @@ impl Window {
 }
 
 /// The shortcuts that should be in force.
-fn wanted(state: &MenuState) -> Vec<(Action, crate::action::Chord)> {
+fn wanted(state: &MenuState, document: bool) -> Vec<(Action, crate::action::Chord)> {
     if state.suspended {
         return vec![];
     }
@@ -582,6 +605,7 @@ fn wanted(state: &MenuState) -> Vec<(Action, crate::action::Chord)> {
         .bindings()
         .into_iter()
         .flat_map(|(action, chords)| chords.into_iter().map(move |chord| (action, chord)))
+        .filter(|(_, chord)| !document || *chord != crate::action::Chord::new(b'S', 6))
         .collect()
 }
 
@@ -641,7 +665,7 @@ mod tests {
         MenuState {
             prefs: Prefs::default(),
             recording,
-            recent: vec![],
+            history: None,
             suspended: false,
         }
     }
@@ -717,6 +741,11 @@ mod tests {
             assert_eq!(events.recv_timeout(WAIT), Ok(Request::Action(Action::Quit)));
             assert_ne!(IsWindow(hwnd), 0);
 
+            tray.protect_pending_work(true);
+            assert_eq!(SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0), 0);
+            assert_eq!(events.recv_timeout(WAIT), Ok(Request::Action(Action::Quit)));
+            tray.protect_pending_work(false);
+            assert_eq!(SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0), 1);
             tray.refresh(state(true));
             assert_eq!(SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0), 0);
             assert_eq!(events.recv_timeout(WAIT), Ok(Request::Action(Action::Quit)));
@@ -744,11 +773,22 @@ mod tests {
     #[test]
     fn suspending_releases_every_shortcut() {
         let mut state = state(false);
-        let keys = wanted(&state);
+        let keys = wanted(&state, false);
         assert_eq!(keys.len(), 8);
         assert_eq!(keys[0].0, Action::Area);
         state.suspended = true;
-        assert!(wanted(&state).is_empty());
+        assert!(wanted(&state, false).is_empty());
+    }
+
+    #[test]
+    fn an_active_document_owns_save_but_leaves_other_shortcuts_available() {
+        let state = state(false);
+        let global = wanted(&state, false);
+        let editing = wanted(&state, true);
+        assert_eq!(global.len(), editing.len() + 1);
+        assert!(global.iter().any(|(action, _)| *action == Action::Quick));
+        assert!(editing.iter().all(|(action, _)| *action != Action::Quick));
+        assert!(editing.iter().any(|(action, _)| *action == Action::Area));
     }
 
     #[test]

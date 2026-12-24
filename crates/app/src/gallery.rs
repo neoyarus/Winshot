@@ -4,16 +4,22 @@
 //! Only rendered pixels leave these views. A project's raw image, from before
 //! any redaction, goes nowhere but the editor.
 mod history;
+pub(crate) use history::time_ago;
 mod lightbox;
+pub(crate) use lightbox::open_gif;
 mod motion;
 mod native;
+pub(crate) use native::Owner;
+pub(crate) use native::drag_file;
 mod picture;
 mod pin;
+pub(crate) use pin::PinSource;
 #[cfg(test)]
 mod testing;
 mod thumbnail;
+pub(crate) use thumbnail::refresh_thumbnail;
 
-use crate::{host::Host, platform::desktop::Region, preferences::Prefs, style};
+use crate::{host::Host, preferences::Prefs, style};
 use anyhow::{Context, Result, ensure};
 use egui::{Align2, Color32, FontId, Painter, Rect, Sense, TextureHandle, Ui, text::LayoutJob};
 use image::{RgbaImage, imageops};
@@ -31,14 +37,34 @@ impl Host {
     }
 
     /// Keeps an image above other windows. `origin` is where it was captured.
-    pub fn pin(&mut self, image: RgbaImage, origin: Option<Region>) {
-        pin::open(self, Arc::new(image), None, origin);
+    pub fn pin_scaled(&mut self, image: RgbaImage, scale: f32, origin: Option<PinSource>) {
+        pin::open(self, Arc::new(image), Some(scale), origin);
+    }
+
+    /// Recent Captures in the tray copies and previews the existing capture.
+    /// Preserve its editable layers for Open in Editor, but copy only the composite.
+    pub fn copy_history_entry(&mut self, id: String) {
+        let history = self.history.clone();
+        let generation = self.history_queue.generation;
+        self.job(
+            move || {
+                let (project, recovered) = history.load_with_recovery(&id)?;
+                Ok((project, (!recovered).then_some(id)))
+            },
+            move |host, (project, id)| {
+                if host.history_queue.generation == generation && !host.is_quitting() {
+                    host.copy_image(rendered(&project)?, project.scale)?;
+                    host.thumbnail(Arc::new(project), id);
+                }
+                Ok(())
+            },
+        );
     }
 
     /// Shows a finished capture in the corner of the screen, or updates the
     /// thumbnail that already shows this history entry.
-    pub fn thumbnail(&mut self, project: Arc<Project>, id: Option<String>, origin: Option<Region>) {
-        if let Err(error) = thumbnail::open(self, project, id, origin) {
+    pub fn thumbnail(&mut self, project: Arc<Project>, id: Option<String>) {
+        if let Err(error) = thumbnail::open(self, project, id) {
             self.show_error(error);
         }
     }
@@ -60,6 +86,7 @@ fn rendered(project: &Project) -> Result<&RgbaImage> {
 }
 
 impl Flat {
+    #[cfg(test)]
     fn new(project: Project) -> Result<Self> {
         rendered(&project)?;
         Ok(Self {
@@ -68,7 +95,8 @@ impl Flat {
         })
     }
     fn load(history: &History, id: &str) -> Result<Self> {
-        Self::new(history.load(id)?)
+        let (image, scale) = history.image_with_scale(id)?;
+        Ok(Self { image, scale })
     }
     fn into_project(self) -> Project {
         Project {
@@ -177,7 +205,8 @@ fn scratch() -> Result<PathBuf> {
 fn sweep(root: &std::path::Path, age: Duration) {
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         // A planted link is not a directory here, so it is never followed.
-        let old = entry.file_type().is_ok_and(|kind| kind.is_dir())
+        let old = entry.file_name().to_string_lossy().starts_with("file-")
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
             && entry
                 .metadata()
                 .and_then(|data| data.modified())
@@ -193,7 +222,11 @@ fn sweep(root: &std::path::Path, age: Duration) {
 }
 
 /// Writes rendered pixels in the user's format for another program.
-fn scratch_image(image: &RgbaImage, options: &Export, template: &str) -> Result<PathBuf> {
+pub(crate) fn scratch_image(
+    image: &RgbaImage,
+    options: &Export,
+    template: &str,
+) -> Result<PathBuf> {
     let name = NameContext::default().filename(template);
     let format = if options.format.available() {
         options.format
@@ -247,7 +280,7 @@ fn centered(painter: &Painter, text: &str, bounds: Rect, size: f32, color: Color
 }
 
 /// Draws a white symbol, rasterized once per size.
-fn symbol(ui: &Ui, name: &'static str, rect: Rect, tint: Color32) {
+pub(crate) fn symbol(ui: &Ui, name: &'static str, rect: Rect, tint: Color32) {
     let ppp = ui.ctx().pixels_per_point();
     let size = (rect.width() * ppp).round().max(1.) as u32;
     let key = egui::Id::new(("gallery symbol", name, size));
@@ -336,11 +369,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("file-1");
         std::fs::create_dir(&folder).unwrap();
+        let unrelated = root.path().join("other");
+        std::fs::create_dir(&unrelated).unwrap();
         std::fs::write(root.path().join("note.txt"), "x").unwrap();
         sweep(root.path(), Duration::from_secs(60));
         assert!(folder.exists());
         sweep(root.path(), Duration::ZERO);
         assert!(!folder.exists() && root.path().join("note.txt").exists());
+        assert!(unrelated.exists());
     }
 
     #[test]

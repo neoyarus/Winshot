@@ -27,6 +27,8 @@ pub struct Options {
     pub still_camera: bool,
     /// Shows the bare, uncropped recording while the user picks a crop.
     pub uncropped: bool,
+    /// The inline editor draws this title itself until the edit commits.
+    pub hidden_text: Option<Id>,
 }
 
 impl Options {
@@ -35,6 +37,7 @@ impl Options {
             scale,
             still_camera: false,
             uncropped: false,
+            hidden_text: None,
         }
     }
 }
@@ -142,14 +145,9 @@ impl Cache {
 
 /// Decodes a background picture and shrinks it to at most `max` pixels on its longer side.
 pub fn load_picture(path: &Path, max: u32) -> Option<Image> {
-    let mut reader = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(1 << 30);
-    reader.limits(limits);
-    let mut picture = reader.decode().ok()?;
+    // Use the same bounded, orientation-aware decoder as the screenshot
+    // editor, including the installed Windows codec for HEIC.
+    let mut picture = image::DynamicImage::ImageRgba8(winshot_storage::load_image(path).ok()?);
     if picture.width().max(picture.height()) > max {
         picture = picture.thumbnail(max, max);
     }
@@ -245,13 +243,19 @@ impl Scene {
             caption_style: look.captions.clone(),
             webcam: CameraStyle {
                 show: look.camera.show && overlays,
+                mirror: look.camera.mirror ^ telemetry.camera_mirror_baked(project),
                 ..look.camera.clone()
             },
             placement: telemetry.camera_track(project).cloned(),
             camera_offset: project.camera_offset,
             censors: project.censors.clone(),
             texts: if overlays {
-                project.texts.clone()
+                project
+                    .texts
+                    .iter()
+                    .filter(|t| Some(t.id) != options.hidden_text)
+                    .cloned()
+                    .collect()
             } else {
                 vec![]
             },
@@ -920,6 +924,37 @@ mod tests {
     }
 
     #[test]
+    fn camera_mirror_matches_for_wpf_baked_and_replacement_pixels() {
+        let raw = Telemetry::parse(br#"{"camera":"camera.mp4"}"#, 320., 180.).unwrap();
+        let baked = Telemetry::parse(br#"{"camera":"Screen.camera.mp4"}"#, 320., 180.).unwrap();
+        let mut project = Project::new(5., Look::default());
+        project.look.camera.position = Position::Center;
+        project.look.camera.size = 0.5;
+        let red = [255, 0, 0];
+        let blue = [0, 0, 255];
+        let draw = |project: &Project, telemetry: &Telemetry, left, right: [u8; 3]| {
+            let mut camera = flat(32, 32, left);
+            for row in camera.px.chunks_exact_mut(32 * 4) {
+                for pixel in row[16 * 4..].chunks_exact_mut(4) {
+                    pixel[..3].copy_from_slice(&right);
+                }
+            }
+            let mut image = flat(320, 180, [0; 3]);
+            scene(project, telemetry).draw_webcam(&mut image, &camera, 1., 0.);
+            [at(&image, 140, 90), at(&image, 180, 90)]
+        };
+        for mirror in [true, false] {
+            project.look.camera.mirror = mirror;
+            let expected = if mirror { [blue, red] } else { [red, blue] };
+            assert_eq!(draw(&project, &raw, red, blue), expected);
+            assert_eq!(draw(&project, &baked, blue, red), expected);
+            project.camera_path = Some("import.mp4".into());
+            assert_eq!(draw(&project, &baked, red, blue), expected);
+            project.camera_path = None;
+        }
+    }
+
+    #[test]
     fn studio_uses_recorded_cursor_pixels_only_for_the_system_appearance() {
         use base64::{Engine, engine::general_purpose::STANDARD};
         use image::ImageEncoder;
@@ -998,6 +1033,7 @@ mod tests {
             project,
             Settings::default(),
             fixture.root.join("export.mp4"),
+            crate::export::Publication::New,
             || {},
         )
         .wait()
@@ -1238,6 +1274,22 @@ mod tests {
         let out =
             scene(&project, &telemetry).render(&mut Cache::default(), &content, Some(&webcam), 0.5);
         assert_eq!(at(&out, 290, 150), [0, 0, 255], "camera");
+    }
+
+    #[test]
+    fn windows_studio_background_imports_include_bmp_and_tiff() {
+        let original = image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 150, 80, 255]));
+        for (extension, format) in [
+            ("bmp", image::ImageFormat::Bmp),
+            ("tif", image::ImageFormat::Tiff),
+            ("tiff", image::ImageFormat::Tiff),
+        ] {
+            let file = crate::media::Temp::new(&format!("background.{extension}")).unwrap();
+            original.save_with_format(&file.0, format).unwrap();
+            let picture = load_picture(&file.0, 4).unwrap();
+            assert_eq!((picture.w, picture.h), (4, 2));
+            assert_eq!(&picture.px[..4], &[200, 150, 80, 255]);
+        }
     }
 
     #[test]

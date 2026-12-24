@@ -134,8 +134,10 @@ fn engines(preferred: &[&str]) -> Result<Vec<OcrEngine>> {
         .into_iter()
         .map(|name| name.to_string())
         .collect();
-    let mut names = preferred.to_vec();
-    names.extend(profile.iter().map(String::as_str));
+    // VisionOCR.UserLanguages uses the Windows user's script first. An app
+    // language override supplements it without forcing OCR into the UI language.
+    let mut names: Vec<_> = profile.iter().map(String::as_str).collect();
+    names.extend_from_slice(preferred);
     let mut engines: Vec<_> = select_languages(&names, &installed)
         .into_iter()
         .filter_map(|tag| {

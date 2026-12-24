@@ -3,7 +3,6 @@
 //! if the recorder cannot honor window display affinity.
 
 use super::desktop::{self, Region};
-use crate::style;
 use anyhow::{Context, Result, ensure};
 use std::{
     io,
@@ -28,9 +27,11 @@ pub struct Border {
 }
 
 impl Border {
-    pub fn new(region: Region) -> Result<Self> {
+    pub fn new(region: Region, accent: egui::Color32) -> Result<Self> {
         let monitor = desktop::monitor(region.center());
         let sides = strips(region, monitor.bounds, monitor.scale)?;
+        let [r, g, b, _] = accent.to_srgba_unmultiplied();
+        let color = u32::from_le_bytes([r, g, b, 0]);
         let mut border = Self {
             windows: Vec::with_capacity(sides.len()),
         };
@@ -69,6 +70,7 @@ impl Border {
                 );
                 check(!hwnd.is_null(), "Could not create the recording border")?;
                 border.windows.push(hwnd);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, color as isize);
                 for (attribute, value) in [
                     (DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED),
                     (DWMWA_TRANSITIONS_FORCEDISABLED, 1),
@@ -153,8 +155,7 @@ unsafe extern "system" fn window_proc(
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
                 if !dc.is_null() {
-                    let [r, g, b, _] = style::ACCENT.to_array();
-                    SetDCBrushColor(dc, u32::from_le_bytes([r, g, b, 0]));
+                    SetDCBrushColor(dc, GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32);
                     FillRect(dc, &paint.rcPaint, GetStockObject(DC_BRUSH));
                 }
                 EndPaint(hwnd, &paint);

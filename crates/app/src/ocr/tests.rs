@@ -1,6 +1,6 @@
 use super::*;
 use crate::preferences::Paths;
-use egui::{Event, RawInput, Rect};
+use egui::{Event, RawInput, Rect, vec2};
 use winshot_vision::Scan;
 
 fn isolated() -> (tempfile::TempDir, Host) {
@@ -112,10 +112,21 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
 }
 
 fn frame(ctx: &Context, view: &mut Results, host: &mut Host, events: Vec<Event>) -> Flow {
+    frame_with_modifiers(ctx, view, host, events, Modifiers::NONE)
+}
+
+fn frame_with_modifiers(
+    ctx: &Context,
+    view: &mut Results,
+    host: &mut Host,
+    events: Vec<Event>,
+    modifiers: Modifiers,
+) -> Flow {
     let mut flow = Flow::Keep;
     let raw = RawInput {
         screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(540., 360.))),
         events,
+        modifiers,
         ..Default::default()
     };
     let output = ctx.run(raw, |ctx| {
@@ -125,6 +136,112 @@ fn frame(ctx: &Context, view: &mut Results, host: &mut Host, events: Vec<Event>)
         assert!(!output.shapes.is_empty());
     }
     flow
+}
+
+#[test]
+fn translation_caret_and_reassigned_editor_shortcuts_follow_windows() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let (_dir, mut host) = isolated();
+    let ctx = Context::default();
+    let mut view = Results::new(preview("hello", &[]), &host, None);
+    frame(&ctx, &mut view, &mut host, vec![]);
+    view.doc.replace("bonjour".into(), true);
+    assert_eq!(view.doc.selection, 0..0);
+    let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+    for (action, character) in [("undo", "k"), ("redo", "v")] {
+        let value = serde_json::json!([{"character": character, "modifiersRawValue": 2}]);
+        host.prefs.set(
+            &format!("editorCommandShortcuts.{action}"),
+            STANDARD.encode(value.to_string()),
+        );
+    }
+    view.preferences_changed(&host.prefs);
+    frame(&ctx, &mut view, &mut host, vec![key(Key::Z, ctrl)]);
+    assert!(view.doc.translated());
+    assert_eq!(view.doc.text(), "bonjour");
+    frame(&ctx, &mut view, &mut host, vec![key(Key::K, ctrl)]);
+    assert!(!view.doc.translated());
+    assert_eq!(view.doc.text(), "hello");
+    frame_with_modifiers(
+        &ctx,
+        &mut view,
+        &mut host,
+        vec![Event::Paste("wrong".into())],
+        ctrl,
+    );
+    assert!(view.doc.translated());
+    assert_eq!(view.doc.text(), "bonjour");
+    assert_eq!(
+        frame(
+            &ctx,
+            &mut view,
+            &mut host,
+            vec![key(Key::Escape, Modifiers::NONE)]
+        ),
+        Flow::Keep
+    );
+}
+
+#[test]
+fn original_result_size_and_windows_theme_with_mixed_qr_rows() {
+    let (_dir, mut host) = isolated();
+    let ctx = Context::default();
+    crate::style::apply(&ctx);
+    let mut view = Results::new(
+        preview(
+            "alpha\nbeta\nALPHA\n東京 · 北京 · 서울\nहिन्दी · ไทย",
+            &[
+                "https://example.test/a-long-test-link-that-needs-abbreviation?answer=42",
+                "café 👋🏽",
+                "third",
+                "fourth",
+            ],
+        ),
+        &host,
+        None,
+    );
+    let layout = view.layout();
+    assert_eq!(layout.builder.inner_size, Some(vec2(720., 460.)));
+    assert_eq!(layout.builder.min_inner_size, Some(vec2(480., 300.)));
+    let output_dir = std::env::var_os("WINSHOT_OCR_TEST_RENDER_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &output_dir {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut raster = crate::host::raster::Raster::default();
+    for (theme, gray) in [(egui::Theme::Dark, 38), (egui::Theme::Light, 246)] {
+        for frame in 0..3 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(720., 460.))),
+                system_theme: Some(theme),
+                ..Default::default()
+            };
+            let output = ctx.run(raw, |ctx| {
+                assert_eq!(view.show(ctx, &mut host).unwrap(), Flow::Keep);
+            });
+            assert_eq!(ctx.style().visuals.panel_fill, Color32::from_gray(gray));
+            if frame == 2 {
+                let labels: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    labels.iter().any(|s| s.contains('…') && s.ends_with("42")),
+                    "{labels:?}"
+                );
+            }
+            if let Some(dir) = &output_dir
+                && let Some(image) = raster.frame(&ctx, output, [720, 460], frame == 2).unwrap()
+            {
+                image
+                    .save(dir.join(format!("{theme:?}.png").to_lowercase()))
+                    .unwrap();
+            }
+        }
+    }
 }
 
 #[test]

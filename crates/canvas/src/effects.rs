@@ -7,7 +7,7 @@ use crate::color::Color;
 use crate::geom::Rect;
 use crate::model::{Annotation, CensorMode, Picture};
 use crate::picture::demultiply;
-use crate::raster::blur;
+use crate::raster::{Surface, blur, rounded_rect};
 
 const MAX_PIXELS: f64 = 128.0 * 1024.0 * 1024.0;
 
@@ -24,14 +24,13 @@ pub(crate) fn bake(annotation: &Annotation, under: &Picture, scale: f64) -> Opti
     }
     let source = under.pixels()?;
     let region = bounds.scaled(scale);
-    let (w, h) = (bounds.w.round().max(1.0) as u32, bounds.h.round().max(1.0) as u32);
+    let (w, h) = point_size(bounds);
     let baked = match mode {
-        CensorMode::Pixelate => average(source, region, (w / 16).max(1), (h / 16).max(1))?,
+        CensorMode::Pixelate => mosaic(source, region, bounds)?,
         CensorMode::Blur => {
             let sigma = (w.min(h) as f64 * 0.03).max(10.0);
-            // Half resolution looks the same under a blur this strong and is four times faster.
-            let mut pixmap = average(source, region, w.div_ceil(2), h.div_ceil(2))?;
-            blur(&mut pixmap, sigma / 2.0);
+            let mut pixmap = resize(source, region, w, h, true)?;
+            blur(&mut pixmap, sigma);
             pixmap
         }
         _ => erase(source, region, scale, w, h)?,
@@ -39,38 +38,60 @@ pub(crate) fn bake(annotation: &Annotation, under: &Picture, scale: f64) -> Opti
     Some(demultiply(baked).into())
 }
 
-/// Resamples `region` of the source to `w`×`h`, averaging the pixels under each result pixel.
-///
-/// Places outside the source repeat its edge, so a censor hanging over the edge stays opaque.
-fn average(source: PixmapRef<'_>, region: Rect, w: u32, h: u32) -> Option<Pixmap> {
-    let mut out = Pixmap::new(w, h)?;
-    let data = source.data();
-    let stride = source.width() as usize * 4;
-    let span = |start: f64, size: f64, i: usize, count: u32, limit: u32| {
-        let step = size / count as f64;
-        let a = (start + i as f64 * step).round().clamp(0.0, limit as f64 - 1.0) as usize;
-        let b = (start + (i + 1) as f64 * step).round().clamp(0.0, limit as f64) as usize;
-        a..b.max(a + 1)
+fn point_size(bounds: Rect) -> (u32, u32) {
+    (bounds.w.round_ties_even().max(1.0) as u32, bounds.h.round_ties_even().max(1.0) as u32)
+}
+
+fn mosaic_size(bounds: Rect) -> (u32, u32) {
+    let (w, h) = ((bounds.w * 2.0).max(1.0) as u32, (bounds.h * 2.0).max(1.0) as u32);
+    if f64::from(w) * f64::from(h) > MAX_PIXELS {
+        // Keep an oversized mask closed without allocating an oversized 2× copy.
+        let (w, h) = point_size(bounds);
+        ((w / 16).max(1), (h / 16).max(1))
+    } else {
+        (w, h)
+    }
+}
+
+pub(crate) fn baked_pixels(a: &Annotation) -> u64 {
+    let (w, h) = match a.effective_censor() {
+        CensorMode::Solid => (1, 1),
+        CensorMode::Pixelate => mosaic_size(a.bounds()),
+        CensorMode::Blur | CensorMode::Erase => point_size(a.bounds()),
     };
-    let columns: Vec<_> = (0..w as usize).map(|x| span(region.x, region.w, x, w, source.width())).collect();
-    out.data_mut().par_chunks_exact_mut(w as usize * 4).enumerate().for_each(|(y, row)| {
-        let rows = span(region.y, region.h, y, h, source.height());
-        for (p, columns) in row.chunks_exact_mut(4).zip(&columns) {
-            let mut sum = [0u64; 4];
-            for y in rows.clone() {
-                for s in data[y * stride + columns.start * 4..y * stride + columns.end * 4].chunks_exact(4) {
-                    for c in 0..4 {
-                        sum[c] += s[c] as u64;
-                    }
-                }
-            }
-            let n = (rows.len() * columns.len()) as u64;
-            for c in 0..4 {
-                p[c] = ((sum[c] + n / 2) / n) as u8;
-            }
-        }
-    });
-    Some(out)
+    u64::from(w) * u64::from(h)
+}
+
+/// WPF first renders one pixel per point, reduces that 8× and then 2× with
+/// interpolation, and finally expands the blocks with nearest-neighbor sampling.
+fn mosaic(source: PixmapRef<'_>, region: Rect, bounds: Rect) -> Option<Pixmap> {
+    let (w, h) = point_size(bounds);
+    let (tw, th) = ((w / 8).max(1), (h / 8).max(1));
+    let tiny =
+        if region.w == f64::from(w) && region.h == f64::from(h) && region.x.fract() == 0. && region.y.fract() == 0. {
+            resize(source, region, tw, th, true)?
+        } else {
+            let patch = resize(source, region, w, h, true)?;
+            resize(patch.as_ref(), Rect::new(0., 0., w.into(), h.into()), tw, th, true)?
+        };
+    let (sw, sh) = ((tw / 2).max(1), (th / 2).max(1));
+    let small = resize(tiny.as_ref(), Rect::new(0., 0., tw.into(), th.into()), sw, sh, true)?;
+    let (ow, oh) = mosaic_size(bounds);
+    if (ow, oh) == (sw, sh) {
+        return Some(small);
+    }
+    resize(small.as_ref(), Rect::new(0., 0., sw.into(), sh.into()), ow, oh, false)
+}
+
+/// Clamp the sampling position at the image edge when a censor extends outside it.
+fn resize(source: PixmapRef<'_>, region: Rect, w: u32, h: u32, smooth: bool) -> Option<Pixmap> {
+    let mut surface = Surface::new(w, h, tiny_skia::Transform::identity())?;
+    let (sx, sy) = (f64::from(w) / region.w, f64::from(h) / region.h);
+    let destination =
+        Rect::new(-region.x * sx, -region.y * sy, f64::from(source.width()) * sx, f64::from(source.height()) * sy);
+    let path = rounded_rect(Rect::new(0., 0., w.into(), h.into()), 0.);
+    surface.fill_image(path, source, destination, smooth, true);
+    Some(surface.pixmap)
 }
 
 type Rgba = [f32; 4];

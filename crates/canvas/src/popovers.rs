@@ -1,5 +1,6 @@
 //! The color, font, emoji, scale and redaction pickers that open from the toolbar.
 
+use egui::text::{CCursor, CCursorRange};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Mesh, Popup, PopupCloseBehavior, Rect, RectAlign, Response,
     RichText as Label, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
@@ -32,6 +33,7 @@ pub(crate) struct Popovers {
     hsv: [f64; 3],
     hsv_color: Option<Color>,
     hex: String,
+    hex_target: Option<Target>,
     slot: usize,
     fonts: Option<Vec<String>>,
     emoji_tab: usize,
@@ -61,7 +63,8 @@ const PALETTE: [Color; 12] = [
     Color::BLACK,
 ];
 
-fn popover<R>(theme: Theme, button: &Response, padding: f32, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+/// Open a host picker with the same position, theme and dismissal as the built-in pickers.
+pub fn popover<R>(theme: Theme, button: &Response, padding: f32, content: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let frame = Frame::new()
         .fill(theme.background.into())
         .stroke(Stroke::new(1.0_f32, Color32::from(theme.icon.with_alpha(0.15))))
@@ -83,6 +86,11 @@ fn popover<R>(theme: Theme, button: &Response, padding: f32, content: impl FnOnc
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             content(ui)
         });
+    if shown.is_some() {
+        // The host handles Escape after drawing the toolbar. Dismissing the
+        // picker must not simultaneously dismiss the window beneath it.
+        button.ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+    }
     shown.map(|r| r.inner)
 }
 
@@ -93,7 +101,11 @@ fn close(ui: &Ui) {
 impl Canvas {
     pub(crate) fn color_popover(&mut self, button: &Response, target: Target) {
         let theme = self.config.theme;
-        popover(theme, button, 0.0, |ui| self.color_picker(ui, target));
+        let visible = popover(theme, button, 0.0, |ui| self.color_picker(ui, target)).is_some();
+        if !visible && self.popovers.hex_target == Some(target) {
+            // A click outside the popup can unload it before TextEdit reports a blur.
+            self.commit_hex(target);
+        }
     }
 
     fn target_color(&self, target: Target) -> Color {
@@ -111,14 +123,21 @@ impl Canvas {
 
     fn pick(&mut self, target: Target, color: Color) {
         let s = &mut self.settings;
+        let slots = &mut s.custom_colors;
+        slots.resize(SLOTS, "#00FFFFFF".into());
+        slots[self.popovers.slot] = color.with_alpha(1.0).hex_argb();
         match target {
             Target::Ink => {
-                let opacity = color.alpha();
-                return self.apply_color(color, Some(opacity));
+                return self.apply_color(color, None);
             }
             Target::Outline => {
-                (s.outline_color, s.outline_enabled) = (color, true);
-                return self.style_selected("outline color", |a| a.outline_color = Some(color));
+                s.outline_color = color;
+                return self.style_selected("outline color", |a| {
+                    a.outline_color = Some(color);
+                    if matches!(a.tool, Tool::Rectangle | Tool::Ellipse) {
+                        a.line_style = crate::LineStyle::Solid;
+                    }
+                });
             }
             Target::LoupeRing => {
                 (s.loupe_outline_color, s.loupe_outline_enabled) = (color, true);
@@ -126,11 +145,25 @@ impl Canvas {
                     (a.outline_color, a.loupe_outline) = (Some(color), true);
                 });
             }
-            Target::TextBackground => (s.text_background, s.text_background_enabled) = (color, true),
-            Target::TextOutline => (s.text_outline_color, s.text_outline_enabled) = (color, true),
-            Target::TextStroke => (s.text_stroke_color, s.text_stroke_enabled) = (color, true),
+            Target::TextBackground => s.text_background = color,
+            Target::TextOutline => s.text_outline_color = color,
+            Target::TextStroke => s.text_stroke_color = color,
         }
         self.restyle_text_box();
+    }
+
+    fn commit_hex(&mut self, target: Target) {
+        let value = self.popovers.hex.trim();
+        let digits = value.strip_prefix('#').unwrap_or(value);
+        if digits.len() == 6
+            && digits.bytes().all(|c| c.is_ascii_hexdigit())
+            && let Some(color) = Color::parse_hex(digits)
+            && color != self.target_color(target).with_alpha(1.0)
+        {
+            self.pick(target, color);
+        }
+        self.popovers.hex = self.target_color(target).hex();
+        self.popovers.hex_target = None;
     }
 
     fn color_picker(&mut self, ui: &mut Ui, target: Target) {
@@ -139,28 +172,25 @@ impl Canvas {
         const SLOT: f32 = 20.0;
         let theme = self.config.theme;
         let icon = |alpha| Color32::from(theme.icon.with_alpha(alpha));
-        let presets: Vec<Color> = match self.settings.preset_colors.iter().filter_map(|c| Color::parse_hex(c)).take(24)
-        {
-            list if list.clone().next().is_some() => list.collect(),
-            _ => PALETTE.to_vec(),
-        };
+        let presets: Vec<Color> = self.settings.preset_colors.as_ref().map_or_else(
+            || PALETTE.to_vec(),
+            |list| list.iter().filter_map(|c| Color::parse_hex(c)).take(24).collect(),
+        );
         let width = COLUMNS as f32 * (SWATCH + PAD) + PAD;
         let rows = presets.len().div_ceil(COLUMNS) as f32;
-        let height = PAD + rows * (SWATCH + PAD) + SLOT + PAD + 12.0 + PAD + 140.0 + PAD + 16.0 + PAD + 22.0 + PAD;
+        let presets_height = if rows > 0.0 { PAD + rows * (SWATCH + PAD) } else { 0.0 };
+        let height = PAD + presets_height + SLOT + PAD + 12.0 + PAD + 140.0 + PAD + 16.0 + PAD + 22.0 + PAD;
         let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let painter = ui.painter().clone();
 
-        let ink = target == Target::Ink;
         let color = self.target_color(target);
-        let opacity = if ink { self.settings.opacity } else { color.alpha() };
+        let opacity = self.settings.opacity;
         let solid = color.with_alpha(1.0);
         if self.popovers.hsv_color != Some(solid) {
             self.popovers.hsv = solid.hsv();
             self.popovers.hsv_color = Some(solid);
         }
-        let mut picked: Option<(Color, f64)> = None;
-        // Mixed colors are kept in the chosen slot; the palette's are always there anyway.
-        let mut mixed = false;
+        let mut picked = None;
 
         let mut y = area.top() + PAD;
         for (i, preset) in presets.iter().enumerate() {
@@ -174,10 +204,10 @@ impl Canvas {
                 painter.rect_stroke(r.expand(1.0), 5.0, Stroke::new(2.0_f32, icon(1.0)), StrokeKind::Middle);
             }
             if ui.interact(r, ui.id().with(("preset", i)), Sense::click()).on_hover_text(preset.hex()).clicked() {
-                picked = Some((*preset, opacity));
+                picked = Some(*preset);
             }
         }
-        y += rows * (SWATCH + PAD);
+        y += presets_height;
 
         let left = area.center().x - (SLOTS as f32 * (SLOT + PAD) - PAD) / 2.0;
         for i in 0..SLOTS {
@@ -203,7 +233,7 @@ impl Canvas {
             let r = Rect::from_center_size(center, Vec2::splat(SLOT));
             if ui.interact(r, ui.id().with(("slot", i)), Sense::click()).clicked() {
                 self.popovers.slot = i;
-                picked = saved.map(|c| (c, opacity)).or(picked);
+                picked = saved.or(picked);
             }
         }
         y += SLOT + PAD;
@@ -239,7 +269,7 @@ impl Canvas {
         );
         thumb(r, opacity);
         if let Some((t, _)) = drag(ui, r, "opacity") {
-            picked = Some((solid, t.max(0.05)));
+            self.apply_color(self.settings.color, Some(t.max(0.05)));
         }
         y += 12.0 + PAD;
 
@@ -264,8 +294,7 @@ impl Canvas {
         if hsv != [h, s, v] {
             let color = Color::from_hsv(hsv[0], hsv[1], hsv[2]);
             (self.popovers.hsv, self.popovers.hsv_color) = (hsv, Some(color));
-            picked = Some((color, opacity));
-            mixed = true;
+            picked = Some(color);
         }
         y += 16.0 + PAD;
 
@@ -274,29 +303,31 @@ impl Canvas {
         let field = Rect::from_min_max(r.min + vec2(24.0, 0.0), r.max);
         painter.rect_filled(field, 4.0, icon(0.12));
         let id = ui.id().with("hex");
-        let editing = ui.memory(|m| m.has_focus(id));
-        if !editing {
+        let editing = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
+        let cancel = editing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        if !editing || cancel {
             self.popovers.hex = solid.hex();
         }
         let edit = TextEdit::singleline(&mut self.popovers.hex).id(id).font(FontId::monospace(11.0)).frame(false);
         let response = ui.put(field.shrink2(vec2(6.0, 3.0)), edit.hint_text("#RRGGBB"));
-        if response.changed()
-            && let Some(color) =
-                Color::parse_hex(&self.popovers.hex).filter(|_| self.popovers.hex.trim_start_matches('#').len() == 6)
+        if (response.gained_focus() || response.clicked())
+            && let Some(mut state) = TextEdit::load_state(ui.ctx(), id)
         {
-            picked = Some((color, opacity));
-            mixed = true;
+            let end = CCursor::new(self.popovers.hex.chars().count());
+            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), end)));
+            state.store(ui.ctx(), id);
+        }
+        if cancel {
+            self.popovers.hex_target = None;
+            response.surrender_focus();
+        } else if response.lost_focus() {
+            self.commit_hex(target);
+        } else if response.has_focus() {
+            self.popovers.hex_target = Some(target);
         }
 
-        if let Some((color, opacity)) = picked {
-            self.pick(target, color.with_alpha(opacity));
-            if mixed {
-                let slots = &mut self.settings.custom_colors;
-                if slots.len() <= self.popovers.slot {
-                    slots.resize(self.popovers.slot + 1, "#00000000".into());
-                }
-                slots[self.popovers.slot] = color.with_alpha(1.0).hex_argb();
-            }
+        if let Some(color) = picked {
+            self.pick(target, color);
         }
     }
 
@@ -445,7 +476,7 @@ impl Canvas {
             }
         });
         if let Some(symbol) = picked {
-            self.choose_stamp(&symbol);
+            self.set_stamp_emoji(&symbol);
         }
     }
 
@@ -546,11 +577,8 @@ impl Canvas {
         let note = "Real-world lengths are estimates. They are only reliable for things in the same plane as the reference line.";
         ui.label(Label::new(self.translate(note)).size(10.0).color(Color32::from(theme.icon.with_alpha(0.55))));
         if let Some(calibration) = next {
-            let changed_unit_only = current.is_some() && calibration.is_some() && reference.is_none();
             self.set_calibration(calibration);
-            if !changed_unit_only {
-                close(ui);
-            }
+            close(ui);
         }
     }
 
@@ -572,11 +600,8 @@ impl Canvas {
         }
         self.history.checkpoint(&mut self.doc);
         self.doc.calibration = calibration;
-        let rulers: Vec<u64> = self.annotations().filter(|a| a.tool == Tool::Measure).map(|a| a.id()).collect();
-        for id in rulers {
-            if let Some(a) = self.doc.get_mut(id) {
-                a.calibration = calibration;
-            }
+        for a in self.doc.annotations.iter_mut().filter(|a| a.tool == Tool::Measure) {
+            std::sync::Arc::make_mut(a).calibration = calibration;
         }
     }
 
