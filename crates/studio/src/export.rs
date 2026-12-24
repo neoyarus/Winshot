@@ -790,6 +790,15 @@ fn mp4(
         if !sound.is_empty() {
             command.args(["-c:a", "aac", "-b:a", &AUDIO_BITRATE.to_string()]);
         }
+        let pixels = u64::from(size.0) * u64::from(size.1);
+        if encoder == "libx264" && pixels >= 2560 * 1440 {
+            // Auto threads can retain dozens of full-size frames, in addition to the lookahead.
+            let cap = if pixels >= 6_000_000 { 12 } else { 16 };
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            if cores * 3 / 2 > cap {
+                command.args(["-threads:v", &cap.to_string()]);
+            }
+        }
         command
             .args(encoder_args(encoder, bitrate, rate, settings.quality))
             // With no B-frames the last packet is the final presentation sample.
