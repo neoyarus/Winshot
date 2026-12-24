@@ -63,6 +63,7 @@ struct Pending {
     task: Task<Change>,
     message: &'static str,
 }
+const RECOGNIZING_TEXT: &str = "Recognizing text...";
 
 use frame::Preview;
 
@@ -300,6 +301,11 @@ impl Document {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
+    pub(crate) fn recognizing_text(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|work| work.message == RECOGNIZING_TEXT)
+    }
     /// Keep active tools and undo history anchored to the frozen desktop.
     pub fn reselect(&mut self, image: RgbaImage, dx: i32, dy: i32) {
         self.cancel_pending();
@@ -503,7 +509,7 @@ impl Document {
         let locale = prefs.language().to_owned();
         self.pending = Some(Pending {
             key: self.canvas.base_id(),
-            message: "Recognizing text...",
+            message: RECOGNIZING_TEXT,
             task: Task::start(move || {
                 let scan = vision::scan_with_languages(&image, &[&locale])
                     .with_context(|| tr("Text Recognition"))?;
@@ -593,7 +599,7 @@ impl Document {
                         let locale = winshot_resources::language();
                         self.pending = Some(Pending {
                             key: self.canvas.base_id(),
-                            message: "Recognizing text...",
+                            message: RECOGNIZING_TEXT,
                             task: Task::start(move || {
                                 Ok(Change::Text(vision::text_boxes(&img, &[&locale])?))
                             }),
@@ -680,7 +686,7 @@ impl Document {
         }
         let pressed = |key: Key| ctx.input(|i| i.key_pressed(key));
         if pressed(Key::Escape) {
-            if self.cancel_pending() || std::mem::take(&mut self.frame_options) {
+            if !overlay && (self.cancel_pending() || std::mem::take(&mut self.frame_options)) {
                 return None;
             }
             return Some(Edit::Close);

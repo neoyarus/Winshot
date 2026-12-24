@@ -98,8 +98,25 @@ impl Canvas {
         self.show_inner(ui, rect, false)
     }
 
+    fn mapping(&self, rect: egui::Rect) -> Mapping {
+        Mapping { rect, zoom: (rect.width() as f64 / self.canvas_rect().w.max(1e-6)).max(1e-6) }
+    }
+
+    pub fn hits_annotation_control(&self, painter: &Painter, rect: egui::Rect, p: Pos2) -> bool {
+        self.text_edit.is_none() && self.controls(self.mapping(rect)).hit(painter, p).is_some()
+    }
+
+    /// Paint existing marks over the frozen screen while the capture bounds change.
+    pub fn paint_selection_preview(&mut self, ui: &mut Ui, original: egui::Rect, selected: egui::Rect) {
+        let old = std::mem::replace(&mut self.config.interactive, false);
+        let map = self.mapping(original);
+        self.paint(ui, map, selected, false);
+        self.config.interactive = old;
+        self.controls(map).paint(ui.painter(), &self.config.theme);
+    }
+
     fn show_inner(&mut self, ui: &mut Ui, rect: egui::Rect, paint_base: bool) -> Response {
-        let map = Mapping { rect, zoom: (rect.width() as f64 / self.canvas_rect().w.max(1e-6)).max(1e-6) };
+        let map = self.mapping(rect);
         self.input.map = map;
         let id = Id::new("winshot-canvas").with(ui.id());
         let interactive = self.config.interactive;
@@ -108,7 +125,7 @@ impl Canvas {
         if interactive {
             self.handle_input(ui, &mut response, map);
         }
-        self.paint(ui, map, paint_base);
+        self.paint(ui, map, rect, paint_base);
         response
     }
 
@@ -1383,10 +1400,10 @@ impl Canvas {
         })
     }
 
-    fn paint(&mut self, ui: &mut Ui, map: Mapping, paint_base: bool) {
+    fn paint(&mut self, ui: &mut Ui, map: Mapping, selected: egui::Rect, paint_base: bool) {
         let time = ui.input(|i| i.time);
         // Annotations end at the edge of the image, as they do in the export.
-        let inside = ui.painter().with_clip_rect(ui.clip_rect().intersect(map.rect));
+        let inside = ui.painter().with_clip_rect(ui.clip_rect().intersect(selected));
         let painter = ui.painter().clone();
         let under = self.under_while_moving();
         if paint_base {
@@ -1418,13 +1435,13 @@ impl Canvas {
         let spotlights = spotlights(committed.iter().chain(&live));
         let request =
             |annotations, spotlights| Request { annotations, spotlights, under: under.1.clone(), scale: self.scale };
-        self.view.paint_committed(&inside, map, request(committed, spotlights));
+        self.view.paint_committed(&inside, map, selected, request(committed, spotlights));
 
         if let Some((a, _)) = edited {
             self.paint_text_selection(&inside, map);
             live.push(Arc::new(a));
         }
-        self.view.paint_live(&inside, map, request(live, Vec::new()), opacity);
+        self.view.paint_live(&inside, map, selected, request(live, Vec::new()), opacity);
         self.paint_caret(ui, map, time);
 
         if !self.config.interactive {

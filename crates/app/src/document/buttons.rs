@@ -107,7 +107,19 @@ pub fn symbol(
     size: Vec2,
     on: bool,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    button(ui, theme, icon, label, size, on, Sense::click())
+}
+
+fn button(
+    ui: &mut Ui,
+    theme: Theme,
+    icon: &'static str,
+    label: &str,
+    size: Vec2,
+    on: bool,
+    sense: Sense,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     let tint = Color32::from(theme.icon);
     let fill = if response.is_pointer_button_down_on() {
         Color32::from(theme.accent).gamma_multiply(0.6)
@@ -185,13 +197,19 @@ impl Document {
             for (cmd, icon, text) in buttons(overlay, &host.prefs) {
                 let active = cmd == Edit::Move && moving
                     || cmd == Edit::Translate && self.canvas.has_translation();
-                let b = symbol(
+                let is_move = cmd == Edit::Move;
+                let b = button(
                     ui,
                     theme,
                     icon,
                     &hint(cmd, text, host),
                     Vec2::splat(32.),
                     active,
+                    if is_move {
+                        Sense::drag()
+                    } else {
+                        Sense::click()
+                    },
                 );
                 if matches!(
                     cmd,
@@ -200,7 +218,10 @@ impl Document {
                     menu_mark(ui, b.rect, theme);
                 }
                 let prefs = &mut host.prefs;
-                if b.clicked() {
+                let move_pressed = is_move
+                    && b.is_pointer_button_down_on()
+                    && ui.input(|i| i.pointer.primary_pressed());
+                if move_pressed || b.clicked() {
                     action = Some(cmd);
                 }
                 if cmd == Edit::Translate {

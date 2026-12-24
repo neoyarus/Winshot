@@ -28,6 +28,7 @@ pub(crate) struct ToolbarState {
     strip: f32,
     options: f32,
     pub(crate) custom_options: bool,
+    pub(crate) selection_move: bool,
 }
 
 fn tool_look(tool: Tool) -> (&'static str, &'static str) {
@@ -134,13 +135,22 @@ impl Canvas {
         self.toolbar.custom_options
     }
 
+    pub fn set_selection_move_mode(&mut self, moving: bool) {
+        self.toolbar.selection_move = moving;
+    }
+
+    pub fn selection_move_mode(&self) -> bool {
+        self.toolbar.selection_move
+    }
+
     /// The size [`Canvas::toolbar`] takes, as of its last layout.
     pub fn toolbar_size(&self) -> Vec2 {
         let count = self.config.tools.len() as f32 + 3.0;
         let strip = count * BUTTON_SIZE + (count - 1.0) * STRIP_SPACING + 2.0 * STRIP_PADDING;
         let strip = if self.toolbar.strip > 0.0 { self.toolbar.strip } else { strip };
         let options = if self.toolbar.custom_options || self.has_options() { OPTIONS_HEIGHT + GAP } else { 0.0 };
-        vec2(strip.max(self.toolbar.options), STRIP_HEIGHT + options)
+        let row_width = if options > 0.0 { self.toolbar.options } else { 0.0 };
+        vec2(strip.max(row_width), STRIP_HEIGHT + options)
     }
 
     /// The tool whose options are shown: the selected annotation's, or the current one.
@@ -153,10 +163,11 @@ impl Canvas {
     }
 
     fn has_options(&self) -> bool {
-        !matches!(
-            self.options_tool(),
-            Tool::Select | Tool::Crop | Tool::ColorSampler | Tool::TranslateOverlay | Tool::FilledRectangle
-        )
+        !self.toolbar.selection_move
+            && !matches!(
+                self.options_tool(),
+                Tool::Select | Tool::Crop | Tool::ColorSampler | Tool::TranslateOverlay | Tool::FilledRectangle
+            )
     }
 
     fn background(&self, ui: &Ui, rect: Rect, id: &str) -> egui::layers::ShapeIdx {
@@ -187,7 +198,7 @@ impl Canvas {
             {
                 tip += &format!(" ({})", key.name());
             }
-            let on = tool == self.tool && !self.toolbar.custom_options;
+            let on = tool == self.tool && !self.toolbar.custom_options && !self.toolbar.selection_move;
             let button = if tool.is_censor() {
                 strip_button_with(&mut ui, &theme, &tip, on, paint_checkerboard)
             } else {

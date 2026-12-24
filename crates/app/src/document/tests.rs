@@ -23,6 +23,35 @@ fn marked_document() -> Result<Document> {
 }
 
 #[test]
+fn escape_during_ocr_closes_the_capture_but_only_stops_ocr_in_the_editor() -> Result<()> {
+    let prefs = Prefs::default();
+    let mut doc = marked_document()?;
+    doc.pending = Some(Pending {
+        key: doc.canvas.base_id(),
+        message: RECOGNIZING_TEXT,
+        task: Task::start(|| anyhow::bail!("OCR input is simulated")),
+    });
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        assert_eq!(doc.keys(ctx, true, &prefs), Some(Edit::Close));
+        assert!(doc.recognizing_text());
+        assert_eq!(doc.keys(ctx, false, &prefs), None);
+        assert!(!doc.busy());
+    });
+    Ok(())
+}
+
+#[test]
 fn output_adjusts_the_complete_selection_once_and_ocr_still_sees_censors() -> Result<()> {
     let mut doc = marked_document()?;
     let raw = doc.raw_composite();

@@ -301,11 +301,13 @@ impl Editor {
             let surface = Surface {
                 bounds: rect,
                 desktop: base,
+                monitor: base,
+                cursor: None,
                 windows: &[],
                 edges: None,
                 crop: true,
             };
-            crop.interact(ui, &surface, pan);
+            crop.interact(ui, &surface, pan, |_| false);
             crop.paint(
                 ui,
                 &surface,

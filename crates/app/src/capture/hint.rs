@@ -1,5 +1,13 @@
 use super::{Action, Goal, Mode, Overlay, Prefs, Region, bounded, buttons, tr};
 use egui::{self, Color32, Context, FontId, Rect, pos2, vec2};
+use std::time::Duration;
+
+#[derive(Clone)]
+struct Status {
+    message: &'static str,
+    error: bool,
+    until: f64,
+}
 
 impl Overlay {
     fn hint_colors(&self) -> (Color32, Color32) {
@@ -13,7 +21,13 @@ impl Overlay {
 
     // Only the preset button intercepts the mouse. The rest of the hint
     // belongs to the window/element or custom rectangle underneath it.
-    pub(super) fn preselect(&mut self, ctx: &Context, screen: Rect, prefs: &mut Prefs) {
+    pub(super) fn preselect(
+        &mut self,
+        ctx: &Context,
+        screen: Rect,
+        monitor: Region,
+        prefs: &mut Prefs,
+    ) {
         let (primary, fill) = self.hint_colors();
         let muted = primary.gamma_multiply(0.7);
         let (mode, tint) = match self.selection.mode {
@@ -55,7 +69,10 @@ impl Overlay {
         if !preset {
             return;
         }
-        let bounds = Region::new(0, 0, self.desktop.w, self.desktop.h);
+        let bounds = monitor
+            .clip(self.desktop)
+            .unwrap_or(self.desktop)
+            .local(self.desktop);
         egui::Area::new(egui::Id::new("capture options"))
             .movable(false)
             .fixed_pos(frame.center_bottom() - vec2(17., 42.))
@@ -111,5 +128,43 @@ impl Overlay {
         );
         paint.rect_filled(Rect::from_min_size(min, size), 6, fill);
         paint.galley(min + vec2(10., 5.), text, primary);
+    }
+
+    pub(super) fn set_status(&self, ctx: &Context, message: &'static str, error: bool) {
+        let until = ctx.input(|i| i.time) + 2.;
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("capture status"),
+                Status {
+                    message,
+                    error,
+                    until,
+                },
+            )
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn draw_status(&self, ctx: &Context, screen: Rect) {
+        let status = ctx.data(|data| data.get_temp::<Status>(egui::Id::new("capture status")));
+        let now = ctx.input(|i| i.time);
+        let Some(status) = status.filter(|status| status.until > now) else {
+            return;
+        };
+        ctx.request_repaint_after(Duration::from_secs_f64(status.until - now));
+        let (mut primary, mut fill) = self.hint_colors();
+        if status.error {
+            primary = Color32::WHITE;
+            fill = Color32::from_rgba_unmultiplied(204, 51, 51, 230);
+        }
+        let paint = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("capture status"),
+        ));
+        let text = paint.layout_no_wrap(tr(status.message), FontId::proportional(13.), primary);
+        let size = text.size() + vec2(24., 12.);
+        let min = pos2(screen.center().x - size.x / 2., screen.top() + 40.);
+        paint.rect_filled(Rect::from_min_size(min, size), 8, fill);
+        paint.galley(min + vec2(12., 6.), text, primary);
     }
 }

@@ -720,6 +720,7 @@ impl Canvas {
 
     pub fn set_tool(&mut self, tool: Tool) {
         self.toolbar.custom_options = false;
+        self.toolbar.selection_move = false;
         self.commit_text();
         self.cancel_gesture();
         if tool != Tool::Measure {
