@@ -739,7 +739,7 @@ impl View for Overlay {
     fn layout(&self) -> Layout {
         Layout::float(
             Role::Overlay,
-            format!("Winshot Â· {}", tr("Capture")),
+            format!("Winshot · {}", tr("Capture")),
             self.desktop,
             true,
         )
