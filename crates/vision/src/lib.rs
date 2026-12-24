@@ -19,7 +19,8 @@ use image::{GenericImageView, Rgba, RgbaImage, imageops};
 pub use barcode::{Barcode, detect_codes, web_url};
 pub use geometry::{Line, Rect, Word};
 pub use inference::{
-    DeviceTiming, Model, device_timing_worker, model_available, remove_background,
+    DeviceTiming, Model, device_timing_worker, model_available, prepare_redaction,
+    remove_background,
 };
 pub use pii::{PII_TYPES, pii_areas};
 pub use translate::{

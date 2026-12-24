@@ -29,6 +29,7 @@ pub(crate) struct ToolbarState {
     options: f32,
     pub(crate) custom_options: bool,
     pub(crate) selection_move: bool,
+    auto_redact: bool,
 }
 
 fn tool_look(tool: Tool) -> (&'static str, &'static str) {
@@ -122,6 +123,14 @@ impl Canvas {
             let left = area.left() + (width - wide) / 2.0;
             self.toolbar.options = self.options(ui, pos2(left, options_top), wide);
         }
+        let auto_redact = options
+            && !self.toolbar.custom_options
+            && self.config.auto_redact
+            && matches!(self.options_tool(), Tool::Pixelate | Tool::Blur);
+        if auto_redact && !self.toolbar.auto_redact {
+            self.events.push(CanvasEvent::PrepareRedaction);
+        }
+        self.toolbar.auto_redact = auto_redact;
         if before != (self.toolbar.strip, self.toolbar.options, self.toolbar.custom_options) {
             // The widths were from another set of buttons. Lay out again before anything is shown.
             ui.ctx().request_discard("the toolbar changed its width");

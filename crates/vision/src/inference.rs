@@ -1,6 +1,6 @@
 //! The optional native ONNX runtime is loaded on the first model request.
 mod devices;
-use crate::{Rect, check_image, on_white, resize_visible};
+use crate::{Rect, check_image, faces, on_white, resize_visible};
 use anyhow::{Context, Result, ensure};
 pub use devices::{DeviceTiming, device_timing_worker};
 use image::{
@@ -227,6 +227,54 @@ fn open_models(model: Model, adapter: Option<i32>) -> Result<Sessions> {
         None
     };
     Ok(Sessions { main, small_faces })
+}
+
+/// Loads the face and text models in the background and runs each once at the sizes it will meet,
+/// so the first search does not wait for that.
+pub fn prepare_redaction() {
+    static PREPARING: AtomicBool = AtomicBool::new(false);
+    if PREPARING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        for model in [Model::Faces, Model::Text] {
+            let loaded = LOADED.lock().unwrap_or_else(|error| error.into_inner())[model as usize]
+                .as_ref()
+                .is_some_and(|l| l.used.elapsed() < KEEP);
+            if !loaded
+                && model_available(model)
+                && let Err(error) = with_models(model, warm)
+            {
+                log::debug!(target: "winshot_diagnostics", "Preparing {} failed: {error:#}", model.filename());
+            }
+        }
+        PREPARING.store(false, Ordering::Release);
+    });
+}
+
+fn warm(sessions: &mut Sessions, gpu: bool) -> Result<()> {
+    let once = |session: &mut Session, count, (w, h): (u32, u32)| {
+        let (w, h) = (w as usize, h as usize);
+        run(session, vec![0.; 3 * count * w * h], count, w, h).map(drop)
+    };
+    if !gpu {
+        once(&mut sessions.main, 1, (64, 64))?;
+        return sessions
+            .small_faces
+            .as_mut()
+            .map_or(Ok(()), |s| once(s, 1, (64, 64)));
+    }
+    for (w, h) in [GPU_LARGE, GPU_SMALL] {
+        once(&mut sessions.main, 1, (w, h))?;
+        if let Some(small) = &mut sessions.small_faces {
+            once(small, 1, (2 * w, 2 * h))?;
+        }
+    }
+    if sessions.small_faces.is_some() {
+        let side = faces::CROP_SIZE as u32;
+        once(&mut sessions.main, faces::GPU_CROPS, (side, side))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn with_model<T>(

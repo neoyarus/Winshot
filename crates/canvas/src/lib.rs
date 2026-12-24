@@ -60,6 +60,8 @@ use view::View;
 pub enum CanvasEvent {
     /// Find lines of text and pass them to [`Canvas::set_text_lines`]. Asked once per image.
     RecognizeText,
+    /// The buttons that report [`CanvasEvent::Redact`] appeared: a good moment to load slow models.
+    PrepareRedaction,
     /// Find these and pass them to [`Canvas::redact_all`].
     Redact(RedactKind),
     /// Let the user pick an image file and pass it to [`Canvas::set_stamp_image`].

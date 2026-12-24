@@ -672,6 +672,7 @@ impl Document {
                         self.canvas.cancel_text_recognition();
                     }
                 }
+                CanvasEvent::PrepareRedaction => vision::prepare_redaction(),
                 CanvasEvent::Redact(kind) => self.begin_redaction(kind, &app.prefs),
                 CanvasEvent::PickStampImage => {
                     if let Some(path) = image_dialog().pick_file() {

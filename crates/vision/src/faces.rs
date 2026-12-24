@@ -15,7 +15,9 @@ use image::RgbaImage;
 use ort::session::{Session, SessionOutputs};
 
 const FACE_MEAN: [f32; 3] = [104., 117., 123.];
-const CROP_SIZE: usize = 144;
+pub(crate) const CROP_SIZE: usize = 144;
+/// A GPU always gets this many crops, the last ones empty.
+pub(crate) const GPU_CROPS: usize = 16;
 const SMALL_FACE: f32 = 32.;
 const SMALL_CONFIDENCE: f32 = 0.9;
 pub(crate) const PEOPLE_SIDE: usize = 640;
@@ -331,8 +333,8 @@ fn confirm(
 ) -> Result<Vec<Candidate>> {
     const INPUT: usize = 3 * CROP_SIZE * CROP_SIZE;
     let mut confirmed = Vec::new();
-    for batch in chosen.chunks(if gpu { 16 } else { 64 }) {
-        let count = if gpu { 16 } else { batch.len() };
+    for batch in chosen.chunks(if gpu { GPU_CROPS } else { 64 }) {
+        let count = if gpu { GPU_CROPS } else { batch.len() };
         let mut inputs = vec![0.0; count * INPUT];
         let mut frames = Vec::new();
         for (&face, tensor) in batch.iter().zip(inputs.as_chunks_mut::<INPUT>().0) {

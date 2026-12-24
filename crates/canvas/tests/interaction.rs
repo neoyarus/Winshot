@@ -449,7 +449,7 @@ fn cancelled_recognition_retries_without_replaying_old_redactions() {
     let mut h = harness(Tool::Pixelate);
     h.canvas.set_settings(Settings { censor_text_only: true, tool: Tool::Pixelate, ..Settings::default() });
     h.draw((50.0, 50.0), (300.0, 100.0));
-    assert_eq!(h.canvas.take_events(), [CanvasEvent::RecognizeText]);
+    assert_eq!(h.canvas.take_events(), [CanvasEvent::PrepareRedaction, CanvasEvent::RecognizeText]);
     h.canvas.cancel_text_recognition();
     h.draw((50.0, 200.0), (300.0, 300.0));
     assert_eq!(h.canvas.take_events(), [CanvasEvent::RecognizeText]);
@@ -464,7 +464,8 @@ fn the_text_only_censor_and_the_smart_marker_wait_for_recognized_lines() {
         Settings { censor_text_only: true, smart_marker_enabled: true, tool: Tool::Pixelate, ..Settings::default() };
     h.canvas.set_settings(settings);
     h.draw((50.0, 50.0), (300.0, 200.0));
-    assert_eq!((count(&h), h.canvas.take_events()), (0, vec![CanvasEvent::RecognizeText]));
+    assert_eq!(count(&h), 0);
+    assert_eq!(h.canvas.take_events(), [CanvasEvent::PrepareRedaction, CanvasEvent::RecognizeText]);
     h.canvas.set_tool(Tool::Marker);
     h.draw((60.0, 103.0), (200.0, 109.0));
     assert!(!h.canvas.take_events().contains(&CanvasEvent::RecognizeText), "asked once");

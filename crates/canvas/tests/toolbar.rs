@@ -116,7 +116,14 @@ fn the_censor_row_exposes_all_four_actions_only_when_enabled() {
     let mut h = harness();
     h.canvas.set_tool(Tool::Pixelate);
     h.frames(3);
-    h.canvas.take_events();
+    let prepared =
+        |h: &mut Harness| h.canvas.take_events().into_iter().filter(|e| *e == CanvasEvent::PrepareRedaction).count();
+    assert_eq!(prepared(&mut h), 1);
+    h.canvas.set_tool(Tool::Select);
+    h.frames(2);
+    h.canvas.set_tool(Tool::Pixelate);
+    h.frames(2);
+    assert_eq!(prepared(&mut h), 1);
     let row = h.rect.bottom() + 40. + STRIP_HEIGHT + 2. + OPTIONS_HEIGHT / 2.;
     for enabled in [true, false] {
         h.canvas.config.auto_redact = enabled;
