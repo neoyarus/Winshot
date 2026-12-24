@@ -197,96 +197,45 @@ fn sample(
     mean: [f32; 3],
     tensor: &mut [f32],
 ) {
-    let (width, height) = padded;
-    let area = width * height;
-    let taps = |base: f32, length: usize| -> Vec<_> {
-        (0..length)
-            .map(|i| {
-                let pos = base + (i as f32 + 0.5) / scale - 0.5;
-                let x = pos.floor() as i64;
-                let weight = pos - x as f32;
-                [(x, 1. - weight), (x + 1, weight)]
-            })
-            .collect()
+    // The source pixel at or before an output pixel, and the weight of the one after it.
+    let taps = |base: f32, length: usize| {
+        (0..length).map(move |i| {
+            let pos = base + (i as f32 + 0.5) / scale - 0.5;
+            (pos.floor() as i64, pos - pos.floor())
+        })
     };
-    let xx = taps(origin.0, output.0);
-    let yy = taps(origin.1, output.1);
-    for (v, rows) in yy.into_iter().enumerate() {
-        for (u, &columns) in xx.iter().enumerate() {
-            let i = v * width + u;
-            for (y, dy) in rows {
-                if y < 0 || y >= image.height() as i64 {
-                    continue;
-                }
-                for (x, dx) in columns {
-                    if x < 0 || x >= image.width() as i64 {
-                        continue;
-                    }
-                    let [r, g, b] = on_white(image[(x as u32, y as u32)].0);
-                    for (c, value) in [b, g, r].into_iter().enumerate() {
-                        tensor[c * area + i] += (value as f32 - mean[c]) * dx * dy;
-                    }
-                }
+    let columns: Vec<_> = taps(origin.0, output.0).collect();
+    let (first, last) = (columns[0].0, columns[output.0 - 1].0);
+    let row = |y: i64| -> Vec<[f32; 3]> {
+        let pixel = |x: i64| -> [f32; 3] {
+            if x < 0 || y < 0 || x >= image.width() as i64 || y >= image.height() as i64 {
+                return [0.; 3];
             }
-        }
-    }
-}
-
-fn double_tile(image: &RgbaImage, tile: Rect, (width, height): (usize, usize)) -> Vec<f32> {
-    let mut input = vec![0.; 3 * width * height];
-    let (b, rest) = input.split_at_mut(width * height);
-    let (g, r) = rest.split_at_mut(width * height);
-    let source_width = image.width() as usize;
-    let pixels = image.as_raw().as_chunks::<4>().0;
-    let mut rows: [_; 3] = std::array::from_fn(|_| vec![[0_u16; 3]; tile.width as usize * 2]);
-
-    // At 2× the taps are always 1/4 and 3/4. Reuse the horizontal interpolation
-    // for both vertical taps and divide by 16 only when writing the tensor.
-    let horizontal = |y: u32, row: &mut [[u16; 3]]| {
-        if y >= image.height() {
-            row.fill([0; 3]);
-            return;
-        }
-        let start = y as usize * source_width;
-        let pixels = &pixels[start..start + source_width];
-        let read = |x: usize| {
-            pixels
-                .get(x)
-                .map_or([0; 3], |&p| on_white(p).map(u16::from))
+            let [r, g, b] = on_white(image[(x as u32, y as u32)].0);
+            [b as f32 - mean[0], g as f32 - mean[1], r as f32 - mean[2]]
         };
-        let start = tile.x as usize;
-        let (mut left, mut center) = (read(start.wrapping_sub(1)), read(start));
-        for (x, pair) in (start + 1..).zip(row.as_chunks_mut::<2>().0) {
-            let right = read(x);
-            for c in 0..3 {
-                pair[0][c] = left[c] + 3 * center[c];
-                pair[1][c] = right[c] + 3 * center[c];
-            }
-            (left, center) = (center, right);
-        }
+        let pixels: Vec<_> = (first..=last + 1).map(pixel).collect();
+        let blend = |&(x, weight): &(i64, f32)| {
+            let at = (x - first) as usize;
+            let (left, right) = (pixels[at], pixels[at + 1]);
+            std::array::from_fn(|c| left[c] * (1. - weight) + right[c] * weight)
+        };
+        columns.iter().map(blend).collect()
     };
-    horizontal(tile.y.wrapping_sub(1), &mut rows[0]);
-    horizontal(tile.y, &mut rows[1]);
-    for y in 0..tile.height as usize {
-        horizontal(tile.y + y as u32 + 1, &mut rows[2]);
-        for (offset, neighbor) in [(0, &rows[0]), (1, &rows[2])] {
-            let start = (2 * y + offset) * width;
-            let span = start..start + neighbor.len();
-            let output = b[span.clone()]
-                .iter_mut()
-                .zip(&mut g[span.clone()])
-                .zip(&mut r[span]);
-            for (((b, g), r), (&[rr, gg, bb], &[rn, gn, bn])) in
-                output.zip(rows[1].iter().zip(neighbor))
-            {
-                *b = f32::from(3 * bb + bn) * (1. / 16.);
-                *g = f32::from(3 * gg + gn) * (1. / 16.);
-                *r = f32::from(3 * rr + rn) * (1. / 16.);
+    let mut rows = (i64::MIN, Vec::new(), Vec::new());
+    for (v, (y, weight)) in taps(origin.1, output.1).enumerate() {
+        if rows.0 != y {
+            // Enlarging meets most source rows more than once.
+            let above = if rows.0 == y - 1 { rows.2 } else { row(y) };
+            rows = (y, above, row(y + 1));
+        }
+        for (c, plane) in tensor.chunks_exact_mut(padded.0 * padded.1).enumerate() {
+            let out = &mut plane[v * padded.0..][..output.0];
+            for ((value, above), below) in out.iter_mut().zip(&rows.1).zip(&rows.2) {
+                *value = above[c] * (1. - weight) + below[c] * weight;
             }
         }
-        rows.rotate_left(1);
     }
-    input
 }
 
 fn propose(image: &RgbaImage, session: &mut Session, gpu: bool) -> Result<Vec<Candidate>> {
@@ -300,7 +249,9 @@ fn propose(image: &RgbaImage, session: &mut Session, gpu: bool) -> Result<Vec<Ca
         } else {
             (output.0.next_multiple_of(32), output.1.next_multiple_of(32))
         };
-        let input = double_tile(image, tile, (w, h));
+        let origin = (tile.x as f32, tile.y as f32);
+        let mut input = vec![0.; 3 * w * h];
+        sample(image, origin, 2., output, (w, h), [0.; 3], &mut input);
         let output = run(session, input, 1, w, h)?;
         for stride in [8, 16, 32] {
             let candidates = yunet_output(
