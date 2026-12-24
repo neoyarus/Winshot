@@ -83,36 +83,6 @@ fn png_keeps_straight_alpha_and_optional_icc() -> Result<()> {
 }
 
 #[test]
-fn saved_png_compresses_repeated_rows_and_keeps_clipboard_pixels() -> Result<()> {
-    let image = RgbaImage::from_fn(1024, 1024, |x, y| {
-        let row = y % 5;
-        let pattern = (x * 617 + row * 139) ^ (x * row * 541);
-        Rgba([
-            pattern as u8,
-            (pattern >> 6) as u8,
-            (pattern >> 9) as u8,
-            208,
-        ])
-    });
-    let options = Export {
-        source_scale: 1.5,
-        ..Export::default()
-    };
-    let dir = tempdir()?;
-    let path = dir.path().join("screen.png");
-    save_image(&path, &image, &options)?;
-    let saved = fs::read(path)?;
-    let clipboard = clipboard_formats(&image, &options, false)?;
-    assert_eq!(clipboard[0].0, "PNG");
-    assert!(saved.len() < clipboard[0].1.len() * 3 / 4);
-    for data in [&saved, &clipboard[0].1] {
-        assert!(contains(data, b"iCCP"));
-        assert_eq!(decode_image_with_scale(data)?, (image.clone(), 1.5));
-    }
-    Ok(())
-}
-
-#[test]
 fn jpeg_uses_white_matte_and_clamps_quality() -> Result<()> {
     let options = Export {
         format: Format::Jpeg,

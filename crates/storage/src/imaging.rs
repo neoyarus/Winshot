@@ -3,7 +3,6 @@ use anyhow::{Context, Result, anyhow, ensure};
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, RgbaImage};
-use png::DeflateCompression;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io::{Cursor, Write};
@@ -13,8 +12,6 @@ use std::sync::OnceLock;
 /// Limits for each project image, sidecar and embedded stamp.
 pub(crate) const MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_PIXELS: u64 = 128 * 1024 * 1024;
-const COMPACT_PNG: DeflateCompression = DeflateCompression::Level(1);
-const FAST_PNG: DeflateCompression = DeflateCompression::FdeflateUltraFast;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -281,40 +278,6 @@ pub(crate) fn decode_png_bounded(bytes: &[u8], max_pixels: u64) -> Result<(RgbaI
 }
 
 pub(crate) fn encode_png(image: &RgbaImage, scale: f32, profile: Option<&[u8]>) -> Result<Vec<u8>> {
-    png_bytes(image, scale, profile, file_png_compression(image)?)
-}
-
-fn file_png_compression(image: &RgbaImage) -> Result<DeflateCompression> {
-    let (w, h) = image.dimensions();
-    if image.len() < 2 * 1024 * 1024 || !(1..=16384).contains(&w) || h < 192 {
-        return Ok(FAST_PNG);
-    }
-    // A few bands distinguish repeating interface detail from captures that
-    // the faster encoder already compresses well.
-    const BANDS: u32 = 6;
-    let rows = (65536 / w).min(16);
-    let stride = w as usize * 4;
-    let mut sample = Vec::with_capacity(stride * (BANDS * rows) as usize);
-    for band in 0..BANDS {
-        let top = (u64::from(band) * u64::from(h - rows) / u64::from(BANDS - 1)) as usize;
-        sample.extend_from_slice(&image.as_raw()[top * stride..(top + rows as usize) * stride]);
-    }
-    let sample = RgbaImage::from_raw(w, BANDS * rows, sample).expect("complete PNG sample");
-    let fast = png_bytes(&sample, 1., None, FAST_PNG)?.len();
-    let compact = png_bytes(&sample, 1., None, COMPACT_PNG)?.len();
-    Ok(if compact * 8 < fast * 7 {
-        COMPACT_PNG
-    } else {
-        FAST_PNG
-    })
-}
-
-fn png_bytes(
-    image: &RgbaImage,
-    scale: f32,
-    profile: Option<&[u8]>,
-    compression: DeflateCompression,
-) -> Result<Vec<u8>> {
     let (w, h) = image.dimensions();
     check_dimensions(w, h)?;
     let mut info = png::Info::with_size(w, h);
@@ -334,7 +297,7 @@ fn png_bytes(
     });
     let mut data = Vec::new();
     let mut encoder = png::Encoder::with_info(&mut data, info)?;
-    encoder.set_deflate_compression(compression);
+    encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder.write_header()?;
     writer.write_image_data(image)?;
     writer.finish()?;
@@ -374,10 +337,10 @@ fn scaled(image: &RgbaImage, scale: f32) -> Result<Cow<'_, RgbaImage>> {
 /// Encode strictly in the requested format. Useful for uploads and clipboard
 /// data where the bytes must always match the declared MIME type.
 pub fn encode_image(image: &RgbaImage, options: &Export) -> Result<Vec<u8>> {
-    encode(scaled(image, options.scale)?.as_ref(), *options, false)
+    encode(scaled(image, options.scale)?.as_ref(), *options)
 }
 
-fn encode(image: &RgbaImage, options: Export, clipboard: bool) -> Result<Vec<u8>> {
+fn encode(image: &RgbaImage, options: Export) -> Result<Vec<u8>> {
     let profile = if options.embed_srgb {
         static SRGB: OnceLock<Vec<u8>> = OnceLock::new();
         if SRGB.get().is_none() {
@@ -390,7 +353,6 @@ fn encode(image: &RgbaImage, options: Export, clipboard: bool) -> Result<Vec<u8>
     let quality = options.quality.clamp(10, 100);
     let (width, height) = image.dimensions();
     match options.format {
-        Format::Png if clipboard => png_bytes(image, options.output_scale(), profile, FAST_PNG),
         Format::Png => encode_png(image, options.output_scale(), profile),
         Format::Jpeg => {
             let mut data = Vec::new();
@@ -503,14 +465,14 @@ pub fn save_image_with_fallback(
 
 fn encode_with_fallback(image: &RgbaImage, options: Export) -> Result<(Vec<u8>, Format)> {
     let pixels = scaled(image, options.scale)?;
-    match encode(&pixels, options, false) {
+    match encode(&pixels, options) {
         Ok(data) => Ok((data, options.format)),
         Err(_) if matches!(options.format, Format::Heic | Format::Avif) => {
             let png = Export {
                 format: Format::Png,
                 ..options
             };
-            Ok((encode(&pixels, png, false)?, png.format))
+            Ok((encode(&pixels, png)?, png.format))
         }
         Err(e) => Err(e),
     }
@@ -555,7 +517,7 @@ pub fn clipboard_formats(
     let mut data = Vec::with_capacity(3);
     if configured
         && options.format != Format::Png
-        && let Ok(bytes) = encode(&pixels, *options, true)
+        && let Ok(bytes) = encode(&pixels, *options)
     {
         data.push((options.format.display_name(), bytes));
     }
@@ -567,7 +529,6 @@ pub fn clipboard_formats(
                 format: Format::Png,
                 ..*options
             },
-            true,
         )?,
     ));
     // A negative height indicates top-down rows. Pack straight-alpha BGRA.
