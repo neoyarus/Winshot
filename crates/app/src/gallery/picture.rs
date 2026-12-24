@@ -65,9 +65,15 @@ pub fn cover((w, h): (u32, u32), (bound_w, bound_h): (u32, u32)) -> Region {
 pub fn card(image: &RgbaImage, bounds: (u32, u32), fill: bool, enlarge: bool) -> ColorImage {
     if fill {
         let area = cover(image.dimensions(), bounds);
-        let part =
-            imageops::crop_imm(image, area.x as u32, area.y as u32, area.w, area.h).to_image();
-        return resample(&part, bounds.0, bounds.1);
+        let part = imageops::crop_imm(image, area.x as u32, area.y as u32, area.w, area.h);
+        if image.pixels().all(|p| p[3] == 255) {
+            let reduced = imageops::resize(&*part, bounds.0, bounds.1, FilterType::Triangle);
+            return ColorImage::from_rgba_premultiplied(
+                [bounds.0 as usize, bounds.1 as usize],
+                reduced.as_raw(),
+            );
+        }
+        return resample(&part.to_image(), bounds.0, bounds.1);
     }
     let (mut w, mut h) = fit(image.dimensions(), bounds);
     if !enlarge {
@@ -193,6 +199,23 @@ mod tests {
         assert_eq!(card(&image, (60, 40), false, true).size, [60, 20]);
         assert_eq!(card(&image, (900, 900), false, false).size, [300, 100]);
         assert_eq!(card(&image, (900, 900), false, true).size, [900, 300]);
+    }
+
+    #[test]
+    fn cover_resamples_the_same_pixels_as_a_copied_crop() {
+        let mut image = RgbaImage::from_fn(83, 73, |x, y| {
+            Rgba([(x * 27 + y) as u8, (y * 31) as u8, (x * y) as u8, 255])
+        });
+        let bounds = (24, 16);
+        let area = cover(image.dimensions(), bounds);
+        for alpha in [255, 127, 0] {
+            image[(area.x as u32 + 14, area.y as u32 + 15)][3] = alpha;
+            let part = area.crop(&image).unwrap();
+            assert_eq!(
+                card(&image, bounds, true, true),
+                resample(&part, bounds.0, bounds.1)
+            );
+        }
     }
 
     #[test]
