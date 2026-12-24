@@ -44,7 +44,7 @@ The export panel shows a size estimate for Medium and Low when H.264 source bitr
 
 Studio opens ordinary videos directly. For a recording called `name.mp4`, it also looks for two optional files.
 
-- `name.winshot.json` contains pointer samples (`ms`, `x`, `y`, `click`) and keyboard shortcuts (`ms`, `label`).
+- `name.winshot.json` contains pointer samples (`ms`, `x`, `y`, `click`) and keystrokes (`ms`, `label`).
   The recorder's `cursor_in_video`, `clicks_in_video` and `shortcuts_in_video` flags prevent duplicate overlays.
   The optional `scale` sizes the pointer, with 1.5 corresponding to 150%. Studio also reads the earlier
   `cursorInVideo`, `clicksInVideo`, `shortcutsInVideo` and `displayScale` keys. The Windows pointer style uses

@@ -46,6 +46,56 @@ pub enum Edit {
     Paste,
     Adjust,
 }
+
+#[derive(Clone, Copy, Default)]
+struct CopyGuard {
+    down: bool,
+    last_release: Option<f64>,
+    blocked: bool,
+    move_button: Option<Rect>,
+}
+
+fn copy_guard_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("document copy guard", ctx.viewport_id()))
+}
+
+enum CopyInput {
+    Primary(egui::Pos2, bool),
+    Copy,
+}
+
+impl CopyGuard {
+    fn track(&mut self, events: &[CopyInput], time: f64, accepts: impl Fn(egui::Pos2) -> bool) {
+        self.blocked = events.iter().any(|event| matches!(event, CopyInput::Copy));
+        for event in events {
+            match *event {
+                CopyInput::Primary(pos, true) => self.down = accepts(pos),
+                CopyInput::Primary(_, false) if std::mem::take(&mut self.down) => {
+                    self.last_release = Some(time);
+                }
+                CopyInput::Copy if self.last_release.is_none_or(|last| time - last >= 0.25) => {
+                    self.blocked = false;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn control_key(event: &egui::Event, expected: Key) -> bool {
+    matches!(
+        event,
+        egui::Event::Key { key, pressed: true, modifiers, .. }
+            if *key == expected && modifiers.command_only()
+    )
+}
+
+fn is_copy_key(event: &egui::Event, modifiers: egui::Modifiers) -> bool {
+    match event {
+        egui::Event::Copy => modifiers.is_none() || modifiers.command_only(),
+        _ => control_key(event, Key::C),
+    }
+}
 pub(crate) enum Completion {
     Background(Project),
     Ocr(Box<crate::ocr::Preview>),
@@ -671,6 +721,39 @@ impl Document {
             app.prefs.merge(self.canvas.settings().to_json());
         }
     }
+    pub fn track_copy_guard(ui: &egui::Ui, bounds: Rect, blocked: bool) {
+        let ctx = ui.ctx();
+        let id = copy_guard_id(ctx);
+        let mut guard = ctx.data_mut(|data| data.get_temp::<CopyGuard>(id).unwrap_or_default());
+        let (events, time) = ui.input(|input| {
+            let events: Vec<_> = input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pos,
+                        pressed,
+                        ..
+                    } => Some(CopyInput::Primary(*pos, *pressed)),
+                    _ if is_copy_key(event, input.modifiers) => Some(CopyInput::Copy),
+                    _ => None,
+                })
+                .collect();
+            (events, input.time)
+        });
+        let move_button = guard.move_button.take();
+        guard.track(&events, time, |pos| {
+            !blocked
+                && bounds.contains(pos)
+                && (move_button.is_some_and(|button| button.contains(pos))
+                    || ctx
+                        .layer_id_at(pos)
+                        .is_none_or(|layer| layer == ui.layer_id()))
+        });
+        ctx.data_mut(|data| data.insert_temp(id, guard));
+    }
+
     pub fn keys(&mut self, ctx: &egui::Context, overlay: bool, prefs: &Prefs) -> Option<Edit> {
         if self.canvas.is_editing_text()
             || ctx.wants_keyboard_input()
@@ -688,19 +771,24 @@ impl Document {
         if self.busy() {
             return None;
         }
-        let (cmd, alt, shift, copy, paste) = ctx.input(|i| {
-            (
-                i.modifiers.command,
-                i.modifiers.alt,
-                i.modifiers.shift,
-                i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
-                i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
-            )
-        });
-        if copy || (cmd && pressed(Key::C) && self.canvas.selection().is_empty()) {
-            return Some(Edit::Output(Output::Copy));
+        let (cmd, alt, shift) =
+            ctx.input(|i| (i.modifiers.command, i.modifiers.alt, i.modifiers.shift));
+        let copy = ctx.input(|i| i.events.iter().any(|event| is_copy_key(event, i.modifiers)));
+        if copy && self.canvas.selection().is_empty() {
+            let id = copy_guard_id(ctx);
+            let blocked = ctx
+                .data(|data| data.get_temp::<CopyGuard>(id))
+                .is_some_and(|guard| guard.blocked);
+            if !blocked {
+                return Some(Edit::Output(Output::Copy));
+            }
         }
-        if paste || cmd && pressed(Key::V) {
+        if ctx.input(|i| {
+            i.events.iter().any(|event| match event {
+                egui::Event::Paste(_) => i.modifiers.is_none() || i.modifiers.command_only(),
+                _ => control_key(event, Key::V),
+            })
+        }) {
             return Some(Edit::Paste);
         }
         if cmd && pressed(Key::S) {
@@ -732,10 +820,11 @@ impl Document {
             i.events.iter().find_map(|e| match e {
                 egui::Event::Key {
                     key,
+                    modifiers,
                     pressed: true,
                     repeat: false,
                     ..
-                } => Some(*key),
+                } if !modifiers.command && !modifiers.alt => Some(*key),
                 _ => None,
             })
         });

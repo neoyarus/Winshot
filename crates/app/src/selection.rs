@@ -598,6 +598,9 @@ impl Selection {
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
     }
+    pub fn anchored(&self) -> bool {
+        self.drag.is_some_and(|drag| drag.anchored)
+    }
     fn candidate(&mut self, ui: &Ui, s: &Surface, pixel: (i32, i32)) -> Option<Region> {
         if self.mode == Mode::Off || s.crop {
             return None;

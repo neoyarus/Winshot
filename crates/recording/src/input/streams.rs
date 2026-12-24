@@ -1,5 +1,5 @@
 //! Merge optional administrator events with the recorder's local input.
-//! Both sources report completed shortcuts and clicks in physical pixels.
+//! Only the local recording hook produces ordinary keys and modifier changes.
 
 use crate::{Config, Region, clock};
 use std::{collections::VecDeque, sync::mpsc::Sender};
@@ -8,15 +8,75 @@ use winshot_elevated::{RecordingEvent, RecordingGuard, subscribe_recording};
 #[derive(Clone)]
 pub struct Input {
     pub time: i64,
-    pub event: RecordingEvent,
+    pub event: Event,
     elevated: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum Event {
+    Click { x: i32, y: i32, button: u8 },
+    Key { modifiers: Modifiers, text: String },
+    Modifiers(Modifiers),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers(pub u8);
+
+impl Modifiers {
+    pub const CTRL: u8 = 1;
+    pub const ALT: u8 = 2;
+    pub const SHIFT: u8 = 4;
+    pub const WIN: u8 = 8;
+    pub const CAPS: u8 = 16;
+    pub const ALT_GR: u8 = 32;
+
+    const LABELS: [(u8, &str); 5] = [
+        (Self::CTRL, "Ctrl"),
+        (Self::ALT, "Alt"),
+        (Self::SHIFT, "Shift"),
+        (Self::WIN, "Win"),
+        (Self::CAPS, "Caps Lock"),
+    ];
+
+    pub fn shortcut(self) -> bool {
+        self.0 & (Self::CTRL | Self::ALT | Self::WIN) != 0
+    }
+
+    pub fn label(self, text: &str, separator: &str) -> String {
+        Self::LABELS
+            .into_iter()
+            .filter(|(bit, _)| self.0 & bit != 0)
+            .map(|(_, name)| name)
+            .chain((!text.is_empty()).then_some(text))
+            .collect::<Vec<_>>()
+            .join(separator)
+    }
+}
+
+impl From<RecordingEvent> for Event {
+    fn from(event: RecordingEvent) -> Self {
+        match event {
+            RecordingEvent::Click { x, y, button } => Self::Click { x, y, button },
+            RecordingEvent::Shortcut { mut keys } => {
+                let text = keys.pop().unwrap_or_default();
+                let modifiers = Modifiers::LABELS
+                    .into_iter()
+                    .filter(|(_, label)| keys.iter().any(|key| key == label))
+                    .fold(0, |mask, (bit, _)| mask | bit);
+                Self::Key {
+                    modifiers: Modifiers(modifiers),
+                    text,
+                }
+            }
+        }
+    }
+}
+
 impl Input {
-    pub fn local(event: RecordingEvent) -> Self {
+    pub fn local(event: impl Into<Event>) -> Self {
         Self {
             time: clock::now(),
-            event,
+            event: event.into(),
             elevated: false,
         }
     }
@@ -24,8 +84,9 @@ impl Input {
     pub fn for_tracker(&self, config: &Config, poll_buttons: bool) -> bool {
         match &self.event {
             // The tracker already samples buttons when the local hook failed.
-            RecordingEvent::Click { .. } => !poll_buttons,
-            RecordingEvent::Shortcut { .. } => config.record_shortcuts,
+            Event::Click { .. } => !poll_buttons,
+            Event::Key { .. } => config.record_shortcuts,
+            Event::Modifiers(_) => false,
         }
     }
 }
@@ -35,10 +96,19 @@ pub struct RecordingScope {
     area: [i32; 4],
     pub clicks: bool,
     pub shortcuts: bool,
+    pub keyboard: Option<Keyboard>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Keyboard {
+    pub show_all: bool,
+    pub editable: bool,
 }
 
 impl RecordingScope {
     pub fn new(config: &Config, region: Region) -> Self {
+        let editable = config.write_sidecar && config.record_shortcuts;
+        let shortcuts = config.show_shortcuts || editable;
         Self {
             area: [
                 region.x,
@@ -47,7 +117,11 @@ impl RecordingScope {
                 region.y.saturating_add_unsigned(region.height),
             ],
             clicks: config.write_sidecar || config.highlight_clicks,
-            shortcuts: config.show_shortcuts || (config.write_sidecar && config.record_shortcuts),
+            shortcuts,
+            keyboard: shortcuts.then_some(Keyboard {
+                show_all: config.show_all_keystrokes,
+                editable,
+            }),
         }
     }
 
@@ -56,7 +130,7 @@ impl RecordingScope {
             if self.accepts(&event) {
                 let _ = send.send(Input {
                     time: clock::now(),
-                    event,
+                    event: event.into(),
                     elevated: true,
                 });
             }
@@ -91,7 +165,7 @@ impl RecentInputs {
         if let Some(index) = self
             .0
             .iter()
-            .position(|old| old.elevated != input.elevated && old.event == input.event)
+            .position(|old| old.elevated != input.elevated && same_event(&old.event, &input.event))
         {
             self.0.remove(index);
             return true;
@@ -101,6 +175,22 @@ impl RecentInputs {
         }
         self.0.push_back(input.clone());
         false
+    }
+}
+
+fn same_event(a: &Event, b: &Event) -> bool {
+    match (a, b) {
+        (
+            Event::Key {
+                modifiers: am,
+                text: at,
+            },
+            Event::Key {
+                modifiers: bm,
+                text: bt,
+            },
+        ) => am == bm && at.eq_ignore_ascii_case(bt),
+        _ => a == b,
     }
 }
 
@@ -204,13 +294,13 @@ mod tests {
         }
         let mut input = Input {
             time: 0,
-            event: shortcut(&["Ctrl", "S"]),
+            event: shortcut(&["Ctrl", "S"]).into(),
             elevated: true,
         };
         assert!(!input.for_tracker(&config, false));
         config.record_shortcuts = true;
         assert!(input.for_tracker(&config, false));
-        input.event = click(1);
+        input.event = click(1).into();
         assert!(input.for_tracker(&config, false));
         assert!(!input.for_tracker(&config, true));
     }
@@ -218,11 +308,11 @@ mod tests {
     #[test]
     fn matches_once_across_sources_and_preserves_repeats() {
         let mut seen = RecentInputs::default();
-        let mut duplicate = |millis: i64, elevated, event| {
+        let mut duplicate = |millis: i64, elevated, event: RecordingEvent| {
             seen.duplicate(&Input {
                 time: millis * (clock::SECOND / 1000),
                 elevated,
-                event,
+                event: event.into(),
             })
         };
         assert!(!duplicate(0, false, click(1)));
@@ -238,5 +328,30 @@ mod tests {
         assert!(duplicate(103, false, keys()));
         assert!(duplicate(104, false, keys()));
         assert!(!duplicate(105, false, keys()));
+    }
+
+    #[test]
+    fn all_keys_needs_show_keystrokes_and_modifier_updates_never_reach_the_sidecar() {
+        let mut config = Config {
+            show_all_keystrokes: true,
+            ..Config::default()
+        };
+        assert!(RecordingScope::new(&config, AREA).keyboard.is_none());
+        config.show_shortcuts = true;
+        let keyboard = RecordingScope::new(&config, AREA).keyboard.unwrap();
+        assert!(keyboard.show_all && !keyboard.editable);
+        config.show_shortcuts = false;
+        config.write_sidecar = true;
+        config.record_shortcuts = true;
+        let keyboard = RecordingScope::new(&config, AREA).keyboard.unwrap();
+        assert!(keyboard.show_all && keyboard.editable);
+        let typed = Input::local(Event::Key {
+            modifiers: Modifiers::default(),
+            text: "a".into(),
+        });
+        let held = Input::local(Event::Modifiers(Modifiers(Modifiers::SHIFT)));
+        assert!(typed.for_tracker(&config, false));
+        assert!(!held.for_tracker(&config, false));
+        assert!(!RecordingScope::new(&config, AREA).accepts(&shortcut(&["a"])));
     }
 }

@@ -3,6 +3,7 @@
 use crate::{
     clock::SECOND,
     config::{Region, WebcamShape},
+    input::Event,
     pixels::{Bitmap, Patch},
 };
 use std::{
@@ -11,6 +12,7 @@ use std::{
 };
 use windows::Win32::{Foundation::RECT, Graphics::Gdi::*};
 use windows::core::w;
+use winshot_resources::tr;
 
 const RING: i64 = 3 * SECOND / 10;
 const LABEL_HOLD: i64 = 3 * SECOND / 2;
@@ -24,7 +26,8 @@ pub struct Effects {
     /// Physical pixels per 1/96 inch.
     scale: f32,
     rings: Vec<(i64, i32, i32)>,
-    label: Option<(i64, Patch)>,
+    label: Option<(i64, Patch, bool)>,
+    label_revision: u64,
     camera: Option<Patch>,
     camera_frames: u64,
 }
@@ -37,6 +40,7 @@ impl Effects {
             scale,
             rings: Vec::new(),
             label: None,
+            label_revision: 0,
             camera: None,
             camera_frames: 0,
         }
@@ -49,7 +53,43 @@ impl Effects {
         }
     }
 
-    pub fn shortcut(&mut self, time: i64, label: &str) {
+    pub fn keystroke(&mut self, time: i64, event: &Event, show_all: bool) -> bool {
+        match event {
+            Event::Key { modifiers, text } if show_all || modifiers.shortcut() => {
+                let text = if text == "Space" {
+                    tr("Space")
+                } else if text.encode_utf16().count() == 1 {
+                    let upper = text.to_uppercase();
+                    if upper.encode_utf16().count() == 1 {
+                        upper
+                    } else {
+                        text.clone()
+                    }
+                } else {
+                    text.clone()
+                };
+                self.set_label(time, &modifiers.label(&text, " "), false);
+                true
+            }
+            Event::Modifiers(modifiers) if show_all => {
+                if self.label.as_ref().is_some_and(|(_, _, held)| !held)
+                    && self.label_opacity(time) >= 0.1
+                {
+                    return false;
+                }
+                self.set_label(time, &modifiers.label("", " "), true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn set_label(&mut self, time: i64, label: &str, held: bool) {
+        self.label_revision += 1;
+        if label.is_empty() {
+            self.label = None;
+            return;
+        }
         let limit = self.width.saturating_sub(16).max(16);
         let mut image = pill(label, self.scale);
         if image.width > limit {
@@ -62,7 +102,7 @@ impl Effects {
             image: Arc::new(image),
             opacity: 1.0,
         };
-        self.label = Some((time, patch));
+        self.label = Some((time, patch, held));
     }
 
     /// Shows a camera picture that [`bubble`] already shaped. `None` removes it.
@@ -77,10 +117,14 @@ impl Effects {
     }
 
     fn label_opacity(&self, time: i64) -> f32 {
-        self.label.as_ref().map_or(0.0, |(start, _)| {
-            let fading = time - start - LABEL_HOLD;
-            (1.0 - fading as f32 / LABEL_FADE as f32).clamp(0.0, 1.0)
-        })
+        match self.label {
+            None => 0.0,
+            Some((_, _, true)) => 1.0,
+            Some((start, _, false)) => {
+                let fading = time - start - LABEL_HOLD;
+                (1.0 - fading as f32 / LABEL_FADE as f32).clamp(0.0, 1.0)
+            }
+        }
     }
 
     /// Changes whenever the drawing changes, and is 0 when there is nothing to draw.
@@ -100,7 +144,7 @@ impl Effects {
         rings.hash(&mut hash);
         opacity.hash(&mut hash);
         if opacity > 0 {
-            self.label.as_ref().map(|label| label.0).hash(&mut hash);
+            self.label_revision.hash(&mut hash);
         }
         self.camera_frames.hash(&mut hash);
         hash.finish() | 1
@@ -112,7 +156,7 @@ impl Effects {
             || self
                 .label
                 .as_ref()
-                .is_some_and(|label| time - label.0 < LABEL_HOLD + LABEL_FADE)
+                .is_some_and(|(start, _, held)| !held && time - start < LABEL_HOLD + LABEL_FADE)
     }
 
     pub fn patches(&self, time: i64) -> Vec<Patch> {
@@ -124,7 +168,7 @@ impl Effects {
             }
         }
         let opacity = self.label_opacity(time);
-        if let Some((_, patch)) = &self.label
+        if let Some((_, patch, _)) = &self.label
             && opacity > 0.0
         {
             patches.push(Patch {
@@ -329,7 +373,7 @@ mod tests {
     #[test]
     fn labels_hold_then_fade() {
         let mut effects = Effects::new(640, 360, 1.5);
-        effects.shortcut(0, "Ctrl Shift S");
+        effects.set_label(0, "Ctrl Shift S", false);
         let patch = &effects.patches(1)[0];
         assert!(patch.x > 0 && patch.x as usize + patch.image.width < 640);
         assert_eq!(patch.y as usize + patch.image.height, 300);
@@ -341,7 +385,7 @@ mod tests {
         assert_eq!(effects.signature(LABEL_HOLD + LABEL_FADE), 0);
 
         let mut narrow = Effects::new(200, 100, 2.0);
-        narrow.shortcut(0, "Ctrl Alt Shift Page Down");
+        narrow.set_label(0, "Ctrl Alt Shift Page Down", false);
         assert!(narrow.patches(1)[0].image.width <= 200);
     }
 

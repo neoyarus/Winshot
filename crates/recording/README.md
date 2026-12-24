@@ -75,8 +75,9 @@ the MP4 entry point and calls the conversion or mixing functions separately for 
 | `show_cursor` | true | Draws the pointer into the video. |
 | `highlight_clicks` | false | Draws a ring at each click into the video. |
 | `show_shortcuts` | false | Draws shortcut labels into the video. |
+| `show_all_keystrokes` | false | Includes ordinary keys and held modifiers in the live and baked overlays when keystrokes are enabled. |
 | `write_sidecar` | true | Writes the JSON file described below. |
-| `record_shortcuts` | false | Adds shortcut labels to that file. |
+| `record_shortcuts` | false | Adds completed keystrokes to that file for Studio. |
 | `webcam` | `None` | Device, shape, position, size, mirroring, and `Baked` or `SeparateFile`. |
 | `gif` | 15 fps, scale 1 | Used for `.gif` paths, which have no sound and no sidecar. |
 
@@ -142,16 +143,15 @@ Saved beside an MP4 as `video.with_extension("winshot.json")`:
   one timestamp. Long tracks are thinned to at most 50,000 samples, keeping the first and last positions.
 - Readers should ignore fields they do not know.
 
-### Shortcut privacy
+### Keystroke recording
 
-Winshot follows shortcuts only when you enable `show_shortcuts` or both `write_sidecar` and `record_shortcuts`.
-Showing shortcuts in the video alone keeps them out of the sidecar. Winshot labels shortcuts with Ctrl, Alt or Win.
-It also shows non-text editing and navigation commands and F1 through F24, including with Shift. Ordinary typing,
-Space on its own, Shift-only typing and AltGr characters are excluded.
+Winshot follows keystrokes during a recording when you enable `show_shortcuts` or both `write_sidecar` and
+`record_shortcuts`. The overlay shows combinations with Ctrl, Alt or Win by default. The all-keystrokes mode
+also shows typing, standalone commands and held modifiers. Editable recordings store completed keys, including
+ordinary typing, for Studio. Held modifier indicators are shown during recording.
 
-If you have enabled the optional administrator helper, the same settings apply to administrator windows. The recorder
-accepts only completed shortcut labels and clicks inside the recording region from the helper. Local recording
-continues if the helper is unavailable.
+The optional administrator helper supplies shortcut and special-key labels, plus clicks inside the recording
+region. Local recording continues if the helper is unavailable.
 
 ## How it works
 

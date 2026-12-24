@@ -23,6 +23,80 @@ fn marked_document() -> Result<Document> {
 }
 
 #[test]
+fn document_copy_and_paste_require_control_without_shift_or_alt() -> Result<()> {
+    use egui::{Context, Event, Modifiers, RawInput};
+    let mut prefs = Prefs::default();
+    ToolAction::Copy.set_key(&mut prefs, "c");
+    let mut doc = marked_document()?;
+    for overlay in [false, true] {
+        let ctx = Context::default();
+        let control = Modifiers::CTRL | Modifiers::COMMAND;
+        for (key, modifiers, expected) in [
+            (Key::C, control, Some(Edit::Output(Output::Copy))),
+            (Key::V, control, Some(Edit::Paste)),
+            (Key::C, control | Modifiers::SHIFT, None),
+            (Key::V, control | Modifiers::ALT, None),
+            (Key::Insert, control, None),
+            (Key::Insert, Modifiers::SHIFT, None),
+            (Key::Delete, Modifiers::SHIFT, None),
+        ] {
+            let mut command = None;
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        modifiers,
+                        pressed: true,
+                        repeat: false,
+                    }],
+                    // A key and modifier release can arrive in the same frame.
+                    modifiers: Modifiers::NONE,
+                    ..Default::default()
+                },
+                |ctx| command = doc.keys(ctx, overlay, &prefs),
+            );
+            assert_eq!(command, expected, "{key:?} {modifiers:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn copy_guard_uses_a_tracked_primary_release_in_event_order() {
+    let mut guard = CopyGuard::default();
+    let p = egui::Pos2::ZERO;
+    guard.track(&[CopyInput::Primary(p, false), CopyInput::Copy], 0., |_| {
+        true
+    });
+    assert!(!guard.blocked);
+    guard.track(
+        &[
+            CopyInput::Primary(p, true),
+            CopyInput::Copy,
+            CopyInput::Primary(p, false),
+        ],
+        1.,
+        |_| true,
+    );
+    assert!(!guard.blocked, "copy preceded the release");
+    guard.track(&[CopyInput::Copy], 1.249, |_| true);
+    assert!(guard.blocked);
+    guard.track(&[CopyInput::Copy], 1.25, |_| true);
+    assert!(!guard.blocked);
+    guard.track(
+        &[
+            CopyInput::Primary(p, true),
+            CopyInput::Primary(p, false),
+            CopyInput::Copy,
+        ],
+        2.,
+        |_| false,
+    );
+    assert!(!guard.blocked, "the canvas did not own the press");
+}
+
+#[test]
 fn output_adjusts_the_complete_selection_once_and_ocr_still_sees_censors() -> Result<()> {
     let mut doc = marked_document()?;
     let raw = doc.raw_composite();

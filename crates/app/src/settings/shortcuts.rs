@@ -714,4 +714,32 @@ mod tests {
         );
         assert_eq!(Target::Command(Command::Undo).shown(&p), ["Ctrl+Alt+U"]);
     }
+
+    #[test]
+    fn shortcut_recorders_use_insert_and_delete_as_keys_instead_of_clipboard_actions() {
+        let mut prefs = Prefs::default();
+        let control = Modifiers::CTRL | Modifiers::COMMAND;
+        for (key, modifiers, code) in [
+            (Key::Insert, control, 0x2d),
+            (Key::Insert, Modifiers::SHIFT, 0x2d),
+            (Key::Delete, Modifiers::SHIFT, 0x2e),
+        ] {
+            for target in [
+                Target::Command(Command::Undo),
+                Target::Tool(ToolAction::Copy),
+            ] {
+                let saved = target.shown(&prefs);
+                let mut recorder = Recorder::new(target, 0);
+                assert_eq!(recorder.key(&mut prefs, key, modifiers), Step::Wait);
+                assert_eq!(target.shown(&prefs), saved);
+            }
+            let mut global_recorder = Recorder::new(Target::Global(Action::Area), 0);
+            let modifiers = keys::flags(modifiers);
+            assert_eq!(
+                global_recorder.press(&mut prefs, Press::Key { code, modifiers }),
+                Step::Stop
+            );
+            assert_eq!(global(&prefs, Action::Area)[0], Chord::new(code, modifiers));
+        }
+    }
 }

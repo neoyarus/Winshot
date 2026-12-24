@@ -1,15 +1,12 @@
-//! A recording-only preview of the same limited inputs the encoder receives.
-//! Only small visible patches cross the UI boundary. No screen pixels, extra
-//! input hooks or general text are used.
+//! A recording-only preview of the same effects the encoder receives.
 use crate::{
     Region, clock,
     effects::Effects,
-    input::Input,
+    input::{Event, Input},
     pixels::{Area, Patch},
 };
 use anyhow::{Result, ensure};
 use std::sync::mpsc::Receiver;
-use winshot_elevated::RecordingEvent;
 
 /// One clipped click or shortcut overlay in physical desktop coordinates.
 pub struct OverlayFrame {
@@ -38,6 +35,7 @@ pub struct LiveEffects {
     effects: Effects,
     clicks: bool,
     shortcuts: bool,
+    show_all: bool,
     last: u64,
 }
 
@@ -48,6 +46,7 @@ impl LiveEffects {
         scale: f32,
         clicks: bool,
         shortcuts: bool,
+        show_all: bool,
     ) -> Self {
         Self {
             incoming,
@@ -63,6 +62,7 @@ impl LiveEffects {
             ),
             clicks,
             shortcuts,
+            show_all,
             last: 0,
         }
     }
@@ -76,7 +76,7 @@ impl LiveEffects {
         let r = self.region;
         for input in self.incoming.try_iter().take(32) {
             match input.event {
-                RecordingEvent::Click {
+                Event::Click {
                     x,
                     y,
                     button: 1 | 2,
@@ -87,8 +87,8 @@ impl LiveEffects {
                         self.effects.click(input.time, x, y);
                     }
                 }
-                RecordingEvent::Shortcut { keys } if self.shortcuts => {
-                    self.effects.shortcut(input.time, &keys.join(" "));
+                event if self.shortcuts => {
+                    self.effects.keystroke(input.time, &event, self.show_all);
                 }
                 _ => {}
             }
@@ -124,9 +124,11 @@ impl LiveEffects {
 mod tests {
     use super::*;
     use crate::clock::SECOND;
+    use crate::input::Modifiers;
     use std::sync::mpsc::{Sender, channel};
+    use winshot_elevated::RecordingEvent;
 
-    fn fixture(clicks: bool, keys: bool) -> (Sender<Input>, LiveEffects) {
+    fn fixture(clicks: bool, keys: bool, all: bool) -> (Sender<Input>, LiveEffects) {
         let (tx, rx) = channel();
         let r = Region {
             x: -720,
@@ -134,7 +136,7 @@ mod tests {
             width: 720,
             height: 320,
         };
-        (tx, LiveEffects::new(rx, r, 2., clicks, keys))
+        (tx, LiveEffects::new(rx, r, 2., clicks, keys, all))
     }
     fn event(tx: &Sender<Input>, event: RecordingEvent) {
         let mut sample = Input::local(event);
@@ -179,7 +181,7 @@ mod tests {
 
     #[test]
     fn click_preview_clips_on_negative_displays_and_expires_in_300_ms() {
-        let (tx, mut preview) = fixture(true, false);
+        let (tx, mut preview) = fixture(true, false, false);
         event(&tx, shortcut());
         event(&tx, click(-721, 5));
         assert!(preview.at(0).is_none());
@@ -205,7 +207,7 @@ mod tests {
 
     #[test]
     fn preview_accepts_only_enabled_effects_and_reuses_the_unchanged_shortcut() {
-        let (tx, mut preview) = fixture(false, true);
+        let (tx, mut preview) = fixture(false, true, false);
         event(&tx, click(-360, 0));
         assert!(preview.at(0).is_none());
         event(&tx, shortcut());
@@ -218,5 +220,51 @@ mod tests {
         fade.write_bgra(&mut pixels).unwrap();
         assert!(pixels.iter().copied().max().unwrap() < 100);
         assert!(preview.at(3 * SECOND).unwrap().is_empty());
+    }
+
+    #[test]
+    fn all_keys_preview_matches_baked_effects_and_preserves_a_fading_combination() {
+        for all in [false, true] {
+            let (tx, mut preview) = fixture(false, true, all);
+            let mut baked = Effects::new(720, 320, 2.);
+            let mut send = |time, event: Event| {
+                let mut input = Input::local(event.clone());
+                input.time = time;
+                baked.keystroke(time, &event, all);
+                tx.send(input).unwrap();
+            };
+            let shift = Modifiers(Modifiers::SHIFT);
+            send(0, Event::Modifiers(shift));
+            assert_eq!(preview.at(0).is_some(), all);
+            assert!(
+                preview.at(3 * SECOND).is_none(),
+                "held labels should not fade"
+            );
+            send(
+                3 * SECOND,
+                Event::Key {
+                    modifiers: shift,
+                    text: "a".into(),
+                },
+            );
+            let frames = preview.at(3 * SECOND);
+            assert_eq!(frames.is_some(), all);
+            send(4 * SECOND, Event::Modifiers(Modifiers::default()));
+            assert!(
+                preview.at(4 * SECOND).is_none(),
+                "releasing Shift cannot replace a visible key"
+            );
+            assert_eq!(baked.patches(4 * SECOND).len(), usize::from(all));
+            if let Some(frames) = frames {
+                let frame = &frames[0];
+                let patch = baked.patches(4 * SECOND).pop().unwrap();
+                let mut live = vec![0; frame.area.width * frame.area.height * 4];
+                let mut video = live.clone();
+                frame.write_bgra(&mut live).unwrap();
+                patch.blend(&mut video, frame.area.width * 4, frame.area);
+                assert_eq!(live, video);
+                assert!(preview.at(6 * SECOND).unwrap().is_empty());
+            }
+        }
     }
 }

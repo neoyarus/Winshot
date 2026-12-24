@@ -10,6 +10,7 @@ pub(crate) use placement::CameraTrack;
 use serde::Deserialize;
 pub(crate) use shapes::CursorImages;
 use std::path::{Path, PathBuf};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Deserialize)]
 #[serde(default)]
@@ -618,6 +619,7 @@ pub fn key_labels(keys: &[Key], shortcuts_only: bool) -> Vec<Label> {
     const HOLD: f64 = 1.4;
     const JOIN: f64 = 1.3;
     const MAX_TYPED: usize = 24;
+    let space = winshot_resources::tr("Space");
     let mut labels: Vec<Label> = vec![];
     let mut typing: Option<(f64, String)> = None;
     let flush = |typing: &mut Option<(f64, String)>, labels: &mut Vec<Label>| {
@@ -632,16 +634,24 @@ pub fn key_labels(keys: &[Key], shortcuts_only: bool) -> Vec<Label> {
     for key in keys {
         let (modifiers, name) = split_shortcut(&key.label);
         let shortcut = modifiers.iter().any(|m| *m != "Shift");
-        let character = if name.eq_ignore_ascii_case("space") {
+        let character = if name == "Space" || name == space {
             " "
         } else {
             name
         };
-        // The Windows timeline also uses single-glyph labels for commands.
-        // Keep adjacent arrows separate and preserve Shift on selection moves.
         let command = matches!(
             name,
-            "↩" | "⇥"
+            "Backspace"
+                | "Tab"
+                | "Enter"
+                | "Esc"
+                | "Page Up"
+                | "Page Down"
+                | "End"
+                | "Home"
+                | "Delete"
+                | "↩"
+                | "⇥"
                 | "⌫"
                 | "⌦"
                 | "⎋"
@@ -653,13 +663,21 @@ pub fn key_labels(keys: &[Key], shortcuts_only: bool) -> Vec<Label> {
                 | "↘"
                 | "⇞"
                 | "⇟"
-        );
-        let typed = !shortcut && !command && character.chars().count() == 1;
-        if !typed {
+        ) || name
+            .strip_prefix('F')
+            .and_then(|number| number.parse::<u8>().ok())
+            .is_some_and(|number| (1..=24).contains(&number));
+        if shortcut || command {
             flush(&mut typing, &mut labels);
             if shortcut || !shortcuts_only {
-                let name = if name.chars().count() == 1 {
-                    name.to_uppercase()
+                let name = if name.graphemes(true).count() == 1 {
+                    name.chars()
+                        .map(|c| {
+                            let mut upper = c.to_uppercase();
+                            let first = upper.next().unwrap_or(c);
+                            if upper.next().is_none() { first } else { c }
+                        })
+                        .collect::<String>()
                 } else {
                     name.into()
                 };
@@ -688,12 +706,12 @@ pub fn key_labels(keys: &[Key], shortcuts_only: bool) -> Vec<Label> {
                     text: text.clone(),
                 });
                 let text = text + character;
-                let count = text.chars().count();
-                let text = if count > MAX_TYPED {
-                    format!(
-                        "…{}",
-                        text.chars().skip(count - MAX_TYPED + 1).collect::<String>()
-                    )
+                let starts: Vec<_> = text
+                    .grapheme_indices(true)
+                    .map(|(start, _)| start)
+                    .collect();
+                let text = if starts.len() > MAX_TYPED {
+                    format!("…{}", &text[starts[starts.len() - MAX_TYPED + 1]..])
                 } else {
                     text
                 };
@@ -938,5 +956,32 @@ mod tests {
             "joined labels do not flicker"
         );
         assert!(active_label(2.5, &labels).is_none());
+    }
+
+    #[test]
+    fn editable_keystrokes_join_layout_text_without_splitting_graphemes() {
+        let glyph = "a\u{301}";
+        let mut keys = (0..25)
+            .map(|i| Key {
+                time: f64::from(i) / 10.0,
+                label: glyph.into(),
+            })
+            .collect::<Vec<_>>();
+        keys.push(Key {
+            time: 3.0,
+            label: "Shift+F24".into(),
+        });
+        keys.push(Key {
+            time: 3.1,
+            label: "Ctrl+Alt+@".into(),
+        });
+        let labels = key_labels(&keys, false);
+        assert_eq!(labels[23].text, glyph.repeat(24));
+        assert_eq!(labels[24].text, format!("…{}", glyph.repeat(23)));
+        assert_eq!(labels[25].text, "Shift F24");
+        assert_eq!(labels[26].text, "Ctrl Alt @");
+        let shortcuts = key_labels(&keys, true);
+        assert_eq!(shortcuts.len(), 1);
+        assert_eq!(shortcuts[0].text, "Ctrl Alt @");
     }
 }

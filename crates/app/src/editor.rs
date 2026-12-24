@@ -292,6 +292,12 @@ impl Editor {
             self.crop.is_some(),
         );
         let rect = self.camera.map(bounds, size, dpi);
+        let margin = 40. * self.camera.factor(bounds, size, dpi);
+        Document::track_copy_guard(
+            ui,
+            bounds.intersect(rect.expand(margin)),
+            pan || self.doc.busy() || self.doc.canvas.is_editing_text(),
+        );
         ui.painter().rect_filled(rect, 0, style::CANVAS);
         if let Some(crop) = &mut self.crop {
             let frame = self.doc.effects.beautify.take();

@@ -1,5 +1,6 @@
 //! The recording thread. It alone touches the encoder, so nothing here needs a lock around it.
 
+use crate::input::Event as InputEvent;
 use crate::{
     audio::{AudioCapture, Source},
     clock::{self, Pacer, SECOND, Timeline, lock},
@@ -23,7 +24,7 @@ use std::{
     },
     time::Duration,
 };
-use winshot_elevated::{RecordingEvent, RecordingGuard};
+use winshot_elevated::RecordingGuard;
 
 /// About five seconds of sound from two sources. More is dropped rather than kept in memory.
 pub const QUEUE: usize = 1024;
@@ -484,7 +485,7 @@ fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> In
     let (hooks, elevated, receive) = if scope.clicks || scope.shortcuts {
         let (send, receive) = std::sync::mpsc::channel();
         let local = send.clone();
-        let hooks = Hooks::start(scope.clicks, scope.shortcuts, move |input| {
+        let hooks = Hooks::start(scope.clicks, scope.keyboard, move |input| {
             let _ = local.send(input);
         })
         .inspect_err(|error| {
@@ -525,7 +526,9 @@ fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> In
                     }
                     // Never let a shortcut or click from a pause appear in
                     // the first baked frame after resuming.
-                    if lock(&shared.timeline).media(input.time).is_none() {
+                    if lock(&shared.timeline).media(input.time).is_none()
+                        && !matches!(input.event, InputEvent::Modifiers(_))
+                    {
                         continue;
                     }
                     let fallback = shared.bake_overlays.load(Ordering::Acquire);
@@ -535,7 +538,7 @@ fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> In
                         highlight |= fallback && *clicks;
                     }
                     let drawn = match &input.event {
-                        RecordingEvent::Click {
+                        InputEvent::Click {
                             x,
                             y,
                             button: 1 | 2,
@@ -543,11 +546,12 @@ fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> In
                             lock(&effects).click(input.time, x - region.x, y - region.y);
                             true
                         }
-                        RecordingEvent::Shortcut { keys }
-                            if config.show_shortcuts || (fallback && config.record_shortcuts) =>
-                        {
-                            lock(&effects).shortcut(input.time, &keys.join(" "));
-                            true
+                        _ if config.show_shortcuts || (fallback && config.record_shortcuts) => {
+                            lock(&effects).keystroke(
+                                input.time,
+                                &input.event,
+                                config.show_all_keystrokes,
+                            )
                         }
                         _ => false,
                     };

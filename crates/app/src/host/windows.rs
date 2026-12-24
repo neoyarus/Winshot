@@ -25,6 +25,8 @@ use winit::{
     window::{Window, WindowId},
 };
 
+mod keys;
+
 pub(super) enum Wake {
     Inbox,
     Repaint(u64, Instant),
@@ -625,14 +627,31 @@ impl ApplicationHandler<Wake> for Session<'_> {
         }
         let before = surface.input.egui_input_mut().events.len();
         let response = surface.input.on_window_event(&surface.window, &event);
-        // egui-winit consumes Ctrl+V even if the clipboard only contains an
-        // image. In that case the canvas still needs a chance to paste it.
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && event.state.is_pressed()
-            && !surface.ctx.wants_keyboard_input()
         {
+            use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+            let key_aware = self.host.panels.iter().any(|panel| {
+                panel.uid == surface.uid
+                    && matches!(
+                        panel.spec.role,
+                        super::Role::Overlay
+                            | super::Role::Editor
+                            | super::Role::History
+                            | super::Role::Settings
+                    )
+            });
             let raw = surface.input.egui_input_mut();
-            recover_paste(raw, before, event.physical_key);
+            keys::recover_clipboard_key(
+                raw,
+                before,
+                event.physical_key,
+                event.key_without_modifiers(),
+                event.repeat,
+                key_aware,
+                surface.ctx.wants_keyboard_input()
+                    && !crate::settings::Settings::recording_shortcut(&surface.ctx),
+            );
         }
         if response.repaint {
             surface.window.request_redraw();
@@ -657,19 +676,6 @@ impl ApplicationHandler<Wake> for Session<'_> {
     }
 }
 
-fn recover_paste(raw: &mut egui::RawInput, before: usize, key: winit::keyboard::PhysicalKey) {
-    use winit::keyboard::{KeyCode, PhysicalKey};
-    let paste = match key {
-        PhysicalKey::Code(KeyCode::KeyV) => raw.modifiers.command,
-        PhysicalKey::Code(KeyCode::Insert) => raw.modifiers.shift,
-        PhysicalKey::Code(KeyCode::Paste) => true,
-        _ => false,
-    };
-    if paste && raw.events.len() == before {
-        raw.events.push(egui::Event::Paste(String::new()));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,22 +686,6 @@ mod tests {
         for role in [Role::Overlay, Role::Editor, Role::Studio] {
             assert!(!prefer_software(role));
         }
-    }
-    #[test]
-    fn paste_reaches_canvas_exactly_once_even_without_text() {
-        use winit::keyboard::KeyCode;
-        let mut raw = egui::RawInput::default();
-        recover_paste(&mut raw, 0, KeyCode::KeyV.into());
-        assert!(raw.events.is_empty());
-        raw.modifiers.command = true;
-        recover_paste(&mut raw, 0, KeyCode::KeyV.into());
-        assert_eq!(raw.events, [egui::Event::Paste(String::new())]);
-        raw.events.push(egui::Event::Paste("copied text".into()));
-        recover_paste(&mut raw, 1, KeyCode::KeyV.into());
-        assert_eq!(raw.events.len(), 2);
-        raw.modifiers = egui::Modifiers::SHIFT;
-        recover_paste(&mut raw, 2, KeyCode::Insert.into());
-        assert_eq!(raw.events.len(), 3);
     }
     #[test]
     fn managed_textures_are_private_to_each_window() {

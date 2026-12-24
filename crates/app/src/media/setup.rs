@@ -220,12 +220,13 @@ impl RecordPanel {
                     let response =
                         strip.button(if on { active } else { off }, label, on, menu, mic);
                     if key == "recordKeystroke" {
-                        // Keystrokes are limited to completed shortcuts and navigation.
-                        // Never offer to intercept ordinary text or passwords.
                         response.context_menu(|ui| {
-                            for (enabled, name) in [(false, "None"), (true, "Shortcuts Only")] {
-                                if ui.selectable_label(enabled == on, tr(name)).clicked() {
-                                    prefs.set(key, enabled);
+                            let all = prefs.flag("keystrokeShowAll", false);
+                            for (show_all, name) in
+                                [(false, "Shortcuts Only"), (true, "All Keystrokes")]
+                            {
+                                if ui.selectable_label(show_all == all, tr(name)).clicked() {
+                                    prefs.set("keystrokeShowAll", show_all);
                                     ui.close();
                                 }
                             }

@@ -5295,6 +5295,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "winshot-elevated",
+ "winshot-resources",
 ]
 
 [[package]]
@@ -5352,6 +5353,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "unicode-segmentation",
  "uuid",
  "windows 0.62.2",
  "winshot-resources",

@@ -772,6 +772,11 @@ impl View for Overlay {
                     .doc
                     .as_ref()
                     .is_some_and(|d| d.canvas.is_editing_text() || d.busy());
+                Document::track_copy_guard(
+                    ui,
+                    bounds,
+                    self.recording.is_some() || self.selection.anchored() || blocked,
+                );
                 let old = self.selection.mode;
                 let moving = self.selection.moving;
                 let panning = !blocked
@@ -1002,6 +1007,86 @@ mod tests {
         assert!(!tap(121., 0.85));
         assert!(tap(122., 0.95));
         assert_eq!(canvas.annotations().count(), 2);
+    }
+
+    #[test]
+    fn recent_selection_release_blocks_only_the_keyboard_copy() -> Result<()> {
+        use crate::preferences::Paths;
+        use egui::{Context, Event, Modifiers, PointerButton, RawInput};
+        let dir = tempfile::tempdir()?;
+        let mut prefs = Prefs::default();
+        prefs.set("captureSnapMode", 2);
+        prefs.set("boundarySnapEnabled", false);
+        prefs.set("hideBottomToolbar", true);
+        let mut host = Host::create(Paths::isolated(dir.path()), prefs, true)?;
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(900., 620.));
+        let control = Modifiers::CTRL | Modifiers::COMMAND;
+        let a = pos2(120., 85.);
+        let b = pos2(660., 515.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let copy = || Event::Key {
+            key: Key::C,
+            physical_key: Some(Key::C),
+            pressed: true,
+            repeat: false,
+            modifiers: control,
+        };
+        for bypass in ["keyboard", "double click", "toolbar"] {
+            let ctx = Context::default();
+            let mut overlay = Overlay::fixture(RgbaImage::new(900, 620), None, &host.prefs);
+            let strip = buttons::size(true, &host.prefs);
+            let mut frame = |time, events| {
+                let mut result = Ok(Flow::Keep);
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| result = overlay.show(ctx, &mut host),
+                );
+                result
+            };
+            assert_eq!(frame(0., vec![])?, Flow::Keep);
+            assert_eq!(
+                frame(0.1, vec![Event::PointerMoved(a), button(a, true)])?,
+                Flow::Keep
+            );
+            assert_eq!(frame(0.2, vec![Event::PointerMoved(b)])?, Flow::Keep);
+            assert_eq!(frame(1., vec![button(b, false)])?, Flow::Keep);
+            assert_eq!(frame(1.015, vec![copy()])?, Flow::Keep);
+            let result = match bypass {
+                "keyboard" => frame(1.25, vec![copy()]),
+                "double click" => {
+                    let at = Rect::from_min_max(a, b).center();
+                    frame(1.5, vec![Event::PointerMoved(at)])?;
+                    frame(1.55, vec![button(at, true)])?;
+                    frame(1.6, vec![button(at, false)])?;
+                    frame(1.65, vec![button(at, true)])?;
+                    frame(1.7, vec![button(at, false)])
+                }
+                _ => {
+                    let area = Rect::from_min_max(a, b);
+                    let layout =
+                        layout::Controls::layout(area, area, screen, egui::Vec2::ZERO, strip);
+                    let at = layout.output.min + vec2(20., 20. + 3. * 34.);
+                    frame(1.03, vec![Event::PointerMoved(at)])?;
+                    frame(1.04, vec![button(at, true)])?;
+                    frame(1.06, vec![button(at, false)])
+                }
+            };
+            assert!(
+                result.expect_err(bypass).to_string().contains("clipboard"),
+                "{bypass}"
+            );
+        }
+        Ok(())
     }
     #[test]
     fn last_area_is_global_clipped_and_rebased() {
