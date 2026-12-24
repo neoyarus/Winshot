@@ -112,8 +112,16 @@ impl Host {
                         bail!("Clipboard access is disabled during a self-test");
                     }
                     self.job(
-                        move || clipboard::image_with_scale(action == Pin),
-                        move |host, (pixels, scale)| {
+                        move || Ok(clipboard::image_with_scale(action == Pin)),
+                        move |host, result| {
+                            let (pixels, scale) = match result {
+                                Ok(image) => image,
+                                Err(error) => {
+                                    eprintln!("Reading clipboard content failed: {error:#}");
+                                    platform::clipboard_help(action == Pin);
+                                    return Ok(());
+                                }
+                            };
                             if action == Pin {
                                 host.pin_scaled(pixels, scale, None);
                                 Ok(())

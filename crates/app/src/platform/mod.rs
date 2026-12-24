@@ -5,6 +5,8 @@ pub(crate) mod layered;
 pub mod clipboard;
 pub mod elements;
 pub mod share;
+mod shutter;
+pub use shutter::notify_capture;
 pub mod tray;
 pub mod window_capture;
 use anyhow::{Result, ensure};
@@ -142,10 +144,95 @@ pub fn save_changes(owner: HWND) -> SaveChoice {
         _ => SaveChoice::Cancel,
     }
 }
-pub fn notify_capture() {
-    // Use the current Windows scheme, including its silent setting.
+pub fn confirm_clear_history(owner: HWND) -> bool {
+    use winshot_resources::tr;
+    choice_dialog(
+        owner,
+        &tr("Clear History?"),
+        &tr("This will permanently delete all screenshots from history."),
+        &tr("Clear All"),
+        &tr("Cancel"),
+        windows_sys::Win32::UI::Controls::TD_WARNING_ICON,
+    )
+}
+
+pub fn confirm_upload(owner: HWND, title: &str) -> bool {
+    use winshot_resources::tr;
+    choice_dialog(
+        owner,
+        title,
+        &tr("Your screenshot will be uploaded."),
+        &tr("Upload"),
+        &tr("Cancel"),
+        windows_sys::Win32::UI::Controls::TD_INFORMATION_ICON,
+    )
+}
+
+fn choice_dialog(
+    owner: HWND,
+    title: &str,
+    body: &str,
+    accept: &str,
+    cancel: &str,
+    icon: windows_sys::core::PCWSTR,
+) -> bool {
+    use windows_sys::Win32::UI::Controls::*;
+    let (title, body, accept, cancel) = (wide(title), wide(body), wide(accept), wide(cancel));
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: IDYES,
+            pszButtonText: accept.as_ptr(),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: IDCANCEL,
+            pszButtonText: cancel.as_ptr(),
+        },
+    ];
+    let dialog = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
+            | TDF_POSITION_RELATIVE_TO_WINDOW
+            | TDF_SIZE_TO_CONTENT,
+        pszWindowTitle: w!("Winshot"),
+        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: icon },
+        pszMainInstruction: title.as_ptr(),
+        pszContent: body.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDYES,
+        ..Default::default()
+    };
+    let mut result = IDCANCEL;
+    let status = unsafe { TaskDialogIndirect(&dialog, &mut result, null_mut(), null_mut()) };
+    status >= 0 && result == IDYES
+}
+
+pub fn clipboard_help(pin: bool) {
+    use windows_sys::Win32::UI::Controls::*;
+    use winshot_resources::tr;
+    let (title, body) = if pin {
+        (
+            "No Image or Text on Clipboard",
+            "Copy an image or text to the clipboard first, then try again.",
+        )
+    } else {
+        (
+            "No Image on Clipboard",
+            "Copy an image to the clipboard first, then try again.",
+        )
+    };
     unsafe {
-        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(MB_OK);
+        TaskDialog(
+            GetActiveWindow(),
+            null_mut(),
+            w!("Winshot"),
+            wide(tr(title)).as_ptr(),
+            wide(tr(body)).as_ptr(),
+            TDCBF_OK_BUTTON,
+            TD_INFORMATION_ICON,
+            null_mut(),
+        );
     }
 }
 
@@ -324,6 +411,57 @@ pub fn show_inactive(hwnd: HWND) {
     if !hwnd.is_null() {
         unsafe {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+pub fn owned_window(hwnd: HWND) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == GetCurrentProcessId() }
+}
+
+pub fn hide_for_capture(hwnd: HWND) -> bool {
+    unsafe {
+        !hwnd.is_null()
+            && IsWindowVisible(hwnd) != 0
+            && IsIconic(hwnd) == 0
+            && set_capture_visibility(hwnd, false)
+    }
+}
+
+pub fn set_capture_visibility(hwnd: HWND, visible: bool) -> bool {
+    let visibility = if visible {
+        SWP_SHOWWINDOW
+    } else {
+        SWP_HIDEWINDOW
+    };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            visibility
+                | SWP_NOACTIVATE
+                | SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER,
+        ) != 0
+    }
+}
+
+pub fn non_activating_tool(hwnd: HWND) {
+    if !hwnd.is_null() {
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let extended =
+                (style | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as i32) & !(WS_EX_APPWINDOW as i32);
+            if style != extended {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, extended);
+            }
         }
     }
 }

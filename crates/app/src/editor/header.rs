@@ -298,7 +298,7 @@ impl Editor {
             self.drag = Some(Task::start(move || {
                 // A drag target must never see the uncensored project or raw source.
                 let options = Export {
-                    scale: project.scale,
+                    source_scale: project.scale,
                     ..Default::default()
                 };
                 let path = gallery::scratch_image(project.composite(), &options, &template)?;

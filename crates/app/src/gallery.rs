@@ -18,6 +18,7 @@ pub(crate) use pin::PinSource;
 mod testing;
 mod thumbnail;
 pub(crate) use thumbnail::refresh_thumbnail;
+pub(crate) use thumbnail::show_pending_thumbnail;
 
 use crate::{host::Host, preferences::Prefs, style};
 use anyhow::{Context, Result, ensure};

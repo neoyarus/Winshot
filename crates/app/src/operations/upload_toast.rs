@@ -164,6 +164,7 @@ impl View for Toast {
     }
 
     fn show(&mut self, ctx: &Context, host: &mut Host) -> Result<Flow> {
+        platform::non_activating_tool(host.current_hwnd);
         let now = Instant::now();
         if let State::Progress(p) = &self.state
             && !host.is_quitting()

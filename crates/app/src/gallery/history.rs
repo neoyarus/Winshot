@@ -58,7 +58,9 @@ pub fn toggle(host: &mut Host) {
     let monitor = desktop::monitor(desktop::cursor());
     let area = panel_area(monitor.bounds, monitor.work, monitor.scale);
     SHARING.set(false);
-    host.open(Panel::new(area));
+    let mut panel = Panel::new(area);
+    panel.backdrop_area = Some(monitor.bounds);
+    host.open(panel);
 }
 
 fn panel_area(bounds: Region, work: Region, scale: f32) -> Region {
@@ -255,6 +257,8 @@ impl Previews {
 
 struct Panel {
     area: Region,
+    backdrop_area: Option<Region>,
+    backdrop: Option<native::Backdrop>,
     window: native::Window,
     pose: Pose,
     motion: Option<Motion>,
@@ -277,6 +281,8 @@ impl Panel {
     fn new(area: Region) -> Self {
         Self {
             area,
+            backdrop_area: None,
+            backdrop: None,
             window: native::Window::new(WS_EX_TOOLWINDOW),
             pose: Pose {
                 frame: above(area),
@@ -341,6 +347,7 @@ impl Panel {
 
     fn leave(&mut self) {
         if !self.leaving {
+            self.backdrop = None;
             self.leaving = true;
             let to = Pose {
                 frame: above(self.area),
@@ -396,7 +403,7 @@ impl Panel {
             // History uploads the displayed bitmap, including for GIFs. The
             // rest of an animation may contain frames the user never saw.
             Command::Upload => host.job(load, |host, flat| {
-                host.try_upload_image(&flat.image).map(|_| ())
+                host.try_upload_image(&flat.image, false).map(|_| ())
             }),
             Command::Look if is_gif(&entry) => {
                 super::lightbox::open_gif(host, host.history.path(&id)?);
@@ -424,6 +431,7 @@ impl Panel {
                 let path = scratch_entry(&host.history, &entry, &template(&host.prefs))?;
                 let share = platform::share::file(&path, host.current_hwnd)?;
                 self.share = Some((share, Instant::now(), false));
+                self.backdrop = None;
                 self.window.click_through();
                 self.pose.alpha = 0.;
                 SHARING.set(true);
@@ -523,6 +531,8 @@ impl Panel {
         let glyph = Rect::from_center_size(area.center(), Vec2::splat(12.));
         symbol(ui, "trash", glyph, tint);
         if response.on_hover_text(tr("Clear History")).clicked() {
+            self.backdrop = None;
+            platform::hide(host.current_hwnd);
             host.later(clear_history);
             return Flow::Close;
         }
@@ -657,12 +667,7 @@ fn fade(painter: &egui::Painter, area: Rect, left: Color32, right: Color32) {
 }
 
 fn clear_history(host: &mut Host) -> Result<()> {
-    let question = format!(
-        "{}\n\n{}",
-        tr("Clear History?"),
-        tr("This will permanently delete all screenshots from history.")
-    );
-    if platform::ask(&question) {
+    if platform::confirm_clear_history(host.current_hwnd) {
         host.clear_history();
     }
     Ok(())
@@ -678,6 +683,12 @@ impl View for Panel {
 
     fn show(&mut self, ctx: &Context, host: &mut Host) -> Result<Flow> {
         let hwnd = host.current_hwnd;
+        if !host.isolated
+            && !hwnd.is_null()
+            && let Some(area) = self.backdrop_area.take()
+        {
+            self.backdrop = Some(native::Backdrop::new(hwnd, area)?);
+        }
         let active = native::focused(hwnd);
         if let Some(flow) = self.sharing(active) {
             self.window
@@ -711,11 +722,17 @@ impl View for Panel {
         let ready = self.saving.as_ref().and_then(|(task, _)| task.poll());
         if let Some(result) = ready {
             let (_, stem) = self.saving.take().unwrap();
+            if let Some(backdrop) = &self.backdrop {
+                backdrop.set_visible(false);
+            }
             let saved = result.and_then(|flat| {
                 native::below_dialog(hwnd, || {
                     host.save_image_named(&flat.image, flat.scale, true, Some(&stem))
                 })
             });
+            if let Some(backdrop) = &self.backdrop {
+                backdrop.set_visible(true);
+            }
             // The dialog had the focus. Coming back must not close the panel.
             platform::focus(hwnd);
             self.was_active = false;
@@ -777,6 +794,7 @@ impl View for Panel {
                     let path = scratch_entry(&host.history, &entry, &template(&host.prefs))?;
                     // The panel would cover the place to drop it.
                     platform::hide(hwnd);
+                    self.backdrop = None;
                     flow = Flow::Close;
                     if let Err(error) = native::drag_file(hwnd, &path) {
                         host.show_error(error);

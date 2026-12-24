@@ -4,7 +4,10 @@
 use super::{black, native, picture::Picture, pointer, symbol, white};
 use crate::{
     host::{Flow, Host, Layout, Role, View},
-    platform::desktop::{self, Region},
+    platform::{
+        self,
+        desktop::{self, Region},
+    },
 };
 use anyhow::Result;
 use egui::{
@@ -179,7 +182,7 @@ impl Pin {
 
     fn run(&mut self, command: Command, host: &mut Host) -> Result<Flow> {
         match command {
-            Command::Copy => host.copy_image(&self.picture.image, self.scale)?,
+            Command::Copy => host.copy_image_silently(&self.picture.image, self.scale)?,
             Command::Save => {
                 native::below_dialog(host.current_hwnd, || {
                     host.save_image(&self.picture.image, self.scale, true)
@@ -196,7 +199,7 @@ impl Pin {
         hwnd: windows_sys::Win32::Foundation::HWND,
     ) -> Option<Command> {
         if ctx.input(|i| i.pointer.button_clicked(PointerButton::Secondary)) {
-            return native::menu(
+            return native::activating_menu(
                 hwnd,
                 &[
                     native::Item::new("Copy to Clipboard", "doc.on.doc", Command::Copy)
@@ -284,6 +287,7 @@ impl View for Pin {
 
     fn show(&mut self, ctx: &Context, host: &mut Host) -> Result<Flow> {
         let hwnd = host.current_hwnd;
+        platform::non_activating_tool(hwnd);
         let (x, y) = desktop::cursor();
         let cursor = pos2(x as f32, y as f32);
         let (events, pinch) = ctx.input(|i| {

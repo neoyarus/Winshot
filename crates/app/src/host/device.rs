@@ -763,7 +763,7 @@ mod tests {
                     pos2(190., 40.),
                     20.,
                     Color32::from_rgba_unmultiplied(255, 60, 60, 160),
-                    Stroke::new(2., Color32::WHITE),
+                    Stroke::new(2_f32, Color32::WHITE),
                 );
                 p.with_clip_rect(Rect::from_min_size(pos2(100., 60.), vec2(50., 50.)))
                     .circle_filled(pos2(100., 85.), 30., Color32::GREEN);
@@ -795,7 +795,7 @@ mod tests {
                 "{far} of {} pixels differ",
                 drawn.len()
             );
-            assert!(drawn.iter().any(|p| *p == [250, 240, 10, 255]));
+            assert!(drawn.contains(&[250, 240, 10, 255]));
         }
     }
     #[test]

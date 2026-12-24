@@ -47,6 +47,7 @@ pub enum Role {
     Preview,
     Progress,
     UploadToast,
+    OcrResult,
     Result,
     Update,
     Notice,
@@ -389,31 +390,34 @@ impl Host {
             });
         }
     }
-    pub fn set_capture_hidden(&mut self, hide: bool) {
-        for window in &mut self.panels {
-            if window.closing
-                || window.hwnd.is_null()
-                || matches!(
-                    window.spec.role,
-                    Role::Overlay
-                        | Role::Countdown
-                        | Role::Pin
-                        | Role::Recording
-                        | Role::Scroll
-                        | Role::ScrollPreview
-                )
-            {
-                continue;
+    pub(crate) fn stash_capture_windows(&mut self, previous: HWND, layer: bool) {
+        let external = !platform::owned_window(previous);
+        for window in self.panels.iter_mut().rev() {
+            let stash = if layer {
+                window.hwnd == self.current_hwnd
+            } else {
+                window.spec.role == Role::Preview
+                    || (external
+                        && window.spec.placement.is_none()
+                        && !matches!(window.spec.role, Role::OcrResult | Role::Result)
+                        && window.spec.builder.taskbar != Some(false))
+            };
+            if stash && !window.closing && !window.hidden {
+                window.hidden = platform::hide_for_capture(window.hwnd);
             }
-            if hide && !window.hidden {
-                platform::hide(window.hwnd);
-                window.hidden = true;
-            } else if !hide && window.hidden {
-                platform::show_inactive(window.hwnd);
-                window.hidden = false;
-                if let Some(view) = window.view.as_mut() {
-                    view.restored_after_capture();
+        }
+    }
+
+    pub(crate) fn restore_capture_windows(&mut self) {
+        for window in &mut self.panels {
+            if window.hidden {
+                if !window.closing {
+                    platform::set_capture_visibility(window.hwnd, true);
+                    if let Some(view) = window.view.as_mut() {
+                        view.restored_after_capture();
+                    }
                 }
+                window.hidden = false;
             }
         }
     }
@@ -575,12 +579,12 @@ impl Host {
                 .into_iter()
                 .any(|role| self.has(role))
                 {
-                    self.set_capture_hidden(false);
+                    self.restore_capture_windows();
                 }
                 if panel.spec.role == Role::Recording {
                     self.stop_requested = false;
                     self.refresh();
-                    self.set_capture_hidden(false);
+                    self.restore_capture_windows();
                 }
             } else {
                 pos += 1;
@@ -693,6 +697,18 @@ struct Notice {
 impl View for Notice {
     fn layout(&self) -> Layout {
         let m = platform::desktop::monitor(platform::desktop::cursor());
+        if self.is_error {
+            let w = (380. * m.scale).round() as u32;
+            let h = (102. * m.scale).round() as u32;
+            let rect = Region::new(
+                m.bounds.x + (m.bounds.w as i32 - w as i32) / 2,
+                m.work.y + (12. * m.scale).round() as i32,
+                w,
+                h,
+            )
+            .inside(m.work);
+            return Layout::float(Role::Notice, "Winshot", rect, false);
+        }
         let w = (388. * m.scale) as u32;
         let h = (102. * m.scale) as u32;
         let rect = Region::new(
@@ -704,7 +720,10 @@ impl View for Notice {
         .inside(m.work);
         Layout::float(Role::Notice, "Winshot", rect, false).excluded()
     }
-    fn show(&mut self, ctx: &egui::Context, _: &mut Host) -> Result<Flow> {
+    fn show(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<Flow> {
+        if self.is_error {
+            platform::non_activating_tool(host.current_hwnd);
+        }
         let mut close = false;
         egui::CentralPanel::default()
             .frame(style::surface().inner_margin(12))
@@ -727,10 +746,10 @@ impl View for Notice {
                     ui.add(egui::Label::new(&self.text).selectable(true).wrap());
                 });
             });
-        if ctx.input(|i| i.pointer.hover_pos().is_some()) {
+        if !self.is_error && ctx.input(|i| i.pointer.hover_pos().is_some()) {
             self.since = Instant::now();
         }
-        let duration = if self.is_error { 9 } else { 4 };
+        let duration = if self.is_error { 6 } else { 4 };
         ctx.request_repaint_after(
             Duration::from_secs(duration).saturating_sub(self.since.elapsed()),
         );
@@ -793,6 +812,7 @@ pub fn launch(args: Vec<String>) -> Result<()> {
     let _installer = InstallerMutex::acquire()?;
     let mut app = Host::create(paths, prefs, false)?;
     app.prefs.init_startup(platform::legacy_startup());
+    tray.promote_on_first_launch(&mut app.prefs);
     app.bus = bus;
     app.inbox = inbox;
     app.tray = Some(tray);
@@ -835,4 +855,22 @@ fn clean_scratch(dir: &Path) {
             }
         }
     }
+}
+
+#[test]
+fn successive_ocr_results_replace_only_the_previous_ocr_window() -> Result<()> {
+    use crate::ocr::Preview;
+    let dir = tempfile::tempdir()?;
+    let mut host = Host::create(Paths::isolated(dir.path()), Prefs::default(), true)?;
+    host.prefs.set("ocrAction", 1);
+    let preview = || Preview::new(image::RgbaImage::new(2, 2), Default::default());
+    host.deliver_ocr(preview(), None);
+    let first = host.panels[0].uid;
+    host.deliver_ocr(preview(), None);
+    assert!(host.panels[0].closing);
+    host.cleanup();
+    assert_eq!(host.panels.len(), 1);
+    assert_eq!(host.panels[0].spec.role, Role::OcrResult);
+    assert_ne!(host.panels[0].uid, first);
+    Ok(())
 }

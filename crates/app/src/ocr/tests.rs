@@ -261,7 +261,7 @@ fn offscreen_find_navigation_and_keyboard_copy() {
         None,
     );
     let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
-    assert_eq!(view.layout().role, Role::Result);
+    assert_eq!(view.layout().role, Role::OcrResult);
     assert_eq!(frame(&ctx, &mut view, &mut host, vec![]), Flow::Keep);
     assert_eq!(view.doc.selection, 0..16);
     frame(&ctx, &mut view, &mut host, vec![key(Key::F, ctrl)]);

@@ -222,6 +222,22 @@ mod tests {
     }
 
     #[test]
+    fn capture_thumbnail_opens_while_history_is_still_queued() -> Result<()> {
+        let (_dir, mut host) = host()?;
+        host.prefs.set("showFloatingThumbnail", true);
+        let resume = pause_worker(&host);
+        host.remember(shot(42), Output::Copy);
+        assert!(host.has(Role::Preview));
+        assert!(host.history.list(false)?.is_empty());
+        resume.send(())?;
+        host.wait_for_history()?;
+        host.tick();
+        assert!(host.has(Role::Preview));
+        assert_eq!(host.history.list(false)?[0].width, 42);
+        Ok(())
+    }
+
+    #[test]
     fn explicit_overlay_copy_respects_the_editor_and_thumbnail_preferences() -> Result<()> {
         let (_dir, mut host) = host()?;
         host.prefs.set("quickCaptureOpenEditor", true);

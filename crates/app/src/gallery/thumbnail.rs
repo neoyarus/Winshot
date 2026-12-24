@@ -18,6 +18,7 @@ use crate::{
     style,
 };
 use anyhow::Result;
+use crossbeam_channel::{Receiver, TryRecvError};
 use egui::{
     Color32, ColorImage, Context, Event, PointerButton, Rect, StrokeKind, TextureHandle,
     TextureOptions, Vec2, vec2,
@@ -74,6 +75,18 @@ pub fn open(host: &mut Host, project: Arc<Project>, id: Option<String>) -> Resul
     if host.prefs.flag("showFloatingThumbnail", true)
         && let Some(view) = create(host, project, id)?
     {
+        host.open(view);
+    }
+    Ok(())
+}
+
+pub(crate) fn show_pending_thumbnail(
+    host: &mut Host,
+    project: Arc<Project>,
+    pending: Receiver<Option<String>>,
+) -> Result<()> {
+    if let Some(mut view) = create(host, project, None)? {
+        view.pending_id = Some(pending);
         host.open(view);
     }
     Ok(())
@@ -162,6 +175,7 @@ fn create(host: &Host, project: Arc<Project>, id: Option<String>) -> Result<Opti
         reload: None,
         revision: None,
         history: None,
+        pending_id: None,
         generation: host.history_queue.generation,
         dirty: false,
         saving: Arc::default(),
@@ -406,6 +420,7 @@ struct Thumbnail {
     revision: Option<String>,
     /// The history revision this thumbnail last looked at.
     history: Option<u64>,
+    pending_id: Option<Receiver<Option<String>>>,
     /// A clear can close this view while a local turn still awaits its save.
     generation: u64,
     /// Turned, but not saved to its entry yet.
@@ -428,6 +443,25 @@ impl Drop for Thumbnail {
 }
 
 impl Thumbnail {
+    fn settle_initial_save(&mut self, host: &Host, wait: bool) {
+        let Some(pending) = &self.pending_id else {
+            return;
+        };
+        if self.generation == host.history_queue.generation {
+            let result = if wait {
+                pending.recv().ok().flatten()
+            } else {
+                match pending.try_recv() {
+                    Ok(id) => id,
+                    Err(TryRecvError::Disconnected) => None,
+                    Err(TryRecvError::Empty) => return,
+                }
+            };
+            self.card.borrow_mut().id = result;
+        }
+        self.pending_id = None;
+    }
+
     fn project(&self) -> Arc<Project> {
         self.card.borrow().project.clone()
     }
@@ -466,6 +500,7 @@ impl Thumbnail {
     /// Writes a turned picture to its history entry, one at a time.
     fn save_turned(&mut self, host: &mut Host) {
         if !self.dirty
+            || self.pending_id.is_some()
             || self.saving.load(Ordering::Relaxed)
             || self.generation != host.history_queue.generation
         {
@@ -493,6 +528,7 @@ impl Thumbnail {
 
     /// Follows edits and removal of the history entry.
     fn follow_history(&mut self, host: &mut Host) {
+        self.settle_initial_save(host, false);
         self.save_turned(host);
         let busy = self.dirty || self.saving.load(Ordering::Relaxed);
         if let Some(task) = &self.reload
@@ -594,11 +630,14 @@ impl Thumbnail {
     }
 
     fn run(&mut self, command: Command, host: &mut Host) -> Result<Flow> {
+        if matches!(command, Command::Edit | Command::Delete) {
+            self.settle_initial_save(host, true);
+        }
         let project = self.project();
         let scale = project.scale;
         match command {
             Command::Close => {}
-            Command::Copy => host.copy_image(rendered(&project)?, scale)?,
+            Command::Copy => host.copy_image_silently(rendered(&project)?, scale)?,
             Command::Save | Command::SaveAs => {
                 let ask = command == Command::SaveAs;
                 let image = rendered(&project)?;
@@ -613,14 +652,18 @@ impl Thumbnail {
                 // Only a direct capture pin is tied to a live selection.
                 let id = self.card.borrow().id.clone();
                 pin::open(host, self.pixels()?, Some(scale), None);
-                add_to_history(host, &project, id.as_deref());
+                if self.pending_id.is_none() {
+                    add_to_history(host, &project, id.as_deref());
+                }
             }
             Command::Upload => {
-                if !host.try_upload_image(rendered(&project)?)? {
+                if !host.try_upload_image(rendered(&project)?, false)? {
                     return Ok(Flow::Keep);
                 }
                 let id = self.card.borrow().id.clone();
-                add_to_history(host, &project, id.as_deref());
+                if self.pending_id.is_none() {
+                    add_to_history(host, &project, id.as_deref());
+                }
             }
             Command::Look => {
                 lightbox::open(host, self.pixels()?, scale);
@@ -643,7 +686,12 @@ impl Thumbnail {
                 return Ok(Flow::Keep);
             }
             Command::Share => {
-                let share = platform::share::image(rendered(&project)?, host.current_hwnd)?;
+                let share = platform::share::image(
+                    rendered(&project)?,
+                    host.prefs.export_options(scale),
+                    &template(&host.prefs),
+                    host.current_hwnd,
+                )?;
                 self.share = Some((share, Instant::now()));
                 return Ok(Flow::Keep);
             }
@@ -1096,6 +1144,7 @@ impl View for Thumbnail {
     fn finish(&mut self, host: &mut Host) {
         // An unfinished save already has an older turn of the same picture.
         if self.dirty {
+            self.settle_initial_save(host, true);
             self.saving = Arc::default();
             self.save_turned(host);
         }

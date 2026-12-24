@@ -56,23 +56,30 @@ impl Host {
             !self.isolated,
             "Live captures are disabled in isolated mode"
         );
-        crate::document::appearance::reset_for_capture(&mut self.prefs);
-        let seconds = self.prefs.delay();
-        let previous = self.foreground();
+        let layer = matches!(goal, Goal::Layer(_));
+        if !layer {
+            crate::document::appearance::reset_for_capture(&mut self.prefs);
+        }
+        let seconds = if layer { 0 } else { self.prefs.delay() };
+        let previous = if layer {
+            self.current_hwnd
+        } else {
+            self.foreground()
+        };
         let start = Start {
             auto_record: seconds > 0 && matches!(goal, Goal::Capture(Action::RecordScreen)),
             goal,
             previous,
             source: Source::foreground(previous),
         };
-        self.set_capture_hidden(true);
+        self.stash_capture_windows(previous, layer);
         if seconds > 0 {
             self.open(Countdown {
                 start: Some(start),
                 until: Instant::now() + Duration::from_secs(seconds.into()),
             });
         } else if let Err(e) = self.freeze(start) {
-            self.set_capture_hidden(false);
+            self.restore_capture_windows();
             return Err(e);
         }
         Ok(())
@@ -377,9 +384,12 @@ impl Overlay {
             doc.remember(host);
         }
     }
-    fn restore(&self, host: &Host) {
+    fn restore(&self, host: &mut Host) {
         if !host.isolated {
             platform::hide(host.current_hwnd);
+            if matches!(self.start.goal, Goal::Layer(_)) {
+                host.restore_capture_windows();
+            }
             platform::focus(self.start.previous);
         }
     }
@@ -412,7 +422,7 @@ impl Overlay {
             self.windows
                 .iter()
                 .find(|w| w.bounds.clip(self.desktop) == Some(area))
-                .map(|w| desktop::process_name(w.process_id))
+                .map(|w| desktop::app_name(w.process_id))
         } else {
             None
         };
@@ -488,8 +498,16 @@ impl Overlay {
         let doc = self.doc.as_mut().context("The capture is empty")?;
         match action {
             Edit::Output(out) => {
-                let project = doc.project()?;
-                if host.output(&project, &doc.source, out, Some(rect))? {
+                let hide = !host.isolated && !matches!(out, Output::Pin | Output::Upload);
+                let hwnd = host.current_hwnd;
+                if hide {
+                    platform::set_capture_visibility(hwnd, false);
+                }
+                let result = doc.project().and_then(|project| {
+                    host.output(&project, &doc.source, out, Some(rect))
+                        .map(|done| done.then_some(project))
+                });
+                if let Ok(Some(project)) = result {
                     self.remember(host);
                     self.restore(host);
                     // Save As finishes with no automatic thumbnail, history entry
@@ -499,6 +517,11 @@ impl Overlay {
                     }
                     return Ok(Flow::Close);
                 }
+                if hide {
+                    platform::set_capture_visibility(hwnd, true);
+                    platform::focus(hwnd);
+                }
+                result?;
             }
             Edit::Translate | Edit::Retranslate => {
                 let target = match &self.start.goal {
@@ -548,7 +571,7 @@ impl Overlay {
             }
             Edit::Paste => doc.paste()?,
             Edit::Share => {
-                doc.share(host)?;
+                doc.share(host, true)?;
             }
             _ => {}
         }
