@@ -776,9 +776,9 @@ impl Temp {
 }
 
 /// Removes files left behind when an earlier Studio was ended before it could clean up.
-pub fn sweep_temp() {
+pub fn sweep_temp(directory: &Path) {
     let day = Duration::from_secs(24 * 3600);
-    let entries = std::fs::read_dir(std::env::temp_dir().join("Winshot"));
+    let entries = std::fs::read_dir(directory);
     for entry in entries.into_iter().flatten().flatten() {
         let ours = entry.file_name().to_string_lossy().starts_with("studio-");
         let age = entry
@@ -816,6 +816,29 @@ pub fn sweep_temp() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn startup_sweep_removes_abandoned_copies_and_keeps_new_and_unrelated_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("studio-source-old.mp4");
+    let new = dir.path().join("studio-source-recent.mp4");
+    let unrelated = dir.path().join("source.mp4");
+    for path in [&old, &new, &unrelated] {
+        std::fs::write(path, b"synthetic").unwrap();
+    }
+    for path in [&old, &unrelated] {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(48 * 3600))
+            .unwrap();
+    }
+    sweep_temp(dir.path());
+    assert!(!old.exists());
+    assert!(new.is_file() && unrelated.is_file());
 }
 
 impl Drop for Temp {

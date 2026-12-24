@@ -2,8 +2,10 @@
 mod action;
 mod capture;
 mod commands;
+mod diagnostics;
 mod document;
 mod editor;
+mod encoder_crashes;
 mod gallery;
 mod history_queue;
 mod host;
@@ -41,6 +43,7 @@ fn main() {
         if diagnostic {
             eprintln!("{error:#}");
         } else {
+            diagnostics::error("Application startup or shutdown failed", &error);
             platform::error(&format!("{error:#}"));
         }
         std::process::exit(1);

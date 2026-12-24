@@ -2,7 +2,6 @@
 //! click-transparent, per-pixel-alpha Windows surface as the webcam preview.
 use super::*;
 use egui::{Align2, Color32, FontId, Stroke};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 
 pub(crate) fn countdown_layout(selection: Region, scale: f32, click_through: bool) -> Layout {
     let side = (140. * scale).round().max(1.) as u32;
@@ -14,7 +13,7 @@ pub(crate) fn countdown_layout(selection: Region, scale: f32, click_through: boo
         side,
         side,
     );
-    let mut view = Layout::float(Role::Countdown, "Winshot", square, !click_through).excluded();
+    let mut view = Layout::float(Role::Countdown, "Winshot", square, true).excluded();
     view.builder = view
         .builder
         .with_transparent(true)
@@ -24,12 +23,7 @@ pub(crate) fn countdown_layout(selection: Region, scale: f32, click_through: boo
 
 pub(crate) fn countdown_ui(ctx: &egui::Context, until: Instant) -> bool {
     let left = until.saturating_duration_since(Instant::now());
-    // A session countdown passes mouse input to the recorded application.
-    // Poll Escape only for the duration of this small, visible window.
-    let escape = ctx.input(|i| {
-        i.key_pressed(Key::Escape)
-            || (!i.focused && unsafe { GetAsyncKeyState(VK_ESCAPE.into()) } < 0)
-    });
+    let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
     if !left.is_zero() {
         draw(ctx, left.as_secs_f32().ceil() as u32);
         ctx.request_repaint_after(Duration::from_millis(32).min(left));
@@ -73,7 +67,7 @@ mod tests {
         let rect = Region::new(-1200, -50, 400, 300);
         let layout = countdown_layout(rect, 1.5, true);
         assert_eq!(layout.placement, Some(Region::new(-1105, -5, 210, 210)));
-        assert!(layout.exclude && !layout.active);
+        assert!(layout.exclude && layout.active);
         assert_eq!(layout.builder.transparent, Some(true));
         assert_eq!(layout.builder.mouse_passthrough, Some(true));
         let initial = countdown_layout(rect, 1., false);
@@ -83,6 +77,29 @@ mod tests {
             Some(Region::new(-44, -28, 140, 140))
         );
         assert_eq!(initial.builder.mouse_passthrough, Some(false));
+    }
+
+    #[test]
+    fn countdown_consumes_a_quick_escape_tap_from_the_focused_window() {
+        let key = |pressed| egui::Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: true,
+                events: vec![key(true), key(false)],
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(countdown_ui(ctx, Instant::now() + Duration::from_secs(1)));
+                assert!(!ctx.input(|i| i.key_pressed(Key::Escape)));
+            },
+        );
     }
 
     #[test]

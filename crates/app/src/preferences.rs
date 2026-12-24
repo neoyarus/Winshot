@@ -62,15 +62,20 @@ const LOCAL_LIMIT: u64 = 128 * 1024 * 1024;
 const BACKUP_LIMIT: u64 = 16 * 1024 * 1024;
 const BINARY_EXPORT_LIMIT: u64 = 2 * 1024 * 1024;
 
-fn read_map(path: &Path, limit: u64) -> Result<Map<String, Value>> {
+fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
     let data = fs::File::open(path)?;
     let size = data.metadata()?.len();
     ensure!(size <= limit, "Settings file is too large");
     let mut bytes = Vec::with_capacity(size as usize);
     data.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= limit, "Settings file is too large");
-    let map = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
-    Ok(map)
+    Ok(serde_json::from_slice(
+        bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
+    )?)
+}
+
+fn read_map(path: &Path, limit: u64) -> Result<Map<String, Value>> {
+    read_json(path, limit)
 }
 
 pub fn write_json(path: &Path, data: &impl Serialize) -> Result<()> {
@@ -138,9 +143,22 @@ impl Prefs {
         if !path.try_exists()? {
             return Ok(Self::default());
         }
-        read_map(path, LOCAL_LIMIT)
-            .map(|fields| Self(Arc::new(Value::Object(fields))))
+        read_json::<Value>(path, LOCAL_LIMIT)
+            .map(|value| {
+                if value.is_object() {
+                    Self(Arc::new(value))
+                } else {
+                    Self::default()
+                }
+            })
             .with_context(|| format!("Could not read {}", path.display()))
+    }
+    pub fn recover(path: &Path, error: &anyhow::Error) -> Self {
+        crate::diagnostics::error("Defaults: failed to read settings, starting fresh", error);
+        if let Err(error) = fs::copy(path, path.with_extension("json.corrupt")) {
+            crate::diagnostics::error("Defaults: failed to back up settings", &error.into());
+        }
+        Self::default()
     }
     pub fn save(&self, path: &Path) -> Result<()> {
         write_json(path, self.as_json())
@@ -555,6 +573,25 @@ mod tests {
         prefs.save(&path).unwrap();
         assert!(write_json_limited(&path, &json!({"oversized": "x".repeat(200)}), 100).is_err());
         assert_eq!(Prefs::load(&path).unwrap(), prefs);
+    }
+
+    #[test]
+    fn corrupt_settings_back_up_original_bytes_before_starting_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let broken = b"{\"appLanguage\":\"fr\", broken";
+        fs::write(&path, broken).unwrap();
+        let prefs = Prefs::load(&path).unwrap_or_else(|error| Prefs::recover(&path, &error));
+        assert_eq!(prefs, Prefs::default());
+        prefs.save(&path).unwrap();
+        assert_eq!(
+            fs::read(path.with_extension("json.corrupt")).unwrap(),
+            broken
+        );
+        assert_eq!(Prefs::load(&path).unwrap(), prefs);
+
+        fs::write(&path, b"[]").unwrap();
+        assert_eq!(Prefs::load(&path).unwrap(), Prefs::default());
     }
 
     #[test]

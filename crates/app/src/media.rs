@@ -1,5 +1,4 @@
-//! Recording controls and video editor windows. Screen, camera and microphone
-//! streams start only after an explicit recording action.
+//! Recording controls and video editor windows.
 use crate::{
     host::{Flow, Host, Layout, Role, View},
     operations::Task,
@@ -22,7 +21,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use winshot_recording::{Config, Recorder};
+use windows_sys::Win32::Foundation::HWND;
+use winshot_recording::{Config, Recorder, StartCancellation, WebcamPreview};
 use winshot_resources::tr;
 use winshot_studio::{PreparedVideo, Studio, StudioAction, WindowCommand};
 
@@ -51,10 +51,10 @@ pub struct RecordPanel {
     pub options: Options,
 }
 impl RecordPanel {
-    pub fn new(gif: bool, prefs: &Prefs) -> Self {
+    pub fn new(gif: bool, prefs: &Prefs, allow_live: bool) -> Self {
         Self {
             gif,
-            camera: Default::default(),
+            camera: camera::CameraPreview::new(prefs.flag("recordWebcam", false), allow_live),
             devices: Default::default(),
             meter: Default::default(),
             options: Options::new(prefs),
@@ -88,7 +88,13 @@ impl RecordPanel {
         {
             result = RecordAction::Cancel;
         }
-        self.camera.action(ctx, result)
+        if matches!(result, RecordAction::Cancel) {
+            self.camera.stop();
+        }
+        result
+    }
+    pub fn take_camera(&mut self) -> Option<WebcamPreview> {
+        self.camera.take_stream()
     }
 }
 
@@ -102,8 +108,20 @@ fn adjusted_config(prefs: &Prefs, gif: bool, scale: f32) -> Config {
     }
     config
 }
+
+pub(crate) struct RecordingArea {
+    region: Region,
+    scale: f32,
+}
+
+fn clip_recording(region: Region, screen: Region) -> Option<Region> {
+    region
+        .clip(screen)
+        .filter(|area| area.w >= 2 && area.h >= 2)
+}
+
 impl Host {
-    pub fn check_recording(&self, region: Region) -> Result<()> {
+    pub fn check_recording(&self, region: Region) -> Result<RecordingArea> {
         ensure!(
             !self.isolated,
             "Live recording is disabled in isolated mode"
@@ -112,26 +130,25 @@ impl Host {
             !self.has(Role::Recording),
             "A recording is already in progress"
         );
-        ensure!(
-            region.w >= 2 && region.h >= 2,
-            "Select a larger area to record"
-        );
-        ensure!(
-            region.clip(desktop::monitor(region.center()).bounds) == Some(region),
-            "Select a recording area on one display"
-        );
-        Ok(())
+        let monitor = desktop::monitor(region.center());
+        let region = clip_recording(region, monitor.bounds)
+            .ok_or_else(|| anyhow::anyhow!(tr("Select a larger area to record")))?;
+        Ok(RecordingArea {
+            region,
+            scale: monitor.scale,
+        })
     }
     pub fn start_recording(
         &mut self,
-        region: Region,
+        area: RecordingArea,
         gif: bool,
         options: Options,
         source: &Source,
-    ) -> Result<()> {
-        self.check_recording(region)?;
-        let monitor = desktop::monitor(region.center());
-        let config = options.config(&self.prefs, gif, monitor.scale);
+        preview: Option<WebcamPreview>,
+        previous: HWND,
+    ) {
+        let RecordingArea { region, scale } = area;
+        let config = options.config(&self.prefs, gif, scale);
         let relative = source
             .names(&self.prefs, true)
             .relative_path(self.prefs.text(
@@ -154,19 +171,29 @@ impl Host {
             region,
             hidden: options.hide_hud,
             highlight: self.prefs.flag("recordMouseHighlight", false),
+            preview,
         };
         self.stop_requested = false;
         if options.delay == 0 {
             job.begin(self);
         } else {
+            if let Some(preview) = &job.preview {
+                preview.stop();
+            }
             self.open(RecordingCountdown {
                 region,
-                scale: monitor.scale,
+                scale,
+                previous,
                 until: Instant::now() + Duration::from_secs(options.delay.into()),
                 job: Some(job),
             });
         }
-        Ok(())
+    }
+    pub fn stop_recording(&mut self) {
+        self.stop_requested = true;
+        if let Some(cancel) = &self.recording_start {
+            cancel.cancel();
+        }
     }
     fn deliver_recording(
         &mut self,
@@ -467,6 +494,7 @@ impl View for VideoEditor {
 struct RecordingCountdown {
     region: Region,
     scale: f32,
+    previous: HWND,
     until: Instant,
     job: Option<StartRecording>,
 }
@@ -479,9 +507,12 @@ impl View for RecordingCountdown {
             || host.is_quitting()
             || crate::capture::countdown_ui(ctx, self.until)
         {
+            platform::hide(host.current_hwnd);
             return Ok(Flow::Close);
         }
         if Instant::now() >= self.until {
+            platform::hide(host.current_hwnd);
+            platform::focus(std::mem::replace(&mut self.previous, std::ptr::null_mut()));
             if let Some(job) = self.job.take() {
                 job.begin(host);
             }
@@ -489,6 +520,9 @@ impl View for RecordingCountdown {
         }
         ctx.request_repaint_after(Duration::from_millis(50));
         Ok(Flow::Keep)
+    }
+    fn finish(&mut self, _host: &mut Host) {
+        platform::focus(self.previous);
     }
 }
 
@@ -500,6 +534,7 @@ struct StartRecording {
     border: Option<platform::border::Border>,
     hidden: bool,
     highlight: bool,
+    preview: Option<WebcamPreview>,
 }
 
 impl StartRecording {
@@ -512,14 +547,17 @@ impl StartRecording {
             border,
             hidden,
             highlight,
+            preview,
         } = self;
         let relative = delivery.relative.clone();
+        let cancel = StartCancellation::default();
+        host.recording_start = Some(cancel.clone());
         host.open(Recording {
             border,
             camera: None,
             effects: None,
             state: RecordState::Starting(Task::start(move || {
-                session::Active::start(&directory, &relative, config, region)
+                session::Active::start(&directory, &relative, config, region, cancel, preview)
             })),
             region,
             hidden,
@@ -533,7 +571,7 @@ impl StartRecording {
 enum RecordState {
     Starting(Task<session::Active>),
     Live(Box<session::Active>),
-    Saving(Task<session::Take>),
+    Saving(Task<Option<session::Take>>),
     Closed,
 }
 struct Recording {
@@ -552,7 +590,15 @@ impl Recording {
         let state = std::mem::replace(&mut self.state, RecordState::Closed);
         self.state = match state {
             RecordState::Starting(task) => match task.poll() {
+                Some(Ok(active)) if host.stop_requested => {
+                    RecordState::Saving(Task::start(move || {
+                        active.cancel_start();
+                        Ok(None)
+                    }))
+                }
+                Some(Err(_)) if host.stop_requested => return Ok(Flow::Close),
                 Some(result) => {
+                    host.recording_start = None;
                     let active = result?;
                     if !host.stop_requested && !host.isolated {
                         let scale = desktop::monitor(self.region.center()).scale;
@@ -572,11 +618,13 @@ impl Recording {
                 self.camera = None;
                 self.effects = None;
                 self.border = None;
-                RecordState::Saving(Task::start(move || rec.finish()))
+                RecordState::Saving(Task::start(move || rec.finish().map(Some)))
             }
             RecordState::Saving(task) => match task.poll() {
                 Some(result) => {
-                    self.delivery.start(host, result?)?;
+                    if let Some(take) = result? {
+                        self.delivery.start(host, take)?;
+                    }
                     return Ok(Flow::Close);
                 }
                 None => RecordState::Saving(task),
@@ -607,7 +655,7 @@ impl View for Recording {
         layout
     }
     fn close(&mut self, host: &mut Host) -> bool {
-        host.stop_requested = true;
+        host.stop_recording();
         false
     }
     fn show(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<Flow> {
@@ -649,7 +697,7 @@ impl View for Recording {
                 RecordState::Saving(_) | RecordState::Closed => hud::Status::Saving,
             };
             match hud::show(ctx, &host.prefs, status) {
-                Some(hud::Action::Stop) => host.stop_requested = true,
+                Some(hud::Action::Stop) => host.stop_recording(),
                 Some(hud::Action::TogglePause) => {
                     if let RecordState::Live(active) = &self.state {
                         if active.recorder.is_paused() {
@@ -675,6 +723,42 @@ impl View for Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recording_uses_the_part_of_the_selection_on_its_display() {
+        let left = Region::new(-1600, 0, 1600, 900);
+        let right = Region::new(0, 0, 1920, 1080);
+        let selection = Region::new(-300, 120, 640, 250);
+        assert_eq!(
+            clip_recording(selection, left),
+            Some(Region::new(-300, 120, 300, 250))
+        );
+        assert_eq!(
+            clip_recording(selection, right),
+            Some(Region::new(0, 120, 340, 250))
+        );
+        assert_eq!(clip_recording(Region::new(-1, 120, 640, 250), left), None);
+    }
+
+    #[test]
+    fn recording_names_keep_app_and_no_app_templates_without_window_titles() {
+        let mut prefs = Prefs::default();
+        prefs.set("recordingFilenameTemplateNoApp", "Entire Display");
+        let mut source = Source {
+            app: "Player".into(),
+            title: "Private Document".into(),
+        };
+        let template = "{app} {window}";
+        assert_eq!(source.names(&prefs, true).filename(template), "Player");
+        assert_eq!(
+            source.names(&prefs, false).filename(template),
+            "Player Private Document"
+        );
+        source.app.clear();
+        assert_eq!(
+            source.names(&prefs, true).relative_path(template),
+            PathBuf::from("Entire Display")
+        );
+    }
     #[test]
     fn studio_restores_a_visible_physical_frame_or_centers_on_the_current_display() {
         let bounds = Region::new(-2400, 0, 2400, 1400);

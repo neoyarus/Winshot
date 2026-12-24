@@ -266,7 +266,7 @@ fn cached_preview_tracks_other_handles_and_missing_files() -> Result<()> {
 }
 
 #[test]
-fn invalid_rows_are_never_paths_and_a_broken_index_is_not_overwritten() -> Result<()> {
+fn invalid_rows_are_never_paths_and_a_broken_index_is_backed_up() -> Result<()> {
     let dir = tempdir()?;
     let id = Uuid::new_v4().to_string();
     let bad = Uuid::new_v4().to_string();
@@ -296,10 +296,16 @@ fn invalid_rows_are_never_paths_and_a_broken_index_is_not_overwritten() -> Resul
     assert!(invalid_path.is_file());
     fs::write(&path, "[{broken")?;
     let history = History::open(dir.path())?;
-    assert!(history.list(true).is_err());
-    assert!(history.save(&shot(41), None, 10, true).is_err());
-    assert!(history.clear().is_err());
-    assert_eq!(fs::read(path)?, b"[{broken");
+    assert!(history.recovered_index());
+    assert!(history.list(true)?.is_empty());
+    let new = history.save(&shot(41), None, 10, true)?;
+    assert_eq!(history.image(&new)?, shot(41).image);
+    assert!(invalid_path.is_file());
+    assert_eq!(
+        fs::read(dir.path().join("index.json.corrupt"))?,
+        b"[{broken"
+    );
+    assert!(!History::open(dir.path())?.recovered_index());
     Ok(())
 }
 

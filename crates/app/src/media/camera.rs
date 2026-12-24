@@ -1,7 +1,6 @@
-//! Recording setup only. A saved camera preference shows the placement
-//! control. It never acts as consent to turn the camera on for a preview.
+//! Camera preview and placement during recording setup.
 
-use super::{RecordAction, adjusted_config};
+use super::adjusted_config;
 use crate::{preferences::Prefs, style};
 use egui::{
     self, Color32, CursorIcon, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2, pos2, vec2,
@@ -17,7 +16,6 @@ pub(super) use live::LiveBubble;
 pub(super) struct CameraPreview {
     requested: bool,
     closing: bool,
-    pending: Option<bool>,
     device: Option<String>,
     stream: Option<WebcamPreview>,
     texture: Option<TextureHandle>,
@@ -27,16 +25,18 @@ pub(super) struct CameraPreview {
 }
 
 impl CameraPreview {
-    /// Called on an explicit click to enable the webcam or show its preview.
-    pub(super) fn request(&mut self) {
-        if self.pending.is_none() {
-            self.requested = true;
-            self.error = None;
+    pub(super) fn new(enabled: bool, allow_live: bool) -> Self {
+        Self {
+            requested: enabled && allow_live,
+            ..Self::default()
         }
     }
 
-    /// A device switch should carry over an explicitly requested preview,
-    /// without treating an enabled preference loaded from disk as consent.
+    pub(super) fn request(&mut self) {
+        self.requested = true;
+        self.error = None;
+    }
+
     pub(super) fn device_changed(&mut self, was_enabled: bool, enabled: bool) {
         let preview = enabled && (!was_enabled || self.requested);
         self.stop();
@@ -46,7 +46,7 @@ impl CameraPreview {
         }
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         self.requested = false;
         self.texture = None;
         if let Some(stream) = &self.stream {
@@ -59,7 +59,14 @@ impl CameraPreview {
         if let Some(stream) = &mut self.stream {
             if let Some(result) = stream.poll_finished() {
                 if !self.closing {
-                    self.error = result.err().map(|e| format!("{e:#}"));
+                    self.error = result.err().map(|error| {
+                        crate::diagnostics::report(
+                            log::Level::Warn,
+                            "Webcam preview unavailable",
+                            &error,
+                        );
+                        format!("{error:#}")
+                    });
                     self.requested = false;
                 }
                 self.stream = None;
@@ -75,29 +82,8 @@ impl CameraPreview {
         }
     }
 
-    /// Hold the record request until Media Foundation has released the camera
-    /// and the preview worker has joined. Escape remains responsive.
-    pub(super) fn action(&mut self, ctx: &egui::Context, action: RecordAction) -> RecordAction {
-        match action {
-            RecordAction::Move(_) => return action,
-            RecordAction::Cancel => {
-                self.pending = None;
-                self.stop();
-                return action;
-            }
-            RecordAction::Start(gif) => {
-                self.pending.get_or_insert(gif);
-                self.stop();
-            }
-            RecordAction::Wait => {}
-        }
-        self.poll(ctx);
-        if self.stream.is_none()
-            && let Some(gif) = self.pending.take()
-        {
-            return RecordAction::Start(gif);
-        }
-        RecordAction::Wait
+    pub(super) fn take_stream(&mut self) -> Option<WebcamPreview> {
+        self.stream.take()
     }
 
     pub(super) fn show(
@@ -121,7 +107,7 @@ impl CameraPreview {
         let Some(mut camera) = adjusted_config(prefs, false, scale).webcam else {
             return;
         };
-        let can_preview = allow_live && !cfg!(test) && self.pending.is_none();
+        let can_preview = allow_live && !cfg!(test);
         if !can_preview || (!self.closing && self.stream.is_some() && self.device != camera.device)
         {
             self.stop();
@@ -131,6 +117,11 @@ impl CameraPreview {
             match WebcamPreview::start(&camera) {
                 Ok(stream) => self.stream = Some(stream),
                 Err(err) => {
+                    crate::diagnostics::report(
+                        log::Level::Warn,
+                        "Webcam preview unavailable",
+                        &err,
+                    );
                     self.error = Some(format!("{err:#}"));
                     self.requested = false;
                 }
@@ -178,8 +169,7 @@ impl CameraPreview {
                     Vec2::splat(16.),
                 );
                 let pressed = ctx.input(|i| i.pointer.press_origin());
-                if self.pending.is_none()
-                    && response.drag_started()
+                if response.drag_started()
                     && let Some(at) = pressed
                 {
                     let resize = (rect.width() >= 48. && knob.contains(at)).then_some(dir);
@@ -206,7 +196,7 @@ impl CameraPreview {
                     }
                     ctx.request_repaint();
                 }
-                if response.hovered() && self.drag.is_none() && self.pending.is_none() {
+                if response.hovered() && self.drag.is_none() {
                     let delta = ctx.input(|i| {
                         if i.modifiers.alt && i.raw_scroll_delta.y != 0. {
                             8. * scale * i.raw_scroll_delta.y.signum()
@@ -227,7 +217,7 @@ impl CameraPreview {
                     }
                 }
                 self.paint(ui, rect, camera.shape);
-                if (response.hovered() || self.drag.is_some()) && self.pending.is_none() {
+                if response.hovered() || self.drag.is_some() {
                     if rect.width() >= 48. {
                         ui.painter().circle(
                             knob.center(),
@@ -513,12 +503,14 @@ mod tests {
     }
 
     #[test]
-    fn saved_enabled_state_only_draws_a_placeholder_in_isolated_setup() {
+    fn saved_enabled_state_requests_a_camera_only_for_live_setup() {
         let mut prefs = enabled();
-        let mut setup = CameraPreview::default();
         let ctx = egui::Context::default();
-        assert!(!setup.requested);
-        for _ in 0..2 {
+        assert!(CameraPreview::new(true, true).requested);
+        assert!(!CameraPreview::new(false, true).requested);
+        assert!(!CameraPreview::new(true, false).requested);
+        for allow_live in [true, false] {
+            let mut setup = CameraPreview::new(true, allow_live);
             let _ = ctx.run(Default::default(), |ctx| {
                 setup.show(
                     ctx,
@@ -526,25 +518,12 @@ mod tests {
                     Rect::from_min_size(Pos2::ZERO, vec2(800., 450.)),
                     SIZE,
                     2.,
-                    false,
+                    allow_live,
                 );
             });
-            assert!(setup.stream.is_none() && !setup.requested);
-            setup.request();
+            assert!(setup.take_stream().is_none());
+            assert!(!setup.requested);
         }
-        assert!(matches!(
-            setup.action(&ctx, RecordAction::Start(true)),
-            RecordAction::Start(true)
-        ));
-        assert!(matches!(
-            setup.action(&ctx, RecordAction::Wait),
-            RecordAction::Wait
-        ));
-        assert!(matches!(
-            setup.action(&ctx, RecordAction::Cancel),
-            RecordAction::Cancel
-        ));
-        assert!(setup.stream.is_none() && !setup.requested);
     }
 
     #[test]

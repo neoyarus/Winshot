@@ -13,7 +13,11 @@ use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     fmt,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -30,6 +34,24 @@ pub struct Recorder {
     live: Option<crate::LiveCamera>,
     shared: Shared,
     thread: Option<JoinHandle<Finished>>,
+}
+
+#[derive(Clone, Default)]
+pub struct StartCancellation(Arc<AtomicBool>);
+
+impl StartCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.is_cancelled(), "Recording start cancelled");
+        Ok(())
+    }
 }
 
 type Finished = (Result<Outcome>, Option<anyhow::Error>);
@@ -75,13 +97,27 @@ impl Recorder {
             width,
             height,
         };
+        Self::start_cancellable(config, path, region, StartCancellation::default(), None)
+    }
+
+    pub fn start_cancellable(
+        config: Config,
+        path: PathBuf,
+        region: Region,
+        cancel: StartCancellation,
+        preview: Option<crate::WebcamPreview>,
+    ) -> Result<Self> {
+        let start_cancel = cancel.clone();
         Self::start_with(
             config,
             path,
+            cancel,
+            preview,
             Box::new(move |config| {
                 input::use_physical_pixels();
                 let target = Target::find(region)?;
-                let source = ScreenSource::new(target, config.fps, config.show_cursor)?;
+                let borderless = ScreenSource::request_borderless(&start_cancel)?;
+                let source = ScreenSource::new(target, config.fps, config.show_cursor, borderless)?;
                 Ok((target.region, target.scale, Box::new(source)))
             }),
         )
@@ -90,8 +126,11 @@ impl Recorder {
     pub(crate) fn start_with(
         mut config: Config,
         path: PathBuf,
+        cancel: StartCancellation,
+        mut preview: Option<crate::WebcamPreview>,
         make_source: MakeSource,
     ) -> Result<Self> {
+        cancel.check()?;
         ensure!(
             (1..=120).contains(&config.fps),
             "the frame rate must be between 1 and 120"
@@ -141,28 +180,34 @@ impl Recorder {
         let thread = thread::Builder::new()
             .name("winshot recording".into())
             .spawn(move || {
-                let _com = Com::new();
                 let (config, video, shared) = job;
-                let engine = make_source(&config).and_then(|(region, scale, source)| {
+                let engine = (|| {
+                    cancel.check()?;
+                    let _com = Com::new();
+                    if let Some(stream) = preview.as_mut()
+                        && !stream.can_record(config.webcam.as_ref())
+                    {
+                        stream.wait_for_stop(&cancel)?;
+                        preview = None;
+                    }
+                    cancel.check()?;
+                    let (region, scale, source) = make_source(&config)?;
                     let job = Job {
                         config,
                         video,
                         region,
                         scale,
                     };
-                    let engine = Engine::start(job, shared, messages, source)?;
-                    Ok((region, engine))
-                });
-                match engine {
-                    Ok((region, engine)) => {
-                        let _ = ready.send(Ok((region, engine.live_camera())));
-                        engine.run()
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        (Ok(Outcome::Cancelled), None)
-                    }
-                }
+                    let engine = Engine::start(job, shared, messages, source, &cancel, preview)?;
+                    cancel.check()?;
+                    log::info!(target: "winshot_diagnostics", "Recording started: {}x{}", region.width, region.height);
+                    let _ = ready.send(Ok((region, engine.live_camera())));
+                    Ok(engine.run())
+                })();
+                engine.unwrap_or_else(|error| {
+                    let _ = ready.send(Err(error));
+                    (Ok(Outcome::Cancelled), None)
+                })
             })?;
         let region = started
             .recv()

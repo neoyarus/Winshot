@@ -101,8 +101,17 @@ impl Mp4Writer {
             .filter(|gpu| options.hardware && converter.is_some() && policy::allows_hardware(gpu));
         let (streams, hardware) = match hardware.map(|gpu| create(path, options, Some(gpu))) {
             Some(Ok(streams)) => (streams, true),
+            Some(Err(error)) => {
+                let code = error
+                    .downcast_ref::<windows::core::Error>()
+                    .map(|e| e.code());
+                log::warn!(target: "winshot_diagnostics", "Hardware video encoder failed ({code:?}); using the software encoder");
+                (create(path, options, None)?, false)
+            }
             _ => (create(path, options, None)?, false),
         };
+        let encoder = if hardware { "hardware" } else { "software" };
+        log::info!(target: "winshot_diagnostics", "MP4 {encoder} video encoder: {}x{} at {} fps", options.width, options.height, options.fps);
         let (sink, video, audio) = streams;
         Ok(Self {
             sink,

@@ -31,7 +31,12 @@ impl Input {
 
     fn selection(self, prefs: &Prefs) -> Choice<'_> {
         let (flag, id) = self.keys();
-        match (prefs.flag(flag, false), prefs.text(id, "")) {
+        let saved = prefs.text(id, "");
+        let saved = match self {
+            Self::Microphone => winshot_recording::microphone_id(saved).unwrap_or_default(),
+            Self::Camera => saved,
+        };
+        match (prefs.flag(flag, false), saved) {
             (false, _) => Choice::Off,
             (_, "") => Choice::Default,
             (_, saved) => Choice::Device(saved),

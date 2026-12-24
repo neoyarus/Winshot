@@ -37,7 +37,7 @@ impl FrameSource for Pattern {
         self.gpu.as_ref()
     }
 
-    fn start(&mut self, notify: Arc<dyn Notify>) -> Result<()> {
+    fn start(&mut self, notify: Arc<dyn Notify>, _: &crate::StartCancellation) -> Result<()> {
         let (shown, stop, lost_after) = (self.shown.clone(), self.stop.clone(), self.lost_after);
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
@@ -77,6 +77,8 @@ fn start(config: Config, path: PathBuf, gpu: bool, lost_after: usize) -> Result<
     Recorder::start_with(
         config,
         path,
+        crate::StartCancellation::default(),
+        None,
         Box::new(move |_| {
             let source = Pattern {
                 gpu: gpu.then(Gpu::new).transpose()?,
@@ -97,6 +99,65 @@ fn start(config: Config, path: PathBuf, gpu: bool, lost_after: usize) -> Result<
 
 fn sleep(ms: u64) {
     thread::sleep(Duration::from_millis(ms));
+}
+
+#[test]
+fn cancellation_before_opening_capture_skips_the_source_and_output() {
+    let dir = TempDir::new("cancel-before-start");
+    let path = dir.file("new folder/take.mp4");
+    let cancel = crate::StartCancellation::default();
+    cancel.clone().cancel();
+    let result = Recorder::start_with(
+        config(),
+        path.clone(),
+        cancel,
+        None,
+        Box::new(|_| {
+            panic!("Cancelled recordings must not open the source");
+        }),
+    );
+    assert!(result.is_err());
+    assert!(!path.parent().unwrap().exists());
+}
+
+#[test]
+fn cancellation_during_source_setup_skips_camera_audio_and_recording() {
+    let dir = TempDir::new("cancel-during-start");
+    let path = dir.file("take.mp4");
+    let cancel = crate::StartCancellation::default();
+    let stop = cancel.clone();
+    let result = Recorder::start_with(
+        Config {
+            microphone: true,
+            system_audio: true,
+            webcam: Some(crate::Webcam::default()),
+            ..config()
+        },
+        path.clone(),
+        cancel,
+        None,
+        Box::new(move |_| {
+            stop.cancel();
+            let region = Region {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 180,
+            };
+            Ok((
+                region,
+                1.,
+                Box::new(Pattern {
+                    gpu: None,
+                    shown: Default::default(),
+                    stop: Default::default(),
+                    lost_after: 0,
+                }),
+            ))
+        }),
+    );
+    assert!(result.err().unwrap().to_string().contains("cancelled"));
+    assert!(!path.exists());
 }
 
 #[test]

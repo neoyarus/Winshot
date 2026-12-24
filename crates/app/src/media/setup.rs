@@ -283,7 +283,7 @@ mod tests {
         let (area, screen) = bounds();
         let ctx = Context::default();
         let mut prefs = Prefs::default();
-        let mut panel = RecordPanel::new(true, &prefs);
+        let mut panel = RecordPanel::new(true, &prefs, false);
         let mut frame = |events| {
             let mut action = RecordAction::Wait;
             let _ = ctx.run(
@@ -344,7 +344,7 @@ mod tests {
             let mut prefs = Prefs::default();
             prefs.set("recordMicAudio", true);
             prefs.set("hudAppearance", appearance);
-            let mut panel = RecordPanel::new(false, &prefs);
+            let mut panel = RecordPanel::new(false, &prefs, false);
             let ctx = Context::default();
             crate::style::apply(&ctx);
             ctx.set_pixels_per_point(2.);

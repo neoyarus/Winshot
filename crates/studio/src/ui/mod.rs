@@ -491,7 +491,6 @@ impl Studio {
         }
         let (post, closing) = (self.post(ctx), self.closing.clone());
         std::thread::spawn(move || {
-            crate::media::sweep_temp();
             post.send(Event::Families(crate::text::families()));
             for path in wallpaper_files() {
                 if closing.load(Ordering::Relaxed) {

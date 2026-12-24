@@ -49,7 +49,13 @@ fn device_items(devices: &[Device], saved: &str) -> Vec<(String, String)> {
 }
 
 fn device_row(ui: &mut Ui, prefs: &mut Prefs, label: &str, key: &str, devices: &[Device]) {
-    let mut id = prefs.string(key, "");
+    let saved = prefs.text(key, "");
+    let mut id = if key == "selectedMicDeviceUID" {
+        winshot_recording::microphone_id(saved).unwrap_or_default()
+    } else {
+        saved
+    }
+    .to_owned();
     let items = device_items(devices, &id);
     if row(ui, label, |ui| choose(ui, key, &mut id, &items)) {
         if id.is_empty() {

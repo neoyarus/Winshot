@@ -7,7 +7,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use winshot_recording::{Interrupted, video_info};
+use winshot_recording::{Interrupted, StartCancellation, WebcamPreview, video_info};
 
 pub(super) struct Active {
     pub recorder: Recorder,
@@ -23,20 +23,48 @@ pub(super) struct Take {
 }
 
 impl Active {
-    pub fn start(root: &Path, relative: &Path, config: Config, r: Region) -> Result<Self> {
+    pub fn start(
+        root: &Path,
+        relative: &Path,
+        config: Config,
+        r: Region,
+        cancel: StartCancellation,
+        preview: Option<WebcamPreview>,
+    ) -> Result<Self> {
+        cancel.check()?;
         let session = Session::create(root, relative)?;
         let dual_audio = config.microphone && config.system_audio;
-        let recorder = Recorder::start(config, session.path.clone(), r.x, r.y, r.w, r.h)
-            .inspect_err(|error| {
+        let region = winshot_recording::Region {
+            x: r.x,
+            y: r.y,
+            width: r.w,
+            height: r.h,
+        };
+        let recorder = Recorder::start_cancellable(
+            config,
+            session.path.clone(),
+            region,
+            cancel.clone(),
+            preview,
+        )
+        .inspect_err(|error| {
+            if !cancel.is_cancelled() {
+                crate::diagnostics::error("Recording could not start", error);
                 let _ = session.update(Some(&format!("{error:#}")));
-                session.remove_if_empty();
-            })?;
+            }
+            session.remove_if_empty();
+        })?;
         Ok(Self {
             recorder,
             session,
             dual_audio,
             reported: 0,
         })
+    }
+
+    pub fn cancel_start(self) {
+        self.recorder.cancel();
+        self.session.remove_if_empty();
     }
 
     pub fn finish(self) -> Result<Take> {

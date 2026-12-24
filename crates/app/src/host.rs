@@ -130,6 +130,7 @@ pub trait View {
         !self.can_quit()
     }
     fn restored_after_capture(&mut self) {}
+    fn first_presented(&mut self) {}
     fn preferences_changed(&mut self, _prefs: &Prefs) {}
     fn edits(&self, _file: Option<&Path>, _history: Option<&str>) -> bool {
         false
@@ -176,6 +177,7 @@ pub struct Host {
     pub uploader: Uploader,
     pub suspended: bool,
     pub stop_requested: bool,
+    pub(crate) recording_start: Option<winshot_recording::StartCancellation>,
     pub update_busy: bool,
     pub pending_update: Option<winshot_update::PreparedUpdate>,
     pub(crate) restart_requested: bool,
@@ -223,6 +225,7 @@ impl Host {
             isolated,
             suspended: false,
             stop_requested: false,
+            recording_start: None,
             update_busy: false,
             pending_update: None,
             restart_requested: false,
@@ -421,16 +424,28 @@ impl Host {
             }
         }
     }
+    #[track_caller]
     pub fn show_error(&mut self, err: anyhow::Error) {
         if self.isolated {
             eprintln!("{err:#}");
-        } else if self.quitting {
+            return;
+        }
+        crate::diagnostics::error("An operation failed", &err);
+        if self.quitting {
             platform::error(&format!("{err:#}"));
         } else {
-            self.notice(format!("{err:#}"), true);
+            self.place_notice(format!("{err:#}"), true);
         }
     }
+    #[track_caller]
     pub fn notice(&mut self, text: String, is_error: bool) {
+        if is_error && !self.isolated {
+            let at = std::panic::Location::caller();
+            log::error!(target: "winshot_diagnostics", "Error shown at {}:{}", at.file(), at.line());
+        }
+        self.place_notice(text, is_error);
+    }
+    fn place_notice(&mut self, text: String, is_error: bool) {
         self.dismiss(Role::Notice);
         self.open(Notice {
             text,
@@ -449,6 +464,12 @@ impl Host {
             return Ok(());
         }
         self.prefs.save(&self.paths.settings)?;
+        if !self.isolated
+            && self.saved.as_json().get("hardwareVideoEncoderBlocklist")
+                != self.prefs.as_json().get("hardwareVideoEncoderBlocklist")
+        {
+            crate::encoder_crashes::apply(&self.prefs);
+        }
         if self.saved.language() != self.prefs.language() {
             select_language(self.prefs.language());
         }
@@ -544,7 +565,7 @@ impl Host {
             }
         }
         self.quitting = true;
-        self.stop_requested = true;
+        self.stop_recording();
         for p in &mut self.panels {
             if !matches!(p.spec.role, Role::Recording | Role::Progress) {
                 p.closing = true;
@@ -583,6 +604,7 @@ impl Host {
                 }
                 if panel.spec.role == Role::Recording {
                     self.stop_requested = false;
+                    self.recording_start = None;
                     self.refresh();
                     self.restore_capture_windows();
                 }
@@ -790,7 +812,8 @@ impl Drop for InstallerMutex {
 
 pub fn launch(args: Vec<String>) -> Result<()> {
     let paths = Paths::for_user()?;
-    let prefs = Prefs::load(&paths.settings)?;
+    let loaded = Prefs::load(&paths.settings);
+    let prefs = loaded.as_ref().cloned().unwrap_or_default();
     let (tx, inbox) = unbounded();
     let bus = Bus {
         tx,
@@ -805,10 +828,14 @@ pub fn launch(args: Vec<String>) -> Result<()> {
         history: None,
         suspended: false,
     };
-    let Some(tray) = Tray::start(args, state, move |r| send.send(move |app| app.request(r)))?
+    let Some(tray) = Tray::start(args, state, move |r| send.send(move |app| app.request(r)))
+        .inspect_err(|_| crate::diagnostics::init(&paths.data))?
     else {
         return Ok(());
     };
+    crate::diagnostics::init(&paths.data);
+    log::info!(target: "winshot_diagnostics", "Winshot {VERSION} starting");
+    let prefs = loaded.unwrap_or_else(|error| Prefs::recover(&paths.settings, &error));
     let _installer = InstallerMutex::acquire()?;
     let mut app = Host::create(paths, prefs, false)?;
     app.prefs.init_startup(platform::legacy_startup());
@@ -816,6 +843,7 @@ pub fn launch(args: Vec<String>) -> Result<()> {
     app.bus = bus;
     app.inbox = inbox;
     app.tray = Some(tray);
+    crate::encoder_crashes::start(&mut app);
     app.start_administrator_if_enabled();
     app.refresh();
     if !app.prefs.flag("rustUploadMigrated", false) {
@@ -832,7 +860,24 @@ pub fn launch(args: Vec<String>) -> Result<()> {
         }
         app.update_cleanup();
     }
-    clean_scratch(&std::env::temp_dir().join("Winshot"));
+    let scratch = std::env::temp_dir().join("Winshot");
+    clean_scratch(&scratch);
+    app.job(
+        move || {
+            winshot_studio::sweep_temp(&scratch);
+            Ok(())
+        },
+        |_, ()| Ok(()),
+    );
+    if app.history.recovered_index() {
+        log::warn!(target: "winshot_diagnostics", "The screenshot history index was damaged and backed up");
+        app.notice(
+            winshot_resources::tr(
+                "The screenshot history index is damaged. No captures have been changed.",
+            ),
+            true,
+        );
+    }
     app.run()
 }
 fn clean_scratch(dir: &Path) {

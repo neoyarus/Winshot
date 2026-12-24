@@ -11,7 +11,7 @@ use std::{
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -63,6 +63,8 @@ impl Appearance {
 struct State {
     appearance: Appearance,
     latest: Option<WebcamPreviewFrame>,
+    recording: Option<SyncSender<Bitmap>>,
+    ended: bool,
 }
 
 pub(super) enum Event {
@@ -71,9 +73,9 @@ pub(super) enum Event {
     Flushed,
 }
 
-/// Starts only when explicitly requested by the recording setup UI. Use
-/// [Self::stop] then poll [Self::poll_finished] before opening the recorder.
+/// A single camera stream that can be transferred from setup to a take.
 pub struct WebcamPreview {
+    device: Option<String>,
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
     events: Sender<Event>,
@@ -87,6 +89,8 @@ impl WebcamPreview {
         let state = Arc::new(Mutex::new(State {
             appearance: camera.into(),
             latest: None,
+            recording: None,
+            ended: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (events, wait) = mpsc::channel();
@@ -95,9 +99,16 @@ impl WebcamPreview {
             .spawn({
                 let (state, stop, events) = (state.clone(), stop.clone(), events.clone());
                 let device = camera.device.clone();
-                move || run(device.as_deref(), state, stop, events, wait)
+                move || {
+                    let result = run(device.as_deref(), state.clone(), stop, events, wait);
+                    let mut state = lock(&state);
+                    state.ended = true;
+                    state.recording = None;
+                    result
+                }
             })?;
         Ok(Self {
+            device: camera.device.clone(),
             state,
             stop,
             events,
@@ -138,13 +149,60 @@ impl WebcamPreview {
                 .unwrap_or_else(|_| Err(anyhow!("Camera preview stopped unexpectedly"))),
         )
     }
+
+    pub(crate) fn can_record(&self, camera: Option<&Webcam>) -> bool {
+        camera.is_some_and(|camera| camera.device == self.device)
+            && !self.stop.load(Ordering::Acquire)
+            && !lock(&self.state).ended
+    }
+
+    pub(crate) fn wait_for_stop(&mut self, cancel: &crate::StartCancellation) -> Result<()> {
+        self.stop();
+        while self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            cancel.check()?;
+            thread::sleep(Duration::from_millis(15));
+        }
+        let _ = self.poll_finished();
+        Ok(())
+    }
+
+    pub(super) fn record(
+        mut self,
+        stopped: &AtomicBool,
+        mut consume: impl FnMut(Bitmap) -> Result<()>,
+    ) -> Result<()> {
+        let frames = subscribe(&self.state);
+        while !stopped.load(Ordering::Acquire) {
+            match frames.recv_timeout(Duration::from_millis(30)) {
+                Ok(frame) => consume(frame)?,
+                Err(RecvTimeoutError::Timeout)
+                    if self
+                        .worker
+                        .as_ref()
+                        .is_some_and(|worker| !worker.is_finished()) => {}
+                Err(_) => {
+                    return self
+                        .worker
+                        .take()
+                        .context("Camera preview stopped unexpectedly")?
+                        .join()
+                        .map_err(|_| anyhow!("Camera preview stopped unexpectedly"))?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for WebcamPreview {
     fn drop(&mut self) {
         self.stop();
         // Back, Escape and window close can arrive during slow camera
-        // activation. Only the transition to recording waits for completion.
+        // activation.
         if let Some(worker) = self.worker.take() {
             let _ = thread::Builder::new()
                 .name("Winshot camera cleanup".into())
@@ -153,6 +211,16 @@ impl Drop for WebcamPreview {
                 });
         }
     }
+}
+
+fn subscribe(state: &Mutex<State>) -> Receiver<Bitmap> {
+    let (send, frames) = mpsc::sync_channel(1);
+    let mut state = lock(state);
+    state.latest = None;
+    if !state.ended {
+        state.recording = Some(send);
+    }
+    frames
 }
 
 #[implement(IMFSourceReaderCallback)]
@@ -203,18 +271,30 @@ fn run(
 ) -> Result<()> {
     let mut last = None;
     stream(device, stop.clone(), events, wait, |source| {
-        if last.is_some_and(|time: Instant| time.elapsed() < Duration::from_millis(28)) {
-            return Ok(());
-        }
-        last = Some(Instant::now());
-        let appearance = lock(&state).appearance;
-        let image = appearance.render(&source);
-        let mut state = lock(&state);
-        if !stop.load(Ordering::Acquire) && state.appearance == appearance {
-            state.latest = Some(image);
-        }
+        publish(&state, &stop, &mut last, source);
         Ok(())
     })
+}
+
+fn publish(state: &Mutex<State>, stop: &AtomicBool, last: &mut Option<Instant>, source: Bitmap) {
+    let appearance = {
+        let state = lock(state);
+        if let Some(tap) = &state.recording {
+            let _ = tap.try_send(source);
+            return;
+        }
+        state.appearance
+    };
+    if last.is_some_and(|time| time.elapsed() < Duration::from_millis(28)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    let image = appearance.render(&source);
+    let mut state = lock(state);
+    if !stop.load(Ordering::Acquire) && state.appearance == appearance && state.recording.is_none()
+    {
+        state.latest = Some(image);
+    }
 }
 
 /// One outstanding sample per camera, shared by the setup and recording paths.
@@ -332,6 +412,8 @@ mod tests {
         let state = Arc::new(Mutex::new(State {
             appearance,
             latest: Some(appearance.render(&picture())),
+            recording: None,
+            ended: false,
         }));
         let (events, wait) = mpsc::channel();
         let (quit, done) = mpsc::channel();
@@ -341,6 +423,7 @@ mod tests {
             Ok(())
         });
         let mut preview = WebcamPreview {
+            device: camera.device.clone(),
             state,
             stop: Arc::new(AtomicBool::new(false)),
             events,
@@ -360,5 +443,35 @@ mod tests {
             thread::yield_now();
         }
         assert!(preview.worker.is_none());
+    }
+
+    #[test]
+    fn setup_hands_full_frames_from_its_existing_stream_to_the_take() {
+        let camera = Webcam {
+            size: 40,
+            device: Some("synthetic".into()),
+            ..Default::default()
+        };
+        let state = Mutex::new(State {
+            appearance: Appearance::from(&camera),
+            latest: None,
+            recording: None,
+            ended: false,
+        });
+        let stop = AtomicBool::new(false);
+        let mut last = None;
+        publish(&state, &stop, &mut last, picture());
+        assert_eq!(lock(&state).latest.as_ref().unwrap().side, 40);
+
+        let frames = subscribe(&state);
+        publish(&state, &stop, &mut last, picture());
+        publish(&state, &stop, &mut last, picture());
+        assert!(lock(&state).latest.is_none());
+        let frame = frames.try_recv().unwrap();
+        assert_eq!(
+            (frame.width, frame.height, frame.data),
+            (100, 60, picture().data)
+        );
+        assert!(matches!(frames.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 }

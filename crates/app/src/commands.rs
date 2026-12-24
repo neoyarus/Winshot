@@ -69,10 +69,10 @@ impl Host {
                 Quit => self.quit(),
                 Stop => {
                     if self.has(Role::Recording) {
-                        self.stop_requested = true;
+                        self.stop_recording();
                     }
                 }
-                a if a.is_record() && self.has(Role::Recording) => self.stop_requested = true,
+                a if a.is_record() && self.has(Role::Recording) => self.stop_recording(),
                 Area | Screen | Last | Ocr | Scroll | Quick | Record | RecordScreen | Gif => {
                     self.capture(Goal::Capture(action))?
                 }

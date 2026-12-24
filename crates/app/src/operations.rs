@@ -66,7 +66,9 @@ impl<T: Send + 'static> Task<T> {
     pub fn start(f: impl FnOnce() -> Result<T> + Send + 'static) -> Self {
         let (tx, rx) = bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send(f());
+            if let Err(crossbeam_channel::SendError(Err(error))) = tx.send(f()) {
+                crate::diagnostics::error("Unobserved task failure", &error);
+            }
         });
         Self(rx)
     }
@@ -425,7 +427,8 @@ impl Host {
                     // Decide whether to show a skipped version on completion.
                     // A manual request may join this scheduled check in flight.
                     Ok(Updater::new(config?)?.check(channel, CheckOrigin::Manual, None)?)
-                })())
+                })()
+                .inspect_err(|error| crate::diagnostics::error("Update check failed", error)))
             },
             move |app, result| {
                 app.update_busy = false;
