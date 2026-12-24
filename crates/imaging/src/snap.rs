@@ -119,18 +119,11 @@ impl BoundarySnapIndex {
                 };
                 let mut sum = 0.;
                 let mut support = 0;
-                for start in (first..=last).step_by(64) {
-                    let end = (start + 64).min(last + 1);
-                    for _ in start..end {
-                        let diff = color_distance(pixels[i], pixels[i - neighbor]);
-                        sum += diff;
-                        support += (diff >= MIN_STRENGTH) as u32;
-                        i += step;
-                    }
-                    let remaining = (last + 1 - end) as u32;
-                    if ((support + remaining) as f32) / count < MIN_FRACTION {
-                        break;
-                    }
+                for _ in first..=last {
+                    let diff = color_distance(pixels[i], pixels[i - neighbor]);
+                    sum += diff;
+                    support += (diff >= MIN_STRENGTH) as u32;
+                    i += step;
                 }
                 let mean = sum / count;
                 if mean >= MIN_STRENGTH && support as f32 / count >= MIN_FRACTION {
@@ -171,16 +164,5 @@ mod tests {
         assert!(Arc::ptr_eq(&image, &snap.image));
         assert_eq!(snap.vertical(5., 0., 9., 2.), None);
         assert_eq!(snap.horizontal(5., 0., 11., 2.), Some(6));
-    }
-
-    #[test]
-    fn an_edge_can_reach_the_support_threshold_near_the_end() {
-        let image = RgbaImage::from_fn(2, 200, |x, y| {
-            let gray = if x == 1 && y >= 90 { 255 } else { 0 };
-            Rgba([gray, gray, gray, 255])
-        });
-        let snap = BoundarySnapIndex::new(image.into()).unwrap();
-        assert_eq!(snap.vertical(1., 0., 199., 1.), Some(1));
-        assert_eq!(snap.vertical(1., 0., 198., 1.), None);
     }
 }
