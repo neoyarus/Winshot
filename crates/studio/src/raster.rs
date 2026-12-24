@@ -2,6 +2,7 @@
 //! functions, so every edge is antialiased at any size.
 
 use crate::gradients::{LINES, MESHES};
+use crate::media::Matrix;
 use crate::model::{Rect, Rgba};
 use rayon::prelude::*;
 
@@ -114,6 +115,22 @@ impl Image {
             h,
             px: vec![0; w * h * 4],
         }
+    }
+
+    /// Converts yuv420p planes as the shader does, for the frames a lost graphics card leaves behind.
+    pub fn from_yuv(planes: &Self, [rv, gu, gv, bu]: Matrix) -> Self {
+        let (w, h) = (planes.w, planes.h);
+        let (luma, chroma) = planes.px.split_at(w * h);
+        let (us, vs) = chroma.split_at(w * h / 4);
+        let mut image = Self::new(w, h);
+        image.paint(Rect::new(0.0, 0.0, w as f64, h as f64), |x, y, _| {
+            let l = (luma[y as usize * w + x as usize] as f32 - 16.0) * 255.0 / 219.0;
+            let [u, v, ..] = bilinear(w / 2, h / 2, x / 2.0, y / 2.0, |i| {
+                [us[i] as f32 - 128.0, vs[i] as f32 - 128.0, 0.0, 0.0]
+            });
+            [l + rv * v, l - gu * u - gv * v, l + bu * u, 255.0]
+        });
+        image
     }
 
     pub fn sample(&self, x: f32, y: f32) -> Pixel {

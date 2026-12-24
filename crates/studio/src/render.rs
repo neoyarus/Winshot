@@ -660,14 +660,14 @@ impl Scene {
             .collect()
     }
 
-    pub(crate) fn composition(&self, content: &Image, camera: Camera, time: f64) -> Composition {
+    pub(crate) fn composition(&self, [w, h]: [usize; 2], camera: Camera, time: f64) -> Composition {
         let l = &self.layout;
         let transforms = self.blur_transforms(camera, time);
         let passthrough = l.crop == Rect::UNIT
             && !l.background
-            && (content.w, content.h) == (l.width as usize, l.height as usize)
+            && (w, h) == (l.width as usize, l.height as usize)
             && transforms == [Camera::IDENTITY.transform(l)];
-        let (cw, ch) = (content.w as f64, content.h as f64);
+        let (cw, ch) = (w as f64, h as f64);
         let (kx, ky) = (
             (l.crop.w * cw / l.video.w) as f32,
             (l.crop.h * ch / l.video.h) as f32,
@@ -707,7 +707,7 @@ impl Scene {
             line,
             steps,
             passthrough,
-        } = self.composition(content, camera, time);
+        } = self.composition([content.w, content.h], camera, time);
         if passthrough {
             return content.clone();
         }

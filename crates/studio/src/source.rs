@@ -1,6 +1,8 @@
 //! Everything read from disk about the recording being edited, shared between threads.
 
-use crate::media::{Frames, Media};
+#[cfg(windows)]
+use crate::gpu::Content;
+use crate::media::{Frames, Matrix, Media};
 use crate::model::{BackgroundKind, Project};
 use crate::raster::{Channels, Image};
 use crate::render::{Cache, Options, Scene};
@@ -43,6 +45,8 @@ pub struct Renderer {
     project: Arc<Project>,
     pub scene: Scene,
     cache: Cache,
+    /// The size of the recording's RGBA picture that the scene is composed from.
+    size: (usize, usize),
     frames: Frames,
     camera: Option<(PathBuf, Option<Frames>)>,
     options: Options,
@@ -94,6 +98,15 @@ fn decode_size(
     (even(w * scale) as usize, even(h * scale) as usize)
 }
 
+/// Leaves the conversion to RGBA, and the scaling, to the graphics card if there is one.
+fn decoder(media: &Media, (w, h): (usize, usize), quality: Quality, gpu: bool) -> Frames {
+    let (media, budget) = (media.clone(), quality.budget());
+    if gpu && let Some(frames) = Frames::planes(media.clone(), budget) {
+        return frames;
+    }
+    Frames::new(media, w, h, budget)
+}
+
 impl Renderer {
     pub fn new(
         source: Arc<Source>,
@@ -108,13 +121,15 @@ impl Renderer {
             options,
             source.background_directory(&project),
         );
-        let (w, h) = decode_size(&source, &scene, &project, quality);
-        let frames = Frames::new(source.media.clone(), w, h, quality.budget());
+        let size = decode_size(&source, &scene, &project, quality);
+        let gpu = cfg!(windows) && std::env::var_os("WINSHOT_SOFTWARE").is_none();
+        let frames = decoder(&source.media, size, quality, gpu);
         Self {
             source,
             project,
             scene,
             cache: Cache::default(),
+            size,
             frames,
             camera: None,
             options,
@@ -122,7 +137,7 @@ impl Renderer {
             #[cfg(windows)]
             gpu: None,
             #[cfg(windows)]
-            tried_gpu: false,
+            tried_gpu: !gpu,
             _fonts: crate::text::CacheLease::new(),
         }
     }
@@ -148,9 +163,12 @@ impl Renderer {
             options,
             source.background_directory(&project),
         );
-        let (w, h) = decode_size(source, &self.scene, &project, self.quality);
-        if (w, h) != (self.frames.w, self.frames.h) {
-            self.frames = Frames::new(source.media.clone(), w, h, self.quality.budget());
+        let size = decode_size(source, &self.scene, &project, self.quality);
+        if size != self.size {
+            self.size = size;
+            if self.frames.yuv.is_none() {
+                self.frames = decoder(&source.media, size, self.quality, false);
+            }
         }
         (self.project, self.options) = (project, options);
     }
@@ -220,6 +238,7 @@ impl Renderer {
         let webcam = self.webcam(time);
         Ok(Frame {
             content,
+            yuv: self.frames.yuv,
             webcam,
             time,
         })
@@ -232,22 +251,34 @@ impl Renderer {
             return;
         }
         self.tried_gpu = true;
-        if std::env::var_os("WINSHOT_SOFTWARE").is_some() {
-            return;
-        }
         self.frames.prepare(time);
         self.gpu = crate::gpu::Gpu::new(D3D_DRIVER_TYPE_HARDWARE).ok();
+        if !self.gpu.as_ref().is_some_and(crate::gpu::Gpu::is_card) {
+            self.decode_to_rgba();
+        }
+    }
+
+    /// Lets the decoder convert when there is no graphics card for it, or no longer.
+    #[cfg(windows)]
+    fn decode_to_rgba(&mut self) {
+        if self.frames.yuv.is_some() {
+            self.frames = decoder(&self.source.media, self.size, self.quality, false);
+        }
     }
 
     fn submit(&mut self, frame: &Frame, target: (usize, Channels)) -> bool {
         #[cfg(windows)]
         {
             if let Some(gpu) = &mut self.gpu {
+                let content = match frame.yuv {
+                    Some(matrix) => Content::Yuv(&frame.content, matrix, self.size.into()),
+                    None => Content::Rgba(&frame.content),
+                };
                 if gpu
                     .submit(
                         &self.scene,
                         &mut self.cache,
-                        &frame.content,
+                        content,
                         frame.webcam.as_deref(),
                         frame.time,
                         target,
@@ -257,6 +288,7 @@ impl Renderer {
                     return true;
                 }
                 self.gpu = None;
+                self.decode_to_rgba();
             }
         }
         #[cfg(not(windows))]
@@ -277,12 +309,16 @@ impl Renderer {
                 return bytes;
             }
             self.gpu = None;
+            self.decode_to_rgba();
         }
         #[cfg(not(windows))]
         let _ = (slot, submitted);
+        let converted = frame
+            .yuv
+            .map(|matrix| Image::from_yuv(&frame.content, matrix));
         channels.bytes(self.scene.render(
             &mut self.cache,
-            &frame.content,
+            converted.as_ref().unwrap_or(&frame.content),
             frame.webcam.as_deref(),
             frame.time,
         ))
@@ -325,6 +361,8 @@ impl Renderer {
 
 struct Frame {
     content: Arc<Image>,
+    /// Set when `content` holds yuv420p planes instead of RGBA.
+    yuv: Option<Matrix>,
     webcam: Option<Arc<Image>>,
     time: f64,
 }
@@ -336,13 +374,6 @@ fn losing_readback_replays_the_submitted_frames_on_cpu() {
     use crate::model::{Censor, CensorStyle, Look, Rect};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 
-    let gpu = match crate::gpu::Gpu::new(D3D_DRIVER_TYPE_WARP) {
-        Ok(gpu) => gpu,
-        Err(error) => {
-            eprintln!("Skipping simulated readback loss: WARP is unavailable ({error:#})");
-            return;
-        }
-    };
     let file = testing::video(1);
     let media = Media::open(&file.0).unwrap();
     let mut project = Project::new(media.duration, Look::default());
@@ -353,33 +384,58 @@ fn losing_readback_replays_the_submitted_frames_on_cpu() {
         style: CensorStyle::Solid,
         ..Default::default()
     });
+    let project = Arc::new(project);
     let source = Arc::new(Source {
         media,
         telemetry: Telemetry::default(),
         directory: PathBuf::new(),
     });
-    let mut renderer = Renderer::new(
-        source,
-        Arc::new(project),
-        Options::export(1.0),
-        Quality::Export,
-    );
-    renderer.tried_gpu = true;
-    renderer.gpu = Some(gpu);
-    let (first, submitted) = renderer.queue(0.1, (0, Channels::Rgb)).unwrap();
-    assert!(submitted);
-    let (second, submitted) = renderer.queue(0.2, (0, Channels::Rgb)).unwrap();
-    assert!(submitted);
-    // An unavailable staging slot exercises the same readback failure path as a device reset.
-    let first = renderer.finish(first, (1, Channels::Rgb), true);
-    assert!(renderer.gpu.is_none());
-    let second = renderer.finish(second, (0, Channels::Rgb), true);
-    for image in [first, second] {
-        assert_eq!(
-            image.len(),
-            renderer.scene.layout.width as usize * renderer.scene.layout.height as usize * 3
+    for (planes, times) in [
+        (true, [0.1, 0.2]),
+        (true, [0.2, 0.6]),
+        (true, [0.6, 0.2]),
+        (false, [0.1, 0.2]),
+    ] {
+        let gpu = match crate::gpu::Gpu::new(D3D_DRIVER_TYPE_WARP) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                eprintln!("Skipping simulated readback loss: WARP is unavailable ({error:#})");
+                return;
+            }
+        };
+        let mut renderer = Renderer::new(
+            source.clone(),
+            project.clone(),
+            Options::export(1.0),
+            Quality::Export,
         );
-        assert!(image.iter().all(|&v| v == 0));
+        renderer.frames = decoder(&source.media, renderer.size, Quality::Export, planes);
+        renderer.tried_gpu = true;
+        renderer.gpu = Some(gpu);
+        let frames = times.map(|time| {
+            let (frame, submitted) = renderer.queue(time, (0, Channels::Rgb)).unwrap();
+            assert!(submitted && frame.yuv.is_some() == planes);
+            frame
+        });
+        // An unavailable staging slot exercises the same readback failure path as a device reset.
+        for ((frame, time), slot) in frames.into_iter().zip(times).zip([1, 0]) {
+            let rgb = renderer.finish(frame, (slot, Channels::Rgb), true);
+            assert!(renderer.gpu.is_none() && renderer.frames.yuv.is_none());
+            let (w, h) = renderer.size;
+            assert_eq!(rgb.len(), w * h * 3);
+            if time < 0.5 {
+                assert!(rgb.iter().all(|&v| v == 0));
+            } else {
+                let px = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]);
+                let image = Image {
+                    w,
+                    h,
+                    px: px.collect(),
+                };
+                assert_eq!(testing::number(&image), 18);
+            }
+        }
+        // The decoder goes on in RGBA from the next frame.
+        assert_eq!(testing::number(&renderer.render(0.7).unwrap()), 21);
     }
-    assert!(testing::number(&renderer.render(0.5).unwrap()) > 0);
 }

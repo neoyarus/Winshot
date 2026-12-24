@@ -92,6 +92,9 @@ pub fn file_arg(path: &Path) -> OsString {
     arg
 }
 
+/// Videos from this height on are BT.709 when they carry no color tag.
+const HD: f64 = 720.0;
+
 /// Converts RGBA to the BT.709 video range every player expects.
 pub const YUV_FILTER: &str =
     "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p";
@@ -242,7 +245,16 @@ pub struct Media {
     /// a reliable cadence, as in VideoExportEncodingPlan in Windows Studio.
     pub comparable_bitrate: Option<f64>,
     untagged_color: bool,
+    /// Set for plain yuv420p, which a graphics card can convert to RGBA.
+    yuv: Option<Matrix>,
 }
+
+/// How strongly V changes red, U and V change green, and U changes blue.
+pub type Matrix = [f32; 4];
+
+// Both are for the video range, as in swscale.
+const BT709: Matrix = [1.7927, 0.2132, 0.5329, 2.1124];
+const BT601: Matrix = [1.5960, 0.3918, 0.8130, 2.0172];
 
 /// The editor may outlive its input file. Give every decoder, thumbnail
 /// job and exporter a lease on the same private copy, just as WPF did. Drop
@@ -398,6 +410,7 @@ impl Media {
         {
             width *= w / h;
         }
+        let square = Some(width) == number(&video["width"]);
         let rotation = video["side_data_list"]
             .as_array()
             .into_iter()
@@ -433,6 +446,19 @@ impl Media {
             .flatten()
             .find(|r| (1.0..=240.0).contains(&r.fps()))
             .unwrap_or(Rate { num: 30, den: 1 });
+        let color = video["color_space"].as_str().filter(|c| *c != "unknown");
+        let matrix = match color {
+            Some("bt709") => Some(BT709),
+            Some("smpte170m" | "bt470bg") => Some(BT601),
+            Some(_) => None,
+            None if height >= HD => Some(BT709),
+            None => Some(BT601),
+        };
+        let plain = video["pix_fmt"] == "yuv420p"
+            && square
+            && width % 2.0 == 0.0
+            && height % 2.0 == 0.0
+            && matches!(video["color_range"].as_str(), None | Some("unknown" | "tv"));
         Ok(Self {
             path: path.into(),
             snapshot: None,
@@ -443,7 +469,8 @@ impl Media {
             audio_streams: of_type("audio").count(),
             bytes,
             comparable_bitrate,
-            untagged_color: matches!(video["color_space"].as_str(), None | Some("unknown")),
+            untagged_color: color.is_none(),
+            yuv: matrix.filter(|_| plain),
         })
     }
 
@@ -454,7 +481,7 @@ impl Media {
     /// The filters that turn decoded pictures into `w` by `h` RGBA. HD video without a color tag
     /// is BT.709, as players assume, where FFmpeg would guess BT.601.
     fn to_rgba(&self, w: usize, h: usize) -> String {
-        let matrix = if self.untagged_color && self.height >= 720.0 {
+        let matrix = if self.untagged_color && self.height >= HD {
             ":in_color_matrix=bt709"
         } else {
             ""
@@ -642,13 +669,23 @@ struct Stream {
 }
 
 impl Stream {
-    fn open(media: &Media, first: i64, w: usize, h: usize) -> Result<Self> {
+    fn open(media: &Media, first: i64, w: usize, h: usize, planes: bool) -> Result<Self> {
+        let (scale, bytes) = if planes {
+            // Passes frames on untouched, unless the file changes size or format halfway.
+            (format!("scale={w}:{h},format=yuv420p"), w * h * 3 / 2)
+        } else {
+            (media.to_rgba(w, h), w * h * 4)
+        };
         // A quarter frame early, so rounding in the file's timestamps cannot skip the frame.
         let mut command = media.read_from((first as f64 - 0.25) / media.rate.fps());
+        if planes {
+            // By default eight more frames would wait in FFmpeg, 100 MB of them in 4K.
+            command.args(["-thread_queue_size", "1"]);
+        }
         command
             .args([
                 "-vf",
-                &format!("fps={}:start_time=0,{}", media.rate, media.to_rgba(w, h)),
+                &format!("fps={}:start_time=0,{scale}", media.rate),
                 "-threads",
                 "1",
                 "-f",
@@ -663,7 +700,8 @@ impl Stream {
         // when the process does, or when nobody wants its frames.
         std::thread::spawn(move || {
             loop {
-                let mut image = Image::new(w, h);
+                let px = vec![0; bytes];
+                let mut image = Image { w, h, px };
                 if pipe.read_exact(&mut image.px).is_err() || sender.send(image).is_err() {
                     break;
                 }
@@ -685,8 +723,10 @@ impl Stream {
 
 /// Random access to a video's frames. Reading forward is fast; anything else starts a new decoder.
 pub struct Frames {
-    pub w: usize,
-    pub h: usize,
+    w: usize,
+    h: usize,
+    /// Set when the images hold yuv420p planes instead of RGBA.
+    pub yuv: Option<Matrix>,
     stream: Option<Stream>,
     standby: Option<Stream>,
     // Reap both child processes before the last snapshot lease is dropped.
@@ -705,12 +745,29 @@ impl Frames {
             media,
             w,
             h,
+            yuv: None,
             stream: None,
             standby: None,
             cache: VecDeque::new(),
             capacity,
             end: None,
         }
+    }
+
+    /// Delivers the planes of a plain yuv420p file as they are.
+    pub fn planes(media: Media, budget: usize) -> Option<Self> {
+        let yuv = Some(media.yuv?);
+        let (w, h) = (media.width as usize, media.height as usize);
+        let capacity = (budget / (w * h * 3 / 2)).max(1);
+        Some(Self {
+            yuv,
+            capacity,
+            ..Self::new(media, w, h, budget)
+        })
+    }
+
+    fn open(&self, first: i64) -> Result<Stream> {
+        Stream::open(&self.media, first, self.w, self.h, self.yuv.is_some())
     }
 
     fn cached(&self, index: i64) -> Option<Arc<Image>> {
@@ -734,7 +791,7 @@ impl Frames {
     pub fn prepare(&mut self, time: f64) {
         let index = self.media.rate.frame(time);
         if self.standby.as_ref().is_none_or(|s| s.next != index) && self.cached(index).is_none() {
-            self.standby = Stream::open(&self.media, index, self.w, self.h).ok();
+            self.standby = self.open(index).ok();
         }
     }
 
@@ -793,12 +850,7 @@ impl Frames {
                 0
             };
             self.stream = None;
-            self.stream = Some(Stream::open(
-                &self.media,
-                (from - early).max(0),
-                self.w,
-                self.h,
-            )?);
+            self.stream = Some(self.open((from - early).max(0))?);
         }
         let mut last = None;
         while let Some(stream) = &mut self.stream {
@@ -1154,6 +1206,40 @@ mod tests {
         json["streams"][1]["avg_frame_rate"] = "240/1".into();
         json["streams"][1]["codec_name"] = "hevc".into();
         assert_eq!(read(&json).comparable_bitrate, None);
+    }
+
+    #[test]
+    fn only_plain_yuv420p_skips_the_conversion() {
+        let matrix = |changes: &[(&str, &str)]| {
+            let mut video = serde_json::json!({
+                "codec_type": "video", "width": 1280, "height": 720, "duration": "3",
+                "pix_fmt": "yuv420p", "color_space": "bt709", "color_range": "tv"
+            });
+            for (key, value) in changes {
+                video[*key] = (*value).into();
+            }
+            let json = serde_json::json!({ "streams": [video] });
+            Media::from_probe(Path::new("a.mp4"), 1, &json).unwrap().yuv
+        };
+        assert_eq!(matrix(&[]), Some(BT709));
+        assert_eq!(matrix(&[("sample_aspect_ratio", "1:1")]), Some(BT709));
+        assert_eq!(matrix(&[("color_space", "smpte170m")]), Some(BT601));
+        assert_eq!(matrix(&[("color_space", "unknown")]), Some(BT709));
+        assert_eq!(
+            matrix(&[("color_space", "unknown"), ("height", "480")]),
+            Some(BT601)
+        );
+        for change in [
+            ("pix_fmt", "yuv420p10le"),
+            ("pix_fmt", "yuv444p"),
+            ("pix_fmt", "yuvj420p"),
+            ("color_range", "pc"),
+            ("color_space", "bt2020nc"),
+            ("sample_aspect_ratio", "4:3"),
+            ("width", "1279"),
+        ] {
+            assert_eq!(matrix(&[change]), None, "{change:?}");
+        }
     }
 
     #[test]

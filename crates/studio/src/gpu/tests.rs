@@ -191,7 +191,7 @@ fn hardware_and_warp_match_the_cpu_scene() {
                         gpu.submit(
                             &scene,
                             &mut cache,
-                            input,
+                            Content::Rgba(input),
                             Some(&webcam),
                             time,
                             (slot, Channels::Rgba),
@@ -229,14 +229,21 @@ fn hardware_and_warp_match_the_cpu_scene() {
         gpu.submit(
             &scene,
             &mut cache,
-            &content,
+            Content::Rgba(&content),
             None,
             0.99,
             (0, Channels::Rgba),
         )
         .unwrap();
-        gpu.submit(&scene, &mut cache, &content, None, 1.0, (1, Channels::Rgba))
-            .unwrap();
+        gpu.submit(
+            &scene,
+            &mut cache,
+            Content::Rgba(&content),
+            None,
+            1.0,
+            (1, Channels::Rgba),
+        )
+        .unwrap();
         assert_eq!(gpu.read(0).unwrap(), content);
         for pixel in gpu.read(1).unwrap().px.chunks_exact(4) {
             assert_eq!(pixel, [0, 0, 0, 255]);
@@ -252,7 +259,7 @@ fn hardware_and_warp_match_the_cpu_scene() {
         gpu.submit(
             &scene,
             &mut cache,
-            &odd_pitch,
+            Content::Rgba(&odd_pitch),
             None,
             0.5,
             (0, Channels::Rgb),
@@ -263,5 +270,158 @@ fn hardware_and_warp_match_the_cpu_scene() {
             Channels::Rgb.bytes(odd_pitch)
         );
         eprintln!("{name}: largest channel difference {biggest}");
+    }
+}
+
+fn converted(gpu: &mut Gpu, planes: &Image, matrix: Matrix, size: [usize; 2]) -> Image {
+    let video = gpu.convert(planes, matrix, size).unwrap();
+    let stage = Texture::fit(
+        &mut gpu.staging[0],
+        &gpu.device,
+        size,
+        RGBA,
+        D3D11_USAGE_STAGING,
+    )
+    .unwrap();
+    // SAFETY: Both unmapped RGBA textures have the same dimensions and neither is bound.
+    unsafe { gpu.context.CopyResource(&stage.raw, &video.raw) };
+    gpu.read(0).unwrap()
+}
+
+/// Thin strokes in many colors, as on a screen full of small text.
+fn strokes(w: usize, h: usize) -> Image {
+    let mut image = Image::new(w, h);
+    for (i, pixel) in image.px.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i % w, i / w);
+        let (letter, line) = (x / 7, y / 13);
+        let shape = (letter * 37 + line * 101) % 89;
+        let ink = y % 13 < 9
+            && x % 7 < 5
+            && (x % 7 == shape % 5 || y % 13 == shape % 9 || (x + y) % 7 == shape % 7);
+        let block = x / 80 + y / 60;
+        let (ground, text) = [
+            ([255, 255, 255], [30, 30, 30]),
+            ([30, 30, 30], [212, 212, 212]),
+            ([243, 243, 243], [0, 95, 184]),
+            ([255, 255, 255], [200, 30, 30]),
+            ([0, 90, 160], [255, 255, 255]),
+        ][block % 5];
+        pixel[..3].copy_from_slice(if ink { &text } else { &ground });
+        pixel[3] = 255;
+    }
+    image
+}
+
+#[test]
+fn planes_become_the_colors_ffmpeg_makes() {
+    use crate::media::{Frames, Media, Process, Temp, ffmpeg, file_arg, testing::NEVER};
+    use std::io::Write;
+
+    // Size, the matrix the file is made with, and the tag it carries.
+    let files = [
+        ((1280, 720), "bt709", "bt709"),
+        ((1280, 720), "bt709", "unknown"),
+        ((1280, 720), "bt601", "smpte170m"),
+        ((640, 360), "bt709", "bt709"),
+        ((640, 360), "bt601", "unknown"),
+    ]
+    .map(|((w, h), matrix, tag)| {
+        let file = Temp::new("planes.mp4").unwrap();
+        let mut command = ffmpeg();
+        command
+            .args([
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                &format!("{w}x{h}"),
+            ])
+            .args(["-i", "pipe:0", "-vf"])
+            .arg(format!(
+                "scale=out_color_matrix={matrix}:out_range=tv,format=yuv420p"
+            ))
+            .args(["-c:v", "libx264", "-qp", "0", "-preset", "ultrafast"])
+            .args(["-colorspace", tag, "-y"])
+            .arg(file_arg(&file.0))
+            .stdin(std::process::Stdio::piped());
+        let mut process = Process::spawn(command).unwrap();
+        let mut pipe = process.stdin().unwrap();
+        pipe.write_all(&strokes(w, h).px).unwrap();
+        drop(pipe);
+        process.finish(&NEVER).unwrap();
+        let media = Media::open(&file.0).unwrap();
+        let mut frames = Frames::planes(media.clone(), 1).expect("plain yuv420p");
+        let planes = frames.at(0.0).unwrap();
+        let expected = [3, 2, 1].map(|n| {
+            let (w, h) = (w * n / 3 / 2 * 2, h * n / 3 / 2 * 2);
+            Frames::new(media.clone(), w, h, 1).at(0.0).unwrap()
+        });
+        let name = format!("{w}x{h} {tag}");
+        (name, planes, frames.yuv.unwrap(), expected)
+    });
+
+    let off = |a: &Image, b: &Image, by: u8| {
+        assert_eq!((a.w, a.h), (b.w, b.h));
+        let far = a.px.iter().zip(&b.px).filter(|(a, b)| a.abs_diff(**b) > by);
+        far.count() as f64 / a.px.len() as f64
+    };
+    for (name, planes, matrix, [full, ..]) in &files {
+        // The fallback spreads color between pixels more simply, which only shows on thin strokes.
+        let image = Image::from_yuv(planes, *matrix);
+        assert!(off(&image, full, 8) < 0.05, "{name} on the CPU");
+        assert_eq!(off(&image, full, 40), 0.0, "{name} on the CPU");
+    }
+    // Hides the left half and blurs the right one from 1 s on.
+    let mut project = Project::new(2.0, Look::default());
+    for (x, style) in [(0.0, CensorStyle::Solid), (0.5, CensorStyle::Blur)] {
+        project.censors.push(Censor {
+            start_time: 1.0,
+            end_time: 2.0,
+            rect: Rect::new(x, 0.0, 0.5, 1.0),
+            style,
+            ..Default::default()
+        });
+    }
+    for (driver, kind) in [
+        ("Hardware", D3D_DRIVER_TYPE_HARDWARE),
+        ("WARP", D3D_DRIVER_TYPE_WARP),
+    ] {
+        let mut gpu = match Gpu::new(kind) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                eprintln!("Skipping {driver}: {error:#}");
+                continue;
+            }
+        };
+        assert!(kind != D3D_DRIVER_TYPE_WARP || !gpu.is_card());
+        for (name, planes, matrix, expected) in &files {
+            for expected in expected {
+                let size = [expected.w, expected.h];
+                let image = converted(&mut gpu, planes, *matrix, size);
+                let case = format!("{driver} {name} at {size:?}");
+                assert!(off(&image, expected, 1) < 0.001, "{case}");
+                assert_eq!(off(&image, expected, 6), 0.0, "{case}");
+
+                let scene = Scene::new(
+                    &project,
+                    &Telemetry::default(),
+                    (expected.w as f64, expected.h as f64),
+                    Options::export(1.0),
+                    std::path::Path::new(""),
+                );
+                let mut cache = Cache::default();
+                let content = Content::Yuv(planes, *matrix, size);
+                for (slot, time) in [0.9, 1.5].into_iter().enumerate() {
+                    let target = (slot, Channels::Rgba);
+                    gpu.submit(&scene, &mut cache, content, None, time, target)
+                        .unwrap();
+                }
+                for (slot, time) in [0.9, 1.5].into_iter().enumerate() {
+                    let expected = scene.render(&mut cache, &image, None, time);
+                    compare(&expected, &gpu.read(slot).unwrap(), &case);
+                }
+            }
+        }
     }
 }
