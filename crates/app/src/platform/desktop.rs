@@ -1,6 +1,9 @@
 //! Pixel coordinates in this module are physical, relative to the virtual
 //! Windows desktop. The primary monitor can lie anywhere inside that desktop.
+mod apps;
 use anyhow::{Context, Result, ensure};
+pub(crate) use apps::app_name;
+use apps::process_name;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use std::{ffi::c_void, mem::size_of, ptr::null_mut};
@@ -260,31 +263,7 @@ pub fn foreground_info(hwnd: HWND) -> (String, String) {
         let title = String::from_utf16_lossy(&text[..n.max(0) as usize]);
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        (title, process_name(pid))
-    }
-}
-
-pub(crate) fn process_name(pid: u32) -> String {
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        let mut app = String::new();
-        if !h.is_null() {
-            let mut path = vec![0u16; 32768];
-            let mut count = path.len() as u32;
-            if QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut count) != 0 {
-                let s = String::from_utf16_lossy(&path[..count as usize]);
-                app = std::path::Path::new(&s)
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-            }
-            CloseHandle(h);
-        }
-        app
+        (title, app_name(pid))
     }
 }
 

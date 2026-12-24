@@ -87,6 +87,7 @@ impl Host {
         if delivery.show || error.is_some() {
             let mut view = Results::new(preview, self, target);
             view.error = error;
+            self.dismiss(Role::OcrResult);
             self.open(view);
         }
     }
@@ -697,7 +698,7 @@ impl View for Results {
         } else {
             "Text & QR Recognition"
         };
-        let mut layout = Layout::window(Role::Result, tr(title), WINDOW[0], WINDOW[1]);
+        let mut layout = Layout::window(Role::OcrResult, tr(title), WINDOW[0], WINDOW[1]);
         layout.builder = layout
             .builder
             .with_always_on_top()

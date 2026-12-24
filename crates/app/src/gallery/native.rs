@@ -104,6 +104,77 @@ pub fn visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
+pub struct Backdrop(HWND);
+
+impl Backdrop {
+    pub fn new(panel: HWND, area: Region) -> Result<Self> {
+        use windows_sys::core::w;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                area.x,
+                area.y,
+                area.w as i32,
+                area.h as i32,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            ensure!(!hwnd.is_null(), "{}", std::io::Error::last_os_error());
+            let backdrop = Self(hwnd);
+            ensure!(
+                SetWindowSubclass(hwnd, Some(backdrop_message), 1, panel as usize) != 0
+                    && SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) != 0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            Ok(backdrop)
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        platform::set_capture_visibility(self.0, visible);
+    }
+}
+
+impl Drop for Backdrop {
+    fn drop(&mut self) {
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
+unsafe extern "system" fn backdrop_message(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    panel: usize,
+) -> LRESULT {
+    match message {
+        WM_NCHITTEST => HTCLIENT as LRESULT,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            unsafe { PostMessageW(panel as HWND, WM_CLOSE, 0, 0) };
+            0
+        }
+        _ => unsafe { DefSubclassProc(hwnd, message, wparam, lparam) },
+    }
+}
+
 pub fn screens() -> Vec<Region> {
     unsafe extern "system" fn add(_: HMONITOR, _: HDC, rect: *mut RECT, list: LPARAM) -> i32 {
         unsafe { (*(list as *mut Vec<Region>)).push(Region::from_rect(*rect)) };
@@ -377,6 +448,23 @@ pub fn menu<T: Copy>(hwnd: HWND, items: &[Item<T>]) -> Option<T> {
         choice
     };
     items.get((choice as usize).checked_sub(1)?)?.command
+}
+
+pub fn activating_menu<T: Copy>(hwnd: HWND, items: &[Item<T>]) -> Option<T> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let previous = unsafe { GetForegroundWindow() };
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE as i32));
+    }
+    let choice = menu(hwnd, items);
+    platform::non_activating_tool(hwnd);
+    if previous != hwnd && focused(hwnd) {
+        platform::focus(previous);
+    }
+    choice
 }
 
 #[cfg(test)]

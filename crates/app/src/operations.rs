@@ -222,17 +222,12 @@ fn read_upload_settings(prefs: &Prefs) -> UploadSettings {
     }
 }
 
-fn upload_question(provider: Provider, screenshot: bool) -> String {
-    let question = tr(match provider {
+fn upload_question(provider: Provider) -> String {
+    tr(match provider {
         Provider::Imgbb => "Upload to imgbb.com?",
         Provider::GoogleDrive => "Upload to Google Drive?",
         Provider::S3 => "Upload to S3?",
-    });
-    if screenshot {
-        format!("{question}\n\n{}", tr("Your screenshot will be uploaded."))
-    } else {
-        question
-    }
+    })
 }
 
 impl Host {
@@ -251,7 +246,7 @@ impl Host {
         &mut self,
         make: impl FnOnce() -> Result<Upload> + Send + 'static,
         lease: impl Send + 'static,
-        screenshot: bool,
+        confirm: bool,
     ) -> Result<bool> {
         ensure!(!self.isolated, "Uploads are disabled in isolated mode");
         ensure!(!self.is_quitting(), "Winshot is closing");
@@ -262,8 +257,9 @@ impl Host {
             "Select a valid upload destination in Settings."
         );
         uploader.check_ready(&settings)?;
-        if self.prefs.flag("uploadConfirmEnabled", false)
-            && !platform::ask(&upload_question(settings.provider, screenshot))
+        if confirm
+            && self.prefs.flag("uploadConfirmEnabled", false)
+            && !platform::confirm_upload(self.current_hwnd, &upload_question(settings.provider))
         {
             return Ok(false);
         }
@@ -276,7 +272,7 @@ impl Host {
         });
         Ok(true)
     }
-    pub fn try_upload_image(&mut self, image: &RgbaImage) -> Result<bool> {
+    pub fn try_upload_image(&mut self, image: &RgbaImage, confirm: bool) -> Result<bool> {
         let image = image.clone();
         let name = format!(
             "{}.png",
@@ -294,7 +290,7 @@ impl Host {
                 ))
             },
             (),
-            true,
+            confirm,
         )
     }
     pub fn upload_media_with_lease(
@@ -528,10 +524,6 @@ mod tests {
         assert_eq!(settings.s3_bucket, "demo");
         assert_eq!(settings.s3_endpoint, "https://example.invalid/");
         assert!(!settings.s3_public_read);
-        assert_ne!(
-            upload_question(settings.provider, true),
-            upload_question(settings.provider, false)
-        );
-        assert!(upload_question(Provider::GoogleDrive, false).contains("Google Drive"));
+        assert!(upload_question(Provider::GoogleDrive).contains("Google Drive"));
     }
 }

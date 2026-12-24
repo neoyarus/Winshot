@@ -43,7 +43,7 @@ impl Source {
         snapped_app: Option<String>,
     ) -> Self {
         let app = if let Some(app) = snapped_app.filter(|s| !s.trim().is_empty()) {
-            app
+            app_name(&app).to_owned()
         } else if screen.w.saturating_sub(area.w) as f32 <= scale
             && screen.h.saturating_sub(area.h) as f32 <= scale
         {
@@ -59,7 +59,7 @@ impl Source {
     }
     pub fn names<'a>(&'a self, prefs: &'a Prefs, video: bool) -> NameContext<'a> {
         NameContext {
-            app: &self.app,
+            app: app_name(&self.app),
             window: &self.title,
             fallback: if video {
                 storage::DEFAULT_RECORDING_TEMPLATE
@@ -76,6 +76,15 @@ impl Source {
             ),
             ..Default::default()
         }
+    }
+}
+
+fn app_name(name: &str) -> &str {
+    let name = name.trim();
+    if name.eq_ignore_ascii_case(winshot_resources::APP_NAME) {
+        ""
+    } else {
+        name
     }
 }
 
@@ -209,6 +218,11 @@ impl Host {
         }
     }
     pub fn copy_image(&self, pixels: &RgbaImage, scale: f32) -> Result<()> {
+        self.copy_image_silently(pixels, scale)?;
+        self.capture_sound();
+        Ok(())
+    }
+    pub(crate) fn copy_image_silently(&self, pixels: &RgbaImage, scale: f32) -> Result<()> {
         ensure!(
             !self.isolated,
             "The clipboard is unavailable in isolated mode"
@@ -217,9 +231,7 @@ impl Host {
             pixels,
             &self.prefs.export_options(scale),
             self.prefs.flag("clipboardIncludesImageFormat", false),
-        )?;
-        self.capture_sound();
-        Ok(())
+        )
     }
     pub fn save_image(&mut self, image: &RgbaImage, scale: f32, ask: bool) -> Result<bool> {
         self.save_image_named(image, scale, ask, None)
@@ -374,8 +386,8 @@ impl Host {
         }
         if d.save {
             match self.write_image(pixels, project.scale, ask, d.path, source, None) {
-                Ok(false) if !copied => return Ok(false),
-                Err(err) if copied => self.show_error(err),
+                Ok(false) if !copied || position.is_some() => return Ok(false),
+                Err(err) if copied && position.is_none() => self.show_error(err),
                 Err(err) => return Err(err),
                 _ => {}
             }
@@ -384,7 +396,7 @@ impl Host {
             let source = position.map(|area| crate::gallery::PinSource::capture(area, project));
             self.pin_scaled(pixels.clone(), project.scale, source);
         }
-        if action == Output::Upload && !self.try_upload_image(pixels)? {
+        if action == Output::Upload && !self.try_upload_image(pixels, true)? {
             return Ok(false);
         }
         if !copied {
@@ -440,14 +452,24 @@ impl Host {
         let history = self.history.clone();
         let project = Arc::new(project);
         let copy = project.clone();
+        let (id_sender, id_receiver) = crossbeam_channel::bounded(1);
+        if show_preview
+            && !self.is_quitting()
+            && let Err(error) =
+                crate::gallery::show_pending_thumbnail(self, project.clone(), id_receiver)
+        {
+            self.show_error(error);
+        }
         self.queue_history_save(
             crate::history_queue::project_bytes(&project),
             move || {
-                if limit == 0 {
+                let saved = if limit == 0 {
                     Ok(None)
                 } else {
                     history.save(&copy, None, limit, by_edit).map(Some)
-                }
+                };
+                let _ = id_sender.send(saved.as_ref().ok().cloned().flatten());
+                saved
             },
             move |host, result| {
                 let id = match result {
@@ -460,13 +482,8 @@ impl Host {
                 if id.is_some() {
                     host.history_changed();
                 }
-                if !host.is_quitting() {
-                    if show_preview {
-                        host.thumbnail(project.clone(), id.clone());
-                    }
-                    if edit {
-                        host.edit_project(Arc::unwrap_or_clone(project), id, None)?;
-                    }
+                if edit && !host.is_quitting() {
+                    host.edit_project(Arc::unwrap_or_clone(project), id, None)?;
                 }
                 Ok(())
             },
@@ -557,6 +574,8 @@ mod tests {
         let snap = source.for_selection(full, screen, 2., Some("Paint".into()));
         assert_eq!(snap.app, "Paint");
         assert_eq!(snap.title, "Document");
+        let own_window = source.for_selection(full, screen, 2., Some(" WINSHOT ".into()));
+        assert_eq!(own_window.app, "");
     }
     #[test]
     fn save_as_follows_the_default_save_action_but_never_changes_quick_output() {
