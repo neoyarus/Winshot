@@ -23,8 +23,9 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
+winshot-recording = { path = "../recording" }
 windows = { version = "0.62", features = [
-  "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_Speech", "Win32_System_Com",
+  "Win32_Foundation", "Win32_Globalization", "Win32_Media_Audio", "Win32_Media_Speech", "Win32_System_Com",
   "Win32_System_Ole", "Win32_System_Variant", "Win32_Storage_FileSystem",
 ] }
 

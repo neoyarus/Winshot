@@ -8,14 +8,15 @@ use crate::raster::Image;
 use crate::render::{Options, layout};
 use crate::source::{Quality, Renderer, Source};
 use crate::timing::TimeMap;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, TrySendError, sync_channel};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,8 +70,7 @@ pub struct Job {
     result: Receiver<Result<(PathBuf, Option<FileStamp>)>>,
 }
 
-/// Only the result of the native Save As dialog may authorize replacement.
-/// An ordinary Save, a clipboard render and an upload always require a free name.
+/// Replacement requires a confirmed stamp from Save As or Studio's last save.
 #[derive(Clone, Copy)]
 pub enum Publication {
     New,
@@ -106,12 +106,14 @@ impl Job {
         let cancel = Arc::new(AtomicBool::new(false));
         let (sender, result) = sync_channel(1);
         let (shared, stop) = (progress.clone(), cancel.clone());
+        let fonts = crate::text::CacheLease::new();
         std::thread::Builder::new()
             .name("studio export".into())
             .spawn(move || {
+                let _fonts = fonts;
                 let report = |value: f64| {
                     let step = (value.clamp(0.0, 1.0) * 1000.0) as u32;
-                    if shared.swap(step, Ordering::Relaxed) != step {
+                    if shared.fetch_max(step, Ordering::Relaxed) < step {
                         repaint();
                     }
                 };
@@ -263,24 +265,19 @@ pub fn run(
     if is_a_copy(source, &project, settings) {
         copy_input(source, &partial.0, cancel, progress)?;
     } else {
-        let mut renderer = Renderer::new(
-            source.clone(),
-            project.clone(),
-            Options::export(settings.scale),
-            Quality::Export,
-        );
         match settings.format {
             Format::Mp4 => mp4(
-                source,
-                &project,
-                &map,
-                settings,
-                &mut renderer,
-                &partial.0,
-                cancel,
-                progress,
+                source, &project, &map, settings, &partial.0, cancel, progress,
             )?,
-            Format::Gif => gif(&map, settings, &mut renderer, &partial.0, cancel, progress)?,
+            Format::Gif => {
+                let mut renderer = Renderer::new(
+                    source.clone(),
+                    project,
+                    Options::export(settings.scale),
+                    Quality::Export,
+                );
+                gif(&map, settings, &mut renderer, &partial.0, cancel, progress)?;
+            }
         }
     }
     check(cancel)?;
@@ -450,19 +447,36 @@ pub(crate) fn save_subtitles(
     publish(&partial.0, to, overwrite).with_context(|| format!("Could not save {}", to.display()))
 }
 
-/// The software encoders this FFmpeg has. Hardware encoders are avoided: a faulty driver takes
-/// the whole export down, and x264 is fast enough.
-static ENCODER: LazyLock<&'static str> = LazyLock::new(|| {
-    let output = ffmpeg().arg("-encoders").stdout(Stdio::piped()).output();
-    let list = output
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    if list.contains(" libx264 ") {
-        "libx264"
-    } else {
-        "h264_mf"
-    }
+static ENCODERS: LazyLock<Option<String>> = LazyLock::new(|| {
+    let output = ffmpeg()
+        .arg("-encoders")
+        .stdout(Stdio::piped())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 });
+
+fn has_encoder(name: &str) -> Option<bool> {
+    Some(
+        ENCODERS
+            .as_ref()?
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(name)),
+    )
+}
+
+#[cfg(all(windows, not(test)))]
+fn hardware_encoder() -> Option<&'static str> {
+    winshot_recording::studio_hardware_encoder().filter(|name| has_encoder(name) == Some(true))
+}
+
+#[cfg(any(not(windows), test))]
+fn hardware_encoder() -> Option<&'static str> {
+    None
+}
 
 const AUDIO_BITRATE: u32 = 128_000;
 
@@ -516,15 +530,34 @@ pub fn estimated_bytes(
     (bytes.is_finite() && bytes < i64::MAX as f64).then(|| bytes.ceil() as u64)
 }
 
-fn encoder_args(bitrate: u32) -> Vec<String> {
-    let options = if *ENCODER == "libx264" {
-        ["-c:v", "libx264", "-preset", "fast"]
-    } else {
-        ["-c:v", "h264_mf", "-hw_encoding", "0"]
+fn encoder_args(encoder: &str, bitrate: u32, rate: Rate, quality: Fidelity) -> Vec<String> {
+    let options = match encoder {
+        "h264_amf" => ["-rc", "vbr_peak"],
+        "h264_nvenc" => ["-rc", "vbr"],
+        "h264_qsv" | "libx264" => ["-preset", "fast"],
+        _ => ["-hw_encoding", "0"],
     };
-    let mut args = options.map(String::from).to_vec();
-    args.extend(["-b:v".into(), bitrate.to_string()]);
-    args
+    let profile = if quality == Fidelity::Low {
+        "main"
+    } else {
+        "high"
+    };
+    [
+        "-c:v",
+        encoder,
+        options[0],
+        options[1],
+        "-b:v",
+        &bitrate.to_string(),
+        "-profile:v",
+        profile,
+        "-bf",
+        "0",
+        "-g",
+        &rate.fps().round().to_string(),
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// Draws frames and feeds them to an encoder on another thread, so both work at once.
@@ -538,14 +571,22 @@ fn feed(
     let writer =
         std::thread::spawn(move || images.iter().all(|image| pipe.write_all(&image.px).is_ok()));
     let mut drawn = Ok(());
-    for frame in frames {
+    'frames: for frame in frames {
         match check(cancel).and(frame) {
-            // The encoder has stopped. Its own message, read below, says why.
-            Ok(image) => {
-                if sender.send(image).is_err() {
-                    break;
+            Ok(mut image) => loop {
+                match sender.try_send(image) {
+                    Ok(()) => break,
+                    Err(TrySendError::Disconnected(_)) => break 'frames,
+                    Err(TrySendError::Full(frame)) => {
+                        if let Err(error) = check(cancel) {
+                            drawn = Err(error);
+                            break 'frames;
+                        }
+                        image = frame;
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                 }
-            }
+            },
             Err(error) => {
                 drawn = Err(error);
                 break;
@@ -553,14 +594,20 @@ fn feed(
         }
     }
     drop(sender);
+    while drawn.is_ok() && !writer.is_finished() {
+        drawn = check(cancel);
+        std::thread::sleep(Duration::from_millis(2));
+    }
     if drawn.is_err() {
         // Ending the encoder first unblocks the writer.
         drop(encoder);
         let _ = writer.join();
         return drawn;
     }
-    let _ = writer.join();
-    encoder.finish(cancel)
+    let wrote_all = writer.join().unwrap_or(false);
+    encoder.finish(cancel)?;
+    ensure!(wrote_all, "FFmpeg stopped reading frames.");
+    Ok(())
 }
 
 fn raw_input(width: f64, height: f64, rate: Rate) -> [String; 10] {
@@ -579,13 +626,104 @@ fn raw_input(width: f64, height: f64, rate: Rate) -> [String; 10] {
     .map(String::from)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct FrameSchedule {
+    rate: Rate,
+    end: f64,
+    count: usize,
+}
+
+impl FrameSchedule {
+    fn new(rate: Rate, end: f64) -> Self {
+        Self {
+            rate,
+            end,
+            count: ((end * rate.fps() - 1e-9).ceil() as usize).max(1),
+        }
+    }
+
+    fn time(&self, index: usize) -> f64 {
+        index as f64 * f64::from(self.rate.den) / f64::from(self.rate.num)
+    }
+
+    fn final_ticks(&self, timescale: u32) -> u64 {
+        let ticks = |time: f64| (time * f64::from(timescale)).round() as u64;
+        ticks(self.end)
+            .saturating_sub(ticks(self.time(self.count - 1)))
+            .max(1)
+    }
+}
+
+fn encode_with_fallback(
+    hardware: Option<&str>,
+    software: &str,
+    to: &Path,
+    cancel: &AtomicBool,
+    mut encode: impl FnMut(&str) -> Result<()>,
+    validate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Some(hardware) = hardware {
+        check(cancel)?;
+        if encode(hardware).and_then(|()| validate()).is_ok() {
+            return Ok(());
+        }
+        check(cancel)?;
+        match std::fs::remove_file(to) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    encode(software)
+}
+
+fn validate_mp4(
+    path: &Path,
+    size: (u32, u32),
+    schedule: &FrameSchedule,
+    audio_tracks: usize,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    check(cancel)?;
+    let info = crate::media::probe(path)?;
+    let streams = info["streams"]
+        .as_array()
+        .context("Missing encoded streams")?;
+    let video = streams
+        .iter()
+        .find(|stream| stream["codec_type"] == "video")
+        .context("Missing encoded video")?;
+    let duration = video["duration"]
+        .as_str()
+        .and_then(|value| value.parse::<f64>().ok());
+    let frames = video["nb_frames"]
+        .as_str()
+        .and_then(|value| value.parse::<usize>().ok());
+    ensure!(
+        video["codec_name"] == "h264"
+            && video["width"] == size.0
+            && video["height"] == size.1
+            && frames == Some(schedule.count)
+            && duration.is_some_and(|value| (value - schedule.end).abs() <= 0.00001)
+            && streams
+                .iter()
+                .filter(|stream| stream["codec_type"] == "audio")
+                .count()
+                == audio_tracks,
+        "The encoder returned an incomplete video."
+    );
+    let mut decode = ffmpeg();
+    decode
+        .args(["-xerror", "-err_detect", "explode", "-i"])
+        .arg(file_arg(path))
+        .args(["-map", "0:v", "-map", "0:a?", "-f", "null", "-"]);
+    Process::spawn(decode)?.finish(cancel)
+}
+
 fn mp4(
-    source: &Source,
-    project: &Project,
+    source: &Arc<Source>,
+    project: &Arc<Project>,
     map: &TimeMap,
     settings: Settings,
-    renderer: &mut Renderer,
     to: &Path,
     cancel: &AtomicBool,
     progress: &dyn Fn(f64),
@@ -603,47 +741,85 @@ fn mp4(
         }
     }
     let rate = source.media.rate;
-    let size = (renderer.scene.layout.width, renderer.scene.layout.height);
-    let mut command = ffmpeg();
-    command.args(raw_input(size.0, size.1, rate));
-    for file in &sound {
-        command.arg("-i").arg(file_arg(&file.0));
-    }
-    command.args(["-map", "0:v", "-vf", YUV_FILTER]);
-    for index in 1..=sound.len() {
-        command.args(["-map", &format!("{index}:a")]);
-    }
-    if !sound.is_empty() {
-        command.args(["-c:a", "aac", "-b:a", &AUDIO_BITRATE.to_string()]);
-    }
+    let size = output_size(source, project, settings.scale);
     let bitrate = video_bitrate(
         settings.quality,
-        (size.0 as u32, size.1 as u32),
+        size,
         rate.fps(),
         source.media.comparable_bitrate,
         map,
     );
-    command
-        .args(encoder_args(bitrate))
-        .args([
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
-        ])
-        .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
-        .arg(file_arg(to))
-        .stdin(Stdio::piped());
-    let count = ((map.duration() * rate.fps()).round() as usize).max(1);
-    let frames = (0..count).map(|i| {
-        progress(i as f64 / count as f64 * 0.99);
-        renderer.render(map.source(i as f64 / rate.fps()))
-    });
-    feed(Process::spawn(command)?, frames, cancel)
+    let schedule = FrameSchedule::new(rate, map.duration());
+    let timescale = rate.num * (1_000_000 / rate.num).max(1);
+    let final_ticks = schedule.final_ticks(timescale);
+    let encode = |encoder: &str| {
+        let mut renderer = Renderer::new(
+            source.clone(),
+            project.clone(),
+            Options::export(settings.scale),
+            Quality::Export,
+        );
+        let mut command = ffmpeg();
+        command.args(raw_input(f64::from(size.0), f64::from(size.1), rate));
+        for file in &sound {
+            command.arg("-i").arg(file_arg(&file.0));
+        }
+        let filter = if encoder == "h264_qsv" {
+            &format!("{YUV_FILTER},format=nv12")
+        } else {
+            YUV_FILTER
+        };
+        command.args(["-map", "0:v", "-vf", filter]);
+        for index in 1..=sound.len() {
+            command.args(["-map", &format!("{index}:a")]);
+        }
+        if !sound.is_empty() {
+            command.args(["-c:a", "aac", "-b:a", &AUDIO_BITRATE.to_string()]);
+        }
+        command
+            .args(encoder_args(encoder, bitrate, rate, settings.quality))
+            // With no B-frames the last packet is the final presentation sample.
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base",
+                &format!("1/{timescale}"),
+                "-video_track_timescale",
+                &timescale.to_string(),
+                "-movie_timescale",
+                &timescale.to_string(),
+                "-bsf:v",
+                &format!(
+                    "setts=duration=if(eq(N\\,{})\\,{final_ticks}\\,DURATION)",
+                    schedule.count - 1
+                ),
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_range",
+                "tv",
+            ])
+            .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
+            .arg(file_arg(to))
+            .stdin(Stdio::piped());
+        let frames = (0..schedule.count).map(|i| {
+            progress(i as f64 / schedule.count as f64 * 0.99);
+            renderer.render(map.source(schedule.time(i)))
+        });
+        feed(Process::spawn(command)?, frames, cancel)
+    };
+    let software = if has_encoder("libx264") == Some(false) {
+        "h264_mf"
+    } else {
+        "libx264"
+    };
+    let hardware = (software == "libx264").then(hardware_encoder).flatten();
+    encode_with_fallback(hardware, software, to, cancel, encode, || {
+        validate_mp4(to, size, &schedule, sound.len(), cancel)
+    })
 }
 
 fn gif(
@@ -659,7 +835,8 @@ fn gif(
         den: 1,
     };
     let size = (renderer.scene.layout.width, renderer.scene.layout.height);
-    let count = ((map.duration() * rate.fps()).round() as usize).max(1);
+    let schedule = FrameSchedule::new(rate, map.duration());
+    let count = schedule.count;
 
     // One palette for the whole GIF, from a sample of its frames. Reading every frame first
     // would hold them all in memory.
@@ -681,7 +858,7 @@ fn gif(
         .stdin(Stdio::piped());
     let frames = (0..samples).map(|i| {
         progress(i as f64 / samples as f64 * 0.2);
-        renderer.render(map.source((i * count / samples) as f64 / rate.fps()))
+        renderer.render(map.source(schedule.time(i * count / samples)))
     });
     feed(Process::spawn(command)?, frames, cancel)?;
 
@@ -694,12 +871,20 @@ fn gif(
             "-lavfi",
             "[0:v][1:v]paletteuse=dither=sierra2_4a:diff_mode=rectangle",
         ])
-        .args(["-loop", "0", "-f", "gif", "-y"])
+        .args([
+            "-loop",
+            "0",
+            "-final_delay",
+            &schedule.final_ticks(100).to_string(),
+            "-f",
+            "gif",
+            "-y",
+        ])
         .arg(file_arg(to))
         .stdin(Stdio::piped());
     let frames = (0..count).map(|i| {
         progress(0.2 + i as f64 / count as f64 * 0.79);
-        renderer.render(map.source(i as f64 / rate.fps()))
+        renderer.render(map.source(schedule.time(i)))
     });
     feed(Process::spawn(command)?, frames, cancel)
 }
@@ -761,6 +946,102 @@ mod tests {
         Frames::new(media.clone(), w, h, 1)
             .at(index as f64 / media.rate.fps())
             .unwrap()
+    }
+
+    #[test]
+    fn edited_mp4_and_gif_keep_the_last_partial_frame() {
+        use image::AnimationDecoder;
+        let mut f = fixture(2);
+        // The 12.5 ms tail is less than half a frame at both output rates.
+        f.project.trim_end = 1.0125;
+        let (mp4, movie) = f.export(Settings::default());
+        let schedule = FrameSchedule::new(f.source.media.rate, f.project.trim_end);
+        validate_mp4(&mp4.0, (160, 90), &schedule, 1, &NEVER).unwrap();
+        assert_eq!(schedule.count, 31);
+        assert!((movie.duration - 1.0125).abs() < 0.00001);
+        assert_eq!(number(&frame(&movie, 30)), 30);
+
+        let (gif, _) = f.export(Settings {
+            format: Format::Gif,
+            ..Settings::default()
+        });
+        let file = std::io::BufReader::new(std::fs::File::open(&gif.0).unwrap());
+        let frames = image::codecs::gif::GifDecoder::new(file)
+            .unwrap()
+            .into_frames()
+            .collect_frames()
+            .unwrap();
+        assert_eq!(frames.len(), 16);
+        assert_eq!(frames.last().unwrap().delay().numer_denom_ms(), (10, 1));
+    }
+
+    #[test]
+    fn mp4_preserves_fractional_cadence_at_a_partial_end() {
+        let input = Temp::new("fractional.mp4").unwrap();
+        let mut command = ffmpeg();
+        command
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x64:r=30000/1001:d=2",
+                "-c:v",
+                "libx264",
+            ])
+            .arg(file_arg(&input.0));
+        Process::spawn(command).unwrap().finish(&NEVER).unwrap();
+        let media = Media::open(&input.0).unwrap();
+        let mut project = Project::new(media.duration, Look::default());
+        project.trim_end = 1.005;
+        let f = Fixture {
+            _file: input,
+            source: Arc::new(Source {
+                media,
+                telemetry: Telemetry::default(),
+                directory: "".into(),
+            }),
+            project,
+        };
+        let (output, movie) = f.export(Settings::default());
+        let rate = Rate {
+            num: 30000,
+            den: 1001,
+        };
+        let schedule = FrameSchedule::new(rate, 1.005);
+        validate_mp4(&output.0, (64, 64), &schedule, 0, &NEVER).unwrap();
+        assert_eq!(movie.rate, rate);
+        assert_eq!(schedule.count, 31);
+    }
+
+    #[test]
+    fn encoder_failures_discard_the_first_attempt_before_retrying() {
+        let output = Temp::new("attempt.mp4").unwrap();
+        let schedule = FrameSchedule::new(Rate { num: 30, den: 1 }, 1.0125);
+        for exit_success in [false, true] {
+            let mut attempts = vec![];
+            encode_with_fallback(
+                Some("hardware"),
+                "libx264",
+                &output.0,
+                &NEVER,
+                |encoder| {
+                    attempts.push(encoder.to_owned());
+                    assert!(!output.0.exists());
+                    std::fs::write(&output.0, encoder)?;
+                    if encoder == "hardware" && !exit_success {
+                        let mut command = ffmpeg();
+                        command.arg("-invalid-option");
+                        Process::spawn(command)?.finish(&NEVER)?;
+                    }
+                    Ok(())
+                },
+                || validate_mp4(&output.0, (160, 90), &schedule, 0, &NEVER),
+            )
+            .unwrap();
+            assert_eq!(attempts, ["hardware", "libx264"]);
+            assert_eq!(std::fs::read_to_string(&output.0).unwrap(), "libx264");
+            std::fs::remove_file(&output.0).unwrap();
+        }
     }
 
     #[test]

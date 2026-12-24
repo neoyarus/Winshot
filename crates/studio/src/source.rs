@@ -47,6 +47,7 @@ pub struct Renderer {
     camera: Option<(PathBuf, Option<Frames>)>,
     options: Options,
     quality: Quality,
+    _fonts: crate::text::CacheLease,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +115,7 @@ impl Renderer {
             camera: None,
             options,
             quality,
+            _fonts: crate::text::CacheLease::new(),
         }
     }
 

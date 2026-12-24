@@ -174,9 +174,12 @@ mod sapi {
     use anyhow::{Context, Result};
     use std::path::Path;
     use std::sync::atomic::AtomicBool;
+    use windows::Win32::Globalization::{
+        GetLocaleInfoW, GetThreadUILanguage, LOCALE_SISO639LANGNAME,
+    };
     use windows::Win32::Media::Speech::*;
     use windows::Win32::System::Com::*;
-    use windows::core::{HSTRING, Interface};
+    use windows::core::{HSTRING, Interface, PCWSTR, w};
 
     struct Apartment;
 
@@ -188,6 +191,65 @@ mod sapi {
     }
 
     const TICKS: f64 = 1e-7;
+
+    fn language(id: u32) -> Option<[u16; 9]> {
+        let mut name = [0; 9];
+        // SAFETY: Windows fills at most the supplied buffer length.
+        (unsafe { GetLocaleInfoW(id, LOCALE_SISO639LANGNAME, Some(&mut name)) } > 1).then_some(name)
+    }
+
+    pub(super) fn language_match(ui: u32, languages: &str) -> u8 {
+        let ui_language = language(ui);
+        languages
+            .split(';')
+            .filter_map(|id| u32::from_str_radix(id.trim(), 16).ok())
+            .map(|id| {
+                if id == ui {
+                    2
+                } else {
+                    u8::from(ui_language.is_some() && language(id) == ui_language)
+                }
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn recognizer_token() -> Result<Option<ISpObjectToken>> {
+        // SAFETY: COM is initialized by the caller. The token attribute is
+        // copied before releasing the string allocated by SAPI.
+        unsafe {
+            let ui = u32::from(GetThreadUILanguage());
+            let category: ISpObjectTokenCategory =
+                CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_ALL)?;
+            category.SetId(SPCAT_RECOGNIZERS, false)?;
+            let tokens = category.EnumTokens(PCWSTR::null(), PCWSTR::null())?;
+            let mut same_language = None;
+            let mut count = 0;
+            tokens.GetCount(&mut count)?;
+            for index in 0..count {
+                let token = tokens.Item(index)?;
+                let Ok(value) = token
+                    .OpenKey(w!("Attributes"))
+                    .and_then(|attributes| attributes.GetStringValue(w!("Language")))
+                else {
+                    continue;
+                };
+                if value.is_null() {
+                    continue;
+                }
+                let languages = value.to_string();
+                CoTaskMemFree(Some(value.0.cast()));
+                if let Ok(languages) = languages {
+                    match language_match(ui, &languages) {
+                        2 => return Ok(Some(token)),
+                        1 if same_language.is_none() => same_language = Some(token),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(same_language)
+        }
+    }
 
     pub fn recognize(wave: &Path, cancel: &AtomicBool) -> Result<Vec<Word>> {
         // SAFETY: plain COM calls. Every interface is dropped before the apartment closes, and
@@ -204,6 +266,10 @@ mod sapi {
             };
             let recognizer: ISpRecognizer = CoCreateInstance(&SpInprocRecognizer, None, CLSCTX_ALL)
                 .with_context(unavailable)?;
+            let token = recognizer_token()
+                .with_context(unavailable)?
+                .with_context(unavailable)?;
+            recognizer.SetRecognizer(&token).with_context(unavailable)?;
             let stream: ISpStream =
                 CoCreateInstance(&SpStream, None, CLSCTX_ALL).with_context(unavailable)?;
             stream.BindToFile(
@@ -327,6 +393,19 @@ mod sapi {
 mod tests {
     use super::*;
     use crate::model::{Cut, Look, Project};
+
+    #[cfg(windows)]
+    #[test]
+    fn recognizers_rank_exact_ui_culture_above_same_language() {
+        assert_eq!(sapi::language_match(0x0409, "809"), 1);
+        assert_eq!(sapi::language_match(0x0409, "809;409"), 2);
+        assert_eq!(sapi::language_match(0x0409, "419;bad-value"), 0);
+        assert_eq!(
+            sapi::language_match(0x0814, "414"),
+            0,
+            "Nynorsk is not Bokmål"
+        );
+    }
 
     #[test]
     fn captions_break_at_sentences_pauses_and_length() {

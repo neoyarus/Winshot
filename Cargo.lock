@@ -5354,6 +5354,7 @@ dependencies = [
  "sha2",
  "uuid",
  "windows 0.62.2",
+ "winshot-recording",
  "winshot-resources",
  "winshot-storage",
 ]
