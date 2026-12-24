@@ -71,6 +71,13 @@ impl<T: Send + 'static> Task<T> {
         });
         Self(rx)
     }
+    pub fn wait(self) -> Result<T> {
+        self.0.recv().unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "A worker stopped before completing its operation."
+            ))
+        })
+    }
     pub fn poll(&self) -> Option<Result<T>> {
         match self.0.try_recv() {
             Ok(value) => Some(value),

@@ -1,22 +1,16 @@
-//! Each visible window owns its own input and widget state. All windows in
-//! a session share the Direct3D device. Once the last window closes the
-//! renderer is dropped, leaving only the tray and the event loop handle.
-use super::{Flow, Host, Panel};
+//! Each visible window owns its own input and widget state. All windows share
+//! the Direct3D device, which outlives them so that a capture opens at once.
+use super::{Flow, Host, Panel, device::Device};
 use crate::{action::Request, host::raster::Raster, platform, style};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use egui::{self, TextureId, ViewportId};
-use egui_wgpu::winit::Painter;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     collections::{HashMap, HashSet},
-    num::NonZeroU32,
     sync::Arc,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::{
-    Foundation::HWND, Graphics::Gdi::*, System::RemoteDesktop::ProcessIdToSessionId,
-    UI::WindowsAndMessaging::*,
-};
+use windows_sys::Win32::{Foundation::HWND, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -38,18 +32,28 @@ impl Host {
         };
         let proxy = event_loop.create_proxy();
         *self.bus.current.lock().unwrap() = Some(proxy.clone());
+        let device = Device::new(self.gpu.clone());
         let mut session = Session {
             host: self,
             proxy,
             windows: HashMap::new(),
-            device: Device::new(),
+            device,
             error: None,
             refresh: true,
             focused_document: None,
         };
         let result = event_loop.run_app_on_demand(&mut session);
         let error = session.error.take();
-        drop(session);
+        let Session {
+            mut device,
+            windows,
+            ..
+        } = session;
+        for surface in windows.values() {
+            surface.free(&mut device);
+        }
+        drop(windows);
+        device.keep(&Default::default());
         if let Some(tray) = &self.tray {
             tray.document_focused(false);
         }
@@ -83,64 +87,10 @@ struct Surface {
     software: Option<Raster>,
     layered: Option<platform::layered::Dib>,
     repaint: Option<Instant>,
+    drawn: Option<Instant>,
+    interval: Duration,
     first: bool,
 }
-struct Device {
-    painter: Option<Painter>,
-    software_only: bool,
-}
-impl Device {
-    fn new() -> Self {
-        // DXGI does not offer display swap chains in session zero, even
-        // when a hardware or WARP adapter can be enumerated.
-        let mut id = 0;
-        let no_desktop =
-            unsafe { ProcessIdToSessionId(std::process::id(), &mut id) != 0 && id == 0 };
-        Self {
-            painter: None,
-            software_only: no_desktop || std::env::var_os("WINSHOT_SOFTWARE").is_some(),
-        }
-    }
-    fn attach(&mut self, ctx: &egui::Context, window: Arc<Window>, id: ViewportId) -> bool {
-        if self.software_only {
-            return false;
-        }
-        // Some virtual displays expose D3D12 but cannot present. Limit a
-        // surface-creation failure to this window and fall back to GDI.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let painter = self.painter.get_or_insert_with(|| {
-                pollster::block_on(Painter::new(
-                    ctx.clone(),
-                    Default::default(),
-                    false,
-                    Default::default(),
-                ))
-            });
-            pollster::block_on(painter.set_window(id, Some(window)))
-        }));
-        if !matches!(result, Ok(Ok(()))) {
-            self.software_only = true;
-            return false;
-        }
-        true
-    }
-    fn clean(&mut self, windows: &HashMap<WindowId, Surface>) {
-        if windows.values().all(|s| s.software.is_some()) {
-            // A timed thumbnail, countdown or HUD can easily outlive a
-            // multi-monitor capture. Release the swap chains *and* device.
-            self.painter = None;
-        } else if let Some(p) = &mut self.painter {
-            p.gc_viewports(
-                &windows
-                    .values()
-                    .filter(|s| s.software.is_none())
-                    .map(Surface::id)
-                    .collect(),
-            );
-        }
-    }
-}
-
 // Small transient windows don't justify retaining a full Direct3D device.
 fn prefer_software(role: super::Role) -> bool {
     matches!(
@@ -247,12 +197,20 @@ impl Surface {
         };
         let gpu = layered.is_none()
             && !prefer_software(spec.role)
-            && device.attach(&ctx, window.clone(), ViewportId::from_hash_of(uid));
-        let max = device
-            .painter
-            .as_ref()
-            .and_then(Painter::max_texture_side)
-            .unwrap_or(8192);
+            && device.attach(
+                hwnd,
+                window.inner_size().into(),
+                ViewportId::from_hash_of(uid),
+            );
+        let max = if gpu { 16384 } else { 8192 };
+        // A graphics driver can turn off vertical sync, and egui asks for
+        // several frames per mouse movement. Don't outrun the fastest display.
+        let hertz = window
+            .available_monitors()
+            .filter_map(|m| m.refresh_rate_millihertz())
+            .max()
+            .unwrap_or(60_000);
+        let interval = Duration::from_secs_f64(1000. / f64::from(hertz.max(30_000)));
         let input = egui_winit::State::new(
             ctx.clone(),
             ViewportId::ROOT,
@@ -274,6 +232,8 @@ impl Surface {
             },
             layered,
             repaint: None,
+            drawn: None,
+            interval,
             first: true,
         })
     }
@@ -285,6 +245,7 @@ impl Surface {
             return Ok(());
         }
         self.repaint = None;
+        self.drawn = Some(Instant::now());
         let mut input = self.input.take_egui_input(&self.window);
         let mut info = input.viewports.entry(ViewportId::ROOT).or_default().clone();
         egui_winit::update_viewport_info(&mut info, &self.ctx, &self.window, self.first);
@@ -358,7 +319,7 @@ impl Surface {
                     blit(hwnd, image)?;
                 }
             }
-        } else if let Some(painter) = device.painter.as_mut() {
+        } else {
             let ppp = output.pixels_per_point;
             let mut primitives = self.ctx.tessellate(output.shapes, ppp);
             let mut textures = output.textures_delta;
@@ -377,14 +338,7 @@ impl Surface {
                     mesh.texture_id = texture_id(self.uid, mesh.texture_id);
                 }
             }
-            painter.paint_and_update_textures(
-                self.id(),
-                ppp,
-                [0.06, 0.06, 0.07, 1.],
-                &primitives,
-                &textures,
-                vec![],
-            );
+            device.paint(self.id(), ppp, &primitives, &textures)?;
         }
         if self.first {
             self.first = false;
@@ -400,19 +354,15 @@ impl Surface {
         }
         Ok(())
     }
-    fn free(&self, device: &Device) {
-        if let Some(state) = device.painter.as_ref().and_then(Painter::render_state) {
-            let mut renderer = state.renderer.write();
-            for texture in &self.textures {
-                renderer.free_texture(texture);
-            }
-        }
+    fn free(&self, device: &mut Device) {
+        device.free(&self.textures);
     }
 }
 fn texture_id(uid: u64, id: TextureId) -> TextureId {
     match id {
         TextureId::Managed(n) => TextureId::Managed((uid << 32) | n),
-        TextureId::User(n) => TextureId::User((uid << 32) | n),
+        // The renderer numbers its own textures.
+        TextureId::User(_) => id,
     }
 }
 
@@ -476,7 +426,7 @@ impl Session<'_> {
             if panels.iter().any(|p| p.uid == s.uid) {
                 return true;
             }
-            s.free(&self.device);
+            s.free(&mut self.device);
             false
         });
         let removed = old != self.windows.len();
@@ -494,7 +444,8 @@ impl Session<'_> {
         }
         // Open any replacement editor before dropping its shared device.
         if removed {
-            self.device.clean(&self.windows);
+            let drawn = self.windows.values().filter(|s| s.software.is_none());
+            self.device.keep(&drawn.map(Surface::id).collect());
         }
         // Draw a first frame before revealing the window. Some virtual
         // desktops suppress WM_PAINT for invisible windows.
@@ -607,19 +558,19 @@ impl ApplicationHandler<Wake> for Session<'_> {
                 return;
             }
             WindowEvent::RedrawRequested => {
+                if let Some(next) = surface.drawn.map(|t| t + surface.interval)
+                    && next > Instant::now()
+                {
+                    surface.repaint = Some(surface.repaint.map_or(next, |old| old.min(next)));
+                    return;
+                }
                 if let Err(error) = self.render(id) {
                     self.failure(events, error);
                 }
                 return;
             }
             WindowEvent::Resized(size) if surface.software.is_none() => {
-                if let (Some(w), Some(h), Some(p)) = (
-                    NonZeroU32::new(size.width),
-                    NonZeroU32::new(size.height),
-                    &mut self.device.painter,
-                ) {
-                    p.on_window_resized(surface.id(), w, h);
-                }
+                self.device.resize(surface.id(), size.width, size.height);
             }
             _ => {}
         }

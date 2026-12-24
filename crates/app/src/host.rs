@@ -14,6 +14,7 @@ use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{self, ViewportBuilder};
 mod administrator;
+pub(crate) mod device;
 pub(crate) mod raster;
 mod windows;
 use windows::Wake;
@@ -185,6 +186,7 @@ pub struct Host {
     inbox: Receiver<Completion>,
     panels: Vec<Panel>,
     event_loop: Option<EventLoop<Wake>>,
+    pub gpu: device::Shared,
     next_id: u64,
     jobs: usize,
     quitting: bool,
@@ -230,6 +232,7 @@ impl Host {
             inbox,
             panels: vec![],
             event_loop: None,
+            gpu: Default::default(),
             next_id: 1,
             jobs: 0,
             quitting: false,
@@ -638,17 +641,24 @@ impl Host {
         }
     }
     fn run(&mut self) -> Result<()> {
+        self.gpu.prepare();
+        let mut rest: Option<Instant> = None;
         loop {
             self.tick();
             if self.closed() {
                 break;
             }
             if self.panels.is_empty() {
-                if let Ok(next) = self.inbox.recv_timeout(Duration::from_secs(60)) {
-                    self.receive(next);
+                let now = Instant::now();
+                let wait = rest.map_or(Duration::from_secs(60), |at| at - now);
+                match self.inbox.recv_timeout(wait) {
+                    Ok(next) => self.receive(next),
+                    Err(_) if rest.take().is_some() => self.gpu.renew(),
+                    Err(_) => {}
                 }
             } else {
                 self.session()?;
+                rest = Some(Instant::now() + Duration::from_secs(10));
             }
         }
         self.flush()?;

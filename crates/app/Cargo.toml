@@ -10,6 +10,7 @@ name = "Winshot"
 path = "src/main.rs"
 
 [dependencies]
+rayon = "1.11"
 winshot-elevated = { path = "../elevated" }
 winshot-canvas = { path = "../canvas" }
 winshot-studio = { path = "../studio" }
@@ -26,10 +27,7 @@ windows-future = "0.3"
 windows-collections = "0.3"
 anyhow = "1"
 egui-winit = { version = "0.33", default-features = false, features = ["clipboard", "links"] }
-egui-wgpu = { version = "0.33", default-features = false, features = ["winit"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
-pollster = "0.4"
-wgpu = { version = "27", default-features = false, features = ["dx12"] }
 egui = "0.33"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
 rfd = "0.15"
@@ -42,7 +40,7 @@ base64 = "0.22"
 crossbeam-channel = "0.5"
 windows = { version = "0.62", features = [
   "Graphics", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11",
-  "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
+  "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_WinRT_Direct3D11",
   "Win32_System_WinRT_Graphics_Capture",
   "ApplicationModel_DataTransfer", "Storage", "Storage_Streams", "Foundation_Collections",

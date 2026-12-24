@@ -3,7 +3,10 @@
 use crate::{
     action::Action,
     document::{Document, Edit, buttons},
-    host::{Flow, Host, Layout, Role, View},
+    host::{
+        Flow, Host, Layout, Role, View,
+        device::{Gpu, Texture},
+    },
     media::{RecordAction, RecordPanel},
     operations::Task,
     output::{Output, Source},
@@ -19,7 +22,7 @@ use anyhow::{Context, Result, ensure};
 use egui::{self, Key, Rect, vec2};
 use image::RgbaImage;
 use std::{
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Foundation::HWND;
@@ -79,15 +82,35 @@ impl Host {
         let desktop = desktop::desktop();
         let screen = desktop::monitor(desktop::cursor()).bounds;
         let windows = desktop::windows(self.prefs.flag("browserElementSnapEnabled", true));
-        let image = desktop::capture(desktop, self.prefs.flag("captureCursor", false))?;
-        self.open(Overlay::new(
+        // The window can be set up while the screens are copied. It is hidden
+        // until its first frame, so the copy can't contain it.
+        let cursor = self.prefs.flag("captureCursor", false);
+        let mut overlay = Overlay::new(
             start,
             desktop,
             screen,
             windows,
-            image,
+            RgbaImage::default(),
             &self.prefs,
-        ));
+        );
+        let gpu = self.gpu.clone();
+        overlay.copying = Some(Task::start(move || {
+            // Both take a while, and neither needs the other until the first screen is read.
+            let (gpu, sent) = (&LazyLock::new(move || gpu.gpu()), &Mutex::new(vec![]));
+            let image = std::thread::scope(|scope| {
+                scope.spawn(|| LazyLock::force(gpu));
+                desktop::capture_parts(desktop, cursor, &|part, pixels| {
+                    if let Some(gpu) = &**gpu
+                        && let Ok(texture) = gpu.upload(part.w, part.h, pixels)
+                    {
+                        sent.lock().unwrap().push((part.local(desktop), texture));
+                    }
+                })
+            })?;
+            let sent = std::mem::take(&mut *sent.lock().unwrap());
+            Ok((image, (**gpu).clone().map(|gpu| (gpu, sent))))
+        }));
+        self.open(overlay);
         Ok(())
     }
 }
@@ -123,10 +146,14 @@ impl View for Countdown {
     }
 }
 
+/// The picture, and the same picture in GPU memory.
+type Copied = (RgbaImage, Option<(Gpu, Vec<(Region, Texture)>)>);
+
 pub struct Overlay {
     start: Start,
     desktop: Region,
     windows: Vec<SnapWindow>,
+    copying: Option<Task<Copied>>,
     image: Arc<RgbaImage>,
     background: Option<Tiles>,
     selection: Selection,
@@ -266,22 +293,18 @@ impl Overlay {
             Goal::Capture(Action::Last) => last_selection(prefs, desktop),
             _ => None,
         };
-        let image = Arc::new(image);
-        let index = prefs.flag("boundarySnapEnabled", true).then(|| {
-            let copy = image.clone();
-            Task::start(move || Ok(BoundarySnapIndex::new(&copy)))
-        });
-        Self {
+        let mut overlay = Self {
             start,
             desktop,
             windows,
-            image,
+            copying: None,
+            image: Default::default(),
             background: None,
             selection,
             doc: None,
             selected: None,
             edges: None,
-            index,
+            index: None,
             adjust_after_index: None,
             snapped_frame: None,
             requested_frame: false,
@@ -291,7 +314,18 @@ impl Overlay {
             copy_clicks: Default::default(),
             zoom: Default::default(),
             theme: crate::settings::theme(prefs),
+        };
+        if image.width() > 0 {
+            overlay.set_image(image, prefs);
         }
+        overlay
+    }
+    fn set_image(&mut self, image: RgbaImage, prefs: &Prefs) {
+        self.image = Arc::new(image);
+        self.index = prefs.flag("boundarySnapEnabled", true).then(|| {
+            let copy = self.image.clone();
+            Task::start(move || Ok(BoundarySnapIndex::new(&copy)))
+        });
     }
     pub fn fixture(image: RgbaImage, selection: Option<Region>, prefs: &Prefs) -> Self {
         let desktop = Region::new(0, 0, image.width(), image.height());
@@ -672,6 +706,20 @@ impl View for Overlay {
         .excluded()
     }
     fn show(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<Flow> {
+        if let Some(copying) = self.copying.take() {
+            match copying.wait() {
+                Ok((image, sent)) => {
+                    let bounds = Region::new(0, 0, image.width(), image.height());
+                    self.background =
+                        sent.and_then(|(gpu, sent)| Tiles::shown(&gpu, &host.gpu, sent, bounds));
+                    self.set_image(image, &host.prefs);
+                }
+                Err(error) => {
+                    host.show_error(error);
+                    return self.perform(Edit::Close, host);
+                }
+            }
+        }
         if let Some(task) = &self.index
             && let Some(found) = task.poll()
         {

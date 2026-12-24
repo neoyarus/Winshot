@@ -1,7 +1,8 @@
 //! Pixel coordinates in this module are physical, relative to the virtual
 //! Windows desktop. The primary monitor can lie anywhere inside that desktop.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use image::RgbaImage;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{ffi::c_void, mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
@@ -327,7 +328,34 @@ fn win_ok(ok: bool, context: &'static str) -> Result<()> {
     Ok(())
 }
 
+pub fn screens() -> Vec<Region> {
+    unsafe extern "system" fn add(_: HMONITOR, _: HDC, rect: *mut RECT, list: LPARAM) -> i32 {
+        unsafe { (*(list as *mut Vec<Region>)).push(Region::from_rect(*rect)) };
+        1
+    }
+    let mut list: Vec<Region> = vec![];
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            std::ptr::null(),
+            Some(add),
+            (&raw mut list) as LPARAM,
+        );
+    }
+    list
+}
+
+/// Copy part of the desktop. Monitors are read at the same time, which takes a
+/// third of the time of one large copy.
 pub fn capture(area: Region, with_cursor: bool) -> Result<RgbaImage> {
+    capture_parts(area, with_cursor, &|_, _| {})
+}
+/// Also hands over the opaque BGRA pixels of each part as soon as they are read.
+pub fn capture_parts(
+    area: Region,
+    with_cursor: bool,
+    each: &(dyn Fn(Region, &[u8]) + Sync),
+) -> Result<RgbaImage> {
     let count = area.w as u64 * area.h as u64;
     ensure!(
         area.w > 0 && area.h > 0 && count <= 128 * 1024 * 1024,
@@ -335,6 +363,65 @@ pub fn capture(area: Region, with_cursor: bool) -> Result<RgbaImage> {
         area.w,
         area.h
     );
+    let mut parts: Vec<_> = screens().iter().filter_map(|m| m.clip(area)).collect();
+    let overlap = parts
+        .iter()
+        .enumerate()
+        .any(|(i, a)| parts[..i].iter().any(|b| a.clip(*b).is_some()));
+    if parts.is_empty() || overlap {
+        parts = vec![area];
+    }
+    let mut image = RgbaImage::new(area.w, area.h);
+    let (covered, stride) = (
+        parts.iter().map(|p| p.w as u64 * p.h as u64).sum::<u64>(),
+        area.w,
+    );
+    if covered < count {
+        // Space beside a smaller monitor belongs to none of them.
+        image
+            .as_mut()
+            .par_chunks_exact_mut(stride as usize * 4)
+            .for_each(|row| row.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]));
+    }
+    let target = Target(image.as_mut_ptr());
+    if let [part] = parts[..] {
+        copy_part(part, area, target, with_cursor, each)?;
+        return Ok(image);
+    }
+    std::thread::scope(|scope| {
+        let work: Vec<_> = parts
+            .iter()
+            .map(|&part| scope.spawn(move || copy_part(part, area, target, with_cursor, each)))
+            .collect();
+        work.into_iter().try_for_each(|w| {
+            w.join()
+                .unwrap_or_else(|_| Err(anyhow!("Could not copy the screen")))
+        })
+    })?;
+    Ok(image)
+}
+
+/// The start of an image that `area` describes. Parts never overlap, so each
+/// pixel has one writer.
+#[derive(Clone, Copy)]
+struct Target(*mut u8);
+unsafe impl Send for Target {}
+unsafe impl Sync for Target {}
+impl Target {
+    /// # Safety
+    /// The span must lie within the image, and nothing else may use it.
+    unsafe fn row<'a>(self, offset: usize, pixels: usize) -> &'a mut [[u8; 4]] {
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(offset * 4).cast(), pixels) }
+    }
+}
+
+fn copy_part(
+    part: Region,
+    area: Region,
+    target: Target,
+    with_cursor: bool,
+    each: &(dyn Fn(Region, &[u8]) + Sync),
+) -> Result<()> {
     // Use a top-down, contiguous DIB owned by this thread. The GDI object
     // stays selected until after the pixels have been copied into Rust memory.
     unsafe {
@@ -350,8 +437,8 @@ pub fn capture(area: Region, with_cursor: bool) -> Result<RgbaImage> {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: area.w as i32,
-                biHeight: -(area.h as i32),
+                biWidth: part.w as i32,
+                biHeight: -(part.h as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB,
@@ -382,31 +469,52 @@ pub fn capture(area: Region, with_cursor: bool) -> Result<RgbaImage> {
                 surface.dc,
                 0,
                 0,
-                area.w as i32,
-                area.h as i32,
+                part.w as i32,
+                part.h as i32,
                 surface.screen,
-                area.x,
-                area.y,
-                SRCCOPY | CAPTUREBLT,
+                part.x,
+                part.y,
+                SRCCOPY,
             ) != 0,
             "Could not copy the screen",
         )?;
         if with_cursor {
-            draw_cursor(surface.dc, area);
+            draw_cursor(surface.dc, part);
         }
         GdiFlush();
-        let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), count as usize * 4);
-        let rgba = bgra_to_rgba(pixels);
-        RgbaImage::from_raw(area.w, area.h, rgba).context("Incomplete screen bitmap")
+        let width = part.w as usize;
+        let pixels =
+            std::slice::from_raw_parts_mut(bits.cast::<[u8; 4]>(), width * part.h as usize);
+        pixels.par_chunks_mut(width * 64).for_each(make_opaque);
+        let pixels = &*pixels;
+        let first = (part.y - area.y) as usize * area.w as usize + (part.x - area.x) as usize;
+        rayon::join(
+            || each(part, pixels.as_flattened()),
+            || {
+                pixels
+                    .par_chunks_exact(width)
+                    .enumerate()
+                    .with_min_len(64)
+                    .for_each(|(y, src)| {
+                        let dst = target.row(first + y * area.w as usize, width);
+                        for (d, s) in dst.iter_mut().zip(src) {
+                            *d = swap_red_and_blue(*s);
+                        }
+                    })
+            },
+        );
     }
+    Ok(())
 }
 
-fn bgra_to_rgba(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len());
-    for p in src.as_chunks::<4>().0 {
-        out.extend_from_slice(&[p[2], p[1], p[0], 255]);
+/// GDI leaves the fourth byte undefined.
+fn make_opaque(pixels: &mut [[u8; 4]]) {
+    for pixel in pixels {
+        pixel[3] = 255;
     }
-    out
+}
+fn swap_red_and_blue([b, g, r, a]: [u8; 4]) -> [u8; 4] {
+    [r, g, b, a]
 }
 
 fn draw_cursor(dc: HDC, area: Region) {
@@ -496,9 +604,11 @@ mod tests {
     }
     #[test]
     fn ignores_undefined_gdi_alpha() {
+        let mut pixels = [[1, 2, 3, 0], [64, 65, 66, 90]];
+        make_opaque(&mut pixels);
         assert_eq!(
-            bgra_to_rgba(&[1, 2, 3, 0, 64, 65, 66, 90]),
-            [3, 2, 1, 255, 66, 65, 64, 255]
+            pixels.map(swap_red_and_blue),
+            [[3, 2, 1, 255], [66, 65, 64, 255]]
         );
     }
 }

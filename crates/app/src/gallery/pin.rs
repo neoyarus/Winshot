@@ -52,7 +52,7 @@ pub fn open(host: &mut Host, image: Arc<RgbaImage>, scale: Option<f32>, origin: 
     let pixels = vec2(image.width() as f32, image.height() as f32);
     let frame = origin
         .filter(|_| host.prefs.int("pinPlacement", 0) == 1)
-        .and_then(|source| at_capture(pixels, source, &native::screens()))
+        .and_then(|source| at_capture(pixels, source, &desktop::screens()))
         .unwrap_or_else(|| in_center(pixels * ratio, here.work));
     host.open(Pin::new(image, scale.unwrap_or(1.), frame));
 }

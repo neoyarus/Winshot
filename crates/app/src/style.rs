@@ -1,8 +1,13 @@
 //! Shared measurements and colors for the frozen-screen controls, editor and
 //! inspectors. Let the image own the contrast. Violet marks the active tool,
 //! resize handles and primary action, and red is reserved for recording.
+use crate::{
+    host::device::{Gpu, Picture, Shared, Texture},
+    platform::desktop::Region,
+};
 use egui::{self, *};
 use image::RgbaImage;
+use rayon::prelude::*;
 use std::sync::Arc;
 use winshot_resources::tr;
 
@@ -167,7 +172,33 @@ pub const UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
 
 /// Upload large desktops as independent blocks without resampling pixels.
 /// A span across multiple 4K monitors often exceeds the GPU texture limit.
-pub struct Tiles(Vec<(Rect, TextureHandle)>);
+pub struct Tiles(Vec<(Rect, Tile)>);
+enum Tile {
+    Egui(TextureHandle),
+    Sent(Picture),
+}
+fn tile(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> ColorImage {
+    let (left, width) = (x as usize, w as usize);
+    let source = img.as_raw().as_chunks::<4>().0;
+    let mut pixels = vec![Color32::TRANSPARENT; width * h as usize];
+    pixels
+        .par_chunks_exact_mut(width)
+        .zip(
+            source
+                .par_chunks_exact(img.width() as usize)
+                .skip(y as usize),
+        )
+        .with_min_len(64)
+        .for_each(|(out, row)| {
+            for (color, &[r, g, b, a]) in out.iter_mut().zip(&row[left..left + width]) {
+                *color = match a {
+                    255 => Color32::from_rgb(r, g, b),
+                    _ => Color32::from_rgba_unmultiplied(r, g, b, a),
+                };
+            }
+        });
+    ColorImage::new([width, h as usize], pixels)
+}
 impl Tiles {
     pub fn new(ctx: &Context, img: &RgbaImage) -> Self {
         let limit = ctx.input(|s| s.max_texture_side).clamp(256, 4096) as u32;
@@ -176,32 +207,44 @@ impl Tiles {
         for y in (0..h).step_by(limit as usize) {
             for x in (0..w).step_by(limit as usize) {
                 let (tw, th) = ((w - x).min(limit), (h - y).min(limit));
-                let color = if tw == w {
-                    let lo = (y * w) as usize * 4;
-                    ColorImage::from_rgba_unmultiplied(
-                        [tw as usize, th as usize],
-                        &img.as_raw()[lo..lo + (tw * th) as usize * 4],
-                    )
-                } else {
-                    let crop = image::imageops::crop_imm(img, x, y, tw, th).to_image();
-                    ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], crop.as_raw())
-                };
+                let color = tile(img, x, y, tw, th);
                 let tex = ctx.load_texture("frozen desktop", color, TextureOptions::NEAREST);
                 let uv = Rect::from_min_max(
                     pos2(x as f32 / w as f32, y as f32 / h as f32),
                     pos2((x + tw) as f32 / w as f32, (y + th) as f32 / h as f32),
                 );
-                tiles.push((uv, tex));
+                tiles.push((uv, Tile::Egui(tex)));
             }
         }
         Self(tiles)
+    }
+    /// Use textures that already are on the GPU, if the windows can draw them.
+    pub fn shown(
+        gpu: &Gpu,
+        current: &Shared,
+        sent: Vec<(Region, Texture)>,
+        all: Region,
+    ) -> Option<Self> {
+        let (w, h) = (all.w as f32, all.h as f32);
+        let tile = |(r, texture): (Region, Texture)| {
+            let uv = Rect::from_min_max(
+                pos2(r.x as f32 / w, r.y as f32 / h),
+                pos2(r.right() as f32 / w, r.bottom() as f32 / h),
+            );
+            Some((uv, Tile::Sent(current.show(gpu, texture)?)))
+        };
+        sent.into_iter().map(tile).collect::<Option<_>>().map(Self)
     }
     pub fn paint(&self, painter: &Painter, rect: Rect) {
         let transform = emath::RectTransform::from_to(UV, rect);
         for (uv, t) in &self.0 {
             let dst = transform.transform_rect(*uv);
             if dst.intersects(painter.clip_rect()) {
-                painter.image(t.id(), dst, UV, Color32::WHITE);
+                let id = match t {
+                    Tile::Egui(texture) => texture.id(),
+                    Tile::Sent(picture) => picture.id,
+                };
+                painter.image(id, dst, UV, Color32::WHITE);
             }
         }
     }

@@ -104,18 +104,6 @@ pub fn visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
-pub fn screens() -> Vec<Region> {
-    unsafe extern "system" fn add(_: HMONITOR, _: HDC, rect: *mut RECT, list: LPARAM) -> i32 {
-        unsafe { (*(list as *mut Vec<Region>)).push(Region::from_rect(*rect)) };
-        1
-    }
-    let mut list: Vec<Region> = vec![];
-    unsafe {
-        EnumDisplayMonitors(null_mut(), null(), Some(add), (&raw mut list) as LPARAM);
-    }
-    list
-}
-
 /// Runs a dialog that has no owner window, which a topmost window would cover.
 pub fn below_dialog<T>(hwnd: HWND, run: impl FnOnce() -> T) -> T {
     let order = |after| {
