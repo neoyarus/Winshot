@@ -643,7 +643,12 @@ impl Thumbnail {
                 return Ok(Flow::Keep);
             }
             Command::Share => {
-                let share = platform::share::image(rendered(&project)?, host.current_hwnd)?;
+                let share = platform::share::image(
+                    rendered(&project)?,
+                    host.prefs.export_options(scale),
+                    &template(&host.prefs),
+                    host.current_hwnd,
+                )?;
                 self.share = Some((share, Instant::now()));
                 return Ok(Flow::Keep);
             }

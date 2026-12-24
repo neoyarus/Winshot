@@ -454,10 +454,24 @@ impl Document {
         }
         Ok(())
     }
-    pub fn share(&mut self, host: &Host) -> Result<Project> {
+    pub fn share(&mut self, host: &Host, overlay: bool) -> Result<Project> {
         ensure!(!host.isolated, "Sharing is disabled during a self-test");
         let project = self.project()?;
-        self.sharing = Some(share::image(project.composite(), host.current_hwnd)?);
+        let options = if overlay {
+            winshot_storage::Export {
+                source_scale: project.scale,
+                ..Default::default()
+            }
+        } else {
+            host.prefs.export_options(project.scale)
+        };
+        self.sharing = Some(share::image(
+            project.composite(),
+            options,
+            host.prefs
+                .text("filenameTemplate", winshot_storage::DEFAULT_TEMPLATE),
+            host.current_hwnd,
+        )?);
         Ok(project)
     }
     pub fn begin_redaction(&mut self, kind: RedactKind, prefs: &Prefs) {
@@ -743,7 +757,6 @@ impl Document {
             return match action {
                 ToolAction::OpenInEditor if overlay => Some(Edit::Detach),
                 ToolAction::AdjustSelection if overlay => Some(Edit::Adjust),
-                ToolAction::AdjustSelection if key == Some(Key::S) => Some(Edit::Crop),
                 ToolAction::Pin => Some(Edit::Output(Output::Pin)),
                 ToolAction::Upload => Some(Edit::Output(Output::Upload)),
                 ToolAction::Copy => Some(Edit::Output(Output::Copy)),
@@ -767,9 +780,6 @@ impl Document {
                 }
                 _ => None,
             };
-        }
-        if !overlay && pressed(Key::S) {
-            return Some(Edit::Crop);
         }
         None
     }

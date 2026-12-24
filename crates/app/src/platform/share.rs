@@ -23,7 +23,7 @@ use windows_collections::IIterable;
 use windows_core::{AgileReference, HSTRING, Interface, Ref};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
-use winshot_storage::{DEFAULT_TEMPLATE, Export, Format, NameContext};
+use winshot_storage::{Export, Format, NameContext};
 
 /// Share targets may read a file well after the sheet and its owner are gone.
 const SCRATCH_AGE: Duration = Duration::from_secs(60 * 60);
@@ -64,12 +64,11 @@ pub fn file(path: &Path, hwnd: HWND) -> Result<Share> {
     start(path, hwnd, None)
 }
 
-/// Open the share sheet for an image, delivered as a PNG file.
-pub fn image(image: &RgbaImage, hwnd: HWND) -> Result<Share> {
+pub fn image(image: &RgbaImage, options: Export, template: &str, hwnd: HWND) -> Result<Share> {
     check_owner(hwnd)?;
     let root = scratch_root();
     sweep(&root, SHARE_PREFIX, SCRATCH_AGE);
-    let (scratch, path) = write_scratch(&root, image)?;
+    let (scratch, path) = write_scratch(&root, image, options, template)?;
     start(&path, hwnd, Some(scratch))
 }
 
@@ -168,14 +167,20 @@ pub(crate) fn clean_scratch(winshot: &Path) {
     sweep(&root, RECORDING_PREFIX, CLIPBOARD_AGE);
 }
 
-fn write_scratch(root: &Path, image: &RgbaImage) -> Result<(TempDir, PathBuf)> {
+fn write_scratch(
+    root: &Path,
+    image: &RgbaImage,
+    mut options: Export,
+    template: &str,
+) -> Result<(TempDir, PathBuf)> {
     let folder = scratch_folder(root, SHARE_PREFIX)?;
-    let name = NameContext::default().filename(DEFAULT_TEMPLATE);
-    let path = folder.path().join(format!("{name}.png"));
-    let options = Export {
-        format: Format::Png,
-        ..Export::default()
-    };
+    if !options.format.available() {
+        options.format = Format::Png;
+    }
+    let name = NameContext::default().filename(template);
+    let path = folder
+        .path()
+        .join(format!("{name}.{}", options.format.extension()));
     winshot_storage::save_image(&path, image, &options)?;
     Ok((folder, path))
 }
@@ -206,23 +211,20 @@ fn sweep(root: &Path, prefix: &str, age: Duration) {
                         .is_ok_and(|elapsed| elapsed >= age)
                 });
         if stale {
-            let ext = if prefix == RECORDING_PREFIX {
-                "gif"
-            } else {
-                "png"
-            };
             for file in std::fs::read_dir(entry.path())
                 .into_iter()
                 .flatten()
                 .flatten()
             {
-                if file.file_type().is_ok_and(|kind| kind.is_file())
-                    && file
-                        .path()
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-                {
-                    let _ = std::fs::remove_file(file.path());
+                let path = file.path();
+                let owned_format = if prefix == RECORDING_PREFIX {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+                } else {
+                    Format::from_path(&path).is_some()
+                };
+                if owned_format && file.file_type().is_ok_and(|kind| kind.is_file()) {
+                    let _ = std::fs::remove_file(path);
                 }
             }
             let _ = std::fs::remove_dir(entry.path());
@@ -239,21 +241,36 @@ mod tests {
     fn requires_an_owner_window() {
         let pixels = RgbaImage::new(1, 1);
         assert!(file(Path::new("missing.png"), null_mut()).is_err());
-        assert!(image(&pixels, null_mut()).is_err());
+        assert!(image(&pixels, Export::default(), "Capture", null_mut()).is_err());
     }
 
     #[test]
-    fn scratch_image_is_a_named_png_and_follows_the_share() {
+    fn scratch_image_uses_the_requested_format_and_follows_the_share() {
         let root = tempfile::tempdir().unwrap();
         let pixels = RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 40]));
 
-        let (unused, path) = write_scratch(root.path(), &pixels).unwrap();
-        assert_eq!(path.extension().unwrap(), "png");
-        assert_eq!(winshot_storage::load_image(&path).unwrap(), pixels);
+        let full_size = Export {
+            source_scale: 1.5,
+            ..Default::default()
+        };
+        let (unused, path) = write_scratch(root.path(), &pixels, full_size, "Capture").unwrap();
+        assert_eq!(path.file_name().unwrap(), "Capture.png");
+        let (actual, density) = winshot_storage::load_image_with_scale(&path).unwrap();
+        assert_eq!(actual, pixels);
+        assert!((density - 1.5).abs() < 0.001);
         release(unused, false);
         assert!(!path.exists());
 
-        let (sent, path) = write_scratch(root.path(), &pixels).unwrap();
+        let webp = Export {
+            format: Format::Webp,
+            ..full_size
+        };
+        let (sent, path) = write_scratch(root.path(), &pixels, webp, "Another Capture").unwrap();
+        assert_eq!(path.file_name().unwrap(), "Another Capture.webp");
+        assert_eq!(
+            winshot_storage::load_image(&path).unwrap().dimensions(),
+            (3, 2)
+        );
         let unrelated = root.path().join("other");
         std::fs::create_dir(&unrelated).unwrap();
         release(sent, true);
@@ -275,7 +292,8 @@ mod tests {
         let unrelated = folder.join("other.txt");
         std::fs::write(&recording, b"GIF89a").unwrap();
         std::fs::write(&unrelated, b"keep").unwrap();
-        let (image, png) = write_scratch(&root, &RgbaImage::new(1, 1)).unwrap();
+        let (image, png) =
+            write_scratch(&root, &RgbaImage::new(1, 1), Export::default(), "Capture").unwrap();
         release(image, true);
         clean_scratch(temp.path());
         assert!(recording.is_file() && png.is_file());

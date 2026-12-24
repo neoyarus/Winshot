@@ -514,7 +514,7 @@ impl Overlay {
             }
             Edit::Paste => doc.paste()?,
             Edit::Share => {
-                doc.share(host)?;
+                doc.share(host, true)?;
             }
             _ => {}
         }

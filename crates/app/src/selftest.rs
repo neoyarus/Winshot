@@ -497,11 +497,11 @@ mod tests {
         let prefs = Prefs::default();
         let mut doc =
             Document::from_project(Project::new(example(120, 100)), &prefs, true).unwrap();
-        let mut press = |key, overlay, alt, shift| {
+        let mut press = |key, overlay, alt, shift, ctrl| {
             let ctx = egui::Context::default();
             let modifiers = Modifiers {
-                ctrl: true,
-                command: true,
+                ctrl,
+                command: ctrl,
                 shift,
                 alt,
                 ..Default::default()
@@ -523,16 +523,21 @@ mod tests {
             result
         };
         assert_eq!(
-            press(Key::S, true, false, true),
+            press(Key::S, true, false, true, true),
             Some(Edit::Output(Output::SaveAs))
         );
-        assert_eq!(press(Key::S, false, false, true), Some(Edit::Project));
-        assert_eq!(press(Key::S, false, true, true), Some(Edit::ProjectAs));
+        assert_eq!(press(Key::S, false, false, true, true), Some(Edit::Project));
         assert_eq!(
-            press(Key::S, false, false, false),
+            press(Key::S, false, true, true, true),
+            Some(Edit::ProjectAs)
+        );
+        assert_eq!(
+            press(Key::S, false, false, false, true),
             Some(Edit::Output(Output::Save))
         );
-        assert_eq!(press(Key::Q, false, false, false), Some(Edit::Close));
+        assert_eq!(press(Key::Q, false, false, false, true), Some(Edit::Close));
+        assert_eq!(press(Key::S, false, false, false, false), None);
+        assert_eq!(press(Key::S, true, false, false, false), Some(Edit::Adjust));
     }
 
     #[test]

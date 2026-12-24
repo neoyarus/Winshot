@@ -188,7 +188,7 @@ impl Editor {
             }
             Edit::Paste => self.doc.paste()?,
             Edit::Share => {
-                let project = self.doc.share(host)?;
+                let project = self.doc.share(host, false)?;
                 return self.queue_write(
                     host,
                     project,
