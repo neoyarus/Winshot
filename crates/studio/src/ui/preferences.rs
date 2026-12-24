@@ -92,10 +92,15 @@ impl Studio {
         }
         self.doc.title_style =
             decode::<Text>(&prefs["videoTextLastUsedStyle"]).map(|t| t.style_only());
-        self.recording_folder = prefs["recordingSaveDirectory"]
+        let recording_folder = prefs["recordingSaveDirectory"]
             .as_str()
             .map(PathBuf::from)
             .filter(|path| path.is_absolute());
+        self.set_save_location(recording_folder, save_hint);
+    }
+
+    pub fn set_save_location(&mut self, recording_folder: Option<PathBuf>, save_hint: PathBuf) {
+        self.recording_folder = recording_folder;
         self.save_hint = Some(self.recording_folder.clone().unwrap_or(save_hint));
     }
 
@@ -138,12 +143,13 @@ impl Studio {
             self.preferences
                 .insert("gifExportFPS".into(), json!(after.gif_fps));
         }
-        if self.doc.recording
-            && look != &self.doc.project.look
-            && self.doc.project.look.frame.background.kind != BackgroundKind::Image
-        {
+        if self.doc.recording && look != &self.doc.project.look {
+            let mut remembered = self.doc.project.look.clone();
+            if remembered.frame.background.kind == BackgroundKind::Image {
+                remembered.frame.background.image_name = None;
+            }
             self.preferences
-                .insert("videoEditorLook".into(), encode(&self.doc.project.look));
+                .insert("videoEditorLook".into(), encode(&remembered));
         }
     }
 }
@@ -151,6 +157,44 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_custom_background_still_remembers_the_recording_look() {
+        let fixture = crate::document::testing::Fixture::recorded_camera();
+        let open = || {
+            Studio::from_prepared(PreparedVideo {
+                doc: fixture.open(),
+                title: "Screen".into(),
+            })
+        };
+        let mut studio = open();
+        let background = &mut studio.doc.project.look.frame.background;
+        background.kind = BackgroundKind::Image;
+        background.image_name = Some("custom.png".into());
+        let before = studio.doc.project.look.clone();
+        studio.doc.project.look.frame.padding = 0.23;
+        studio.doc.project.look.frame.background.blur = 0.4;
+        studio.remember_changes(studio.settings, &before);
+        let prefs = Value::Object(studio.take_preferences().unwrap());
+        let mut next = open();
+        next.configure(&prefs, fixture.root.clone());
+        assert_eq!(next.doc.project.look.frame.padding, 0.23);
+        let background = &next.doc.project.look.frame.background;
+        assert_eq!(background.kind, BackgroundKind::Image);
+        assert_eq!(background.blur, 0.4);
+        assert!(background.image_name.is_none());
+        assert_eq!(
+            studio
+                .doc
+                .project
+                .look
+                .frame
+                .background
+                .image_name
+                .as_deref(),
+            Some("custom.png")
+        );
+    }
 
     #[test]
     fn remembered_camera_orientation_transfers_between_baked_and_legacy_recordings() {

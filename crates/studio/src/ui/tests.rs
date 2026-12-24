@@ -394,7 +394,22 @@ fn direct_copy_and_upload_keep_temporary_renders_out_of_the_recordings_folder() 
     assert!(!expected.exists());
     drop(copy);
     assert!(!temporary.exists());
-    h.studio.deliver(&h.ctx, StudioAction::Upload);
+    h.studio.request_upload();
+    assert!(matches!(
+        h.studio.take_action(),
+        Some(StudioAction::RequestUpload)
+    ));
+    assert!(!h.studio.is_busy());
+    h.studio
+        .prepare_upload(&h.ctx, Err(tr("Video upload requires Google Drive or S3")));
+    assert!(h.studio.status.as_ref().unwrap().error);
+    assert!(!h.studio.is_busy() && h.studio.take_action().is_none());
+    h.studio.request_upload();
+    assert!(matches!(
+        h.studio.take_action(),
+        Some(StudioAction::RequestUpload)
+    ));
+    h.studio.prepare_upload(&h.ctx, Ok(()));
     h.wait("temporary upload", |studio| studio.action.is_some());
     let Some(StudioAction::Upload(upload)) = h.studio.take_action() else {
         panic!("Upload should queue the rendered file")
@@ -421,7 +436,7 @@ fn direct_copy_and_upload_keep_temporary_renders_out_of_the_recordings_folder() 
     assert!(expected.exists());
     std::fs::write(&expected, b"other private content").unwrap();
     assert!(h.studio.current_export().is_none());
-    h.studio.deliver(&h.ctx, StudioAction::Upload);
+    h.studio.prepare_upload(&h.ctx, Ok(()));
     assert!(h.studio.take_action().is_none());
     h.wait("rerender after external replacement", |s| {
         s.action.is_some()
@@ -435,6 +450,67 @@ fn direct_copy_and_upload_keep_temporary_renders_out_of_the_recordings_folder() 
     h.key(Key::S, Modifiers::COMMAND);
     h.wait("save after external replacement", |s| s.exported.is_some());
     assert_ne!(h.studio.take_export().unwrap(), expected);
+}
+
+#[test]
+fn save_uses_the_current_recording_folder_even_after_save_as() {
+    let fixture = Fixture::new(2);
+    let mut h = Harness::new(&fixture);
+    let old_folder = fixture.root.join("Old");
+    let folder = fixture.root.join("Recordings");
+    std::fs::create_dir_all(&old_folder).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let old = old_folder.join("Chosen.mp4");
+    h.studio.start_export(
+        &h.ctx,
+        old.clone(),
+        None,
+        Publication::confirmed(&old).unwrap(),
+    );
+    h.wait("Save As elsewhere", |s| s.exported.is_some());
+    assert_eq!(h.studio.take_export(), Some(old.clone()));
+    let original = std::fs::read(&old).unwrap();
+
+    h.studio.set_save_location(Some(folder.clone()), old_folder);
+    let expected = folder.join(format!("{}.mp4", h.studio.title));
+    h.key(Key::S, Modifiers::COMMAND);
+    h.wait("save to current recording folder", |s| s.exported.is_some());
+    assert_eq!(h.studio.take_export(), Some(expected.clone()));
+    h.studio.doc.project.muted = true;
+    h.key(Key::S, Modifiers::COMMAND);
+    h.wait("save the new revision to the same path", |s| {
+        s.exported.is_some()
+    });
+    assert_eq!(h.studio.take_export(), Some(expected.clone()));
+    assert_eq!(Media::open(&expected).unwrap().audio_streams, 0);
+    assert_eq!(std::fs::read(&old).unwrap(), original);
+
+    h.studio
+        .set_save_location(Some(folder.join("missing")), folder);
+    assert!(h.studio.default_destination().is_none());
+}
+
+#[test]
+fn alt_wheel_zooms_the_timeline_at_the_pointer() {
+    let fixture = Fixture::new(10);
+    let mut h = Harness::new(&fixture);
+    let anchor = h.on_timeline(4., 0.);
+    let wheel = |delta| Input::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0., delta),
+        modifiers: Modifiers::ALT,
+    };
+    h.frame_with_modifiers(vec![Input::PointerMoved(anchor), wheel(3.)], Modifiers::ALT);
+    h.click(anchor);
+    assert!((h.studio.time() - 4.).abs() < 0.02);
+    h.click(h.on_timeline(7., 0.));
+    assert!((h.studio.time() - (4. + 3. / 1.1_f64.powi(3))).abs() < 0.02);
+    h.frame_with_modifiers(
+        vec![Input::PointerMoved(anchor), wheel(-3.)],
+        Modifiers::ALT,
+    );
+    h.click(h.on_timeline(7., 0.));
+    assert!((h.studio.time() - 7.).abs() < 0.02);
 }
 
 #[test]

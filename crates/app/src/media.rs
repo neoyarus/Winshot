@@ -228,6 +228,7 @@ impl Host {
             ),
             name,
             sharing: None,
+            upload: None,
             initial_frame: Some(frame),
         });
         Ok(())
@@ -263,6 +264,7 @@ struct VideoEditor {
     state: VideoState,
     name: String,
     sharing: Option<share::Share>,
+    upload: Option<winshot_upload::UploadSettings>,
     initial_frame: Option<Region>,
 }
 enum VideoState {
@@ -366,6 +368,10 @@ impl View for VideoEditor {
             let keys = crate::settings::canvas_shortcuts(&host.prefs);
             studio.set_command_keys(keys.undo, keys.redo);
         }
+        studio.set_save_location(
+            host.prefs.path("recordingSaveDirectory"),
+            host.paths.save_dir(&host.prefs),
+        );
         let command = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| studio.show_window(ui))
@@ -388,8 +394,17 @@ impl View for VideoEditor {
                     studio.copied();
                     ctx.request_repaint();
                 }
+                StudioAction::RequestUpload => {
+                    let settings = host.upload_settings();
+                    let ready = host.check_studio_upload(&settings);
+                    self.upload = ready.is_ok().then_some(settings);
+                    studio.prepare_upload(ctx, ready);
+                    ctx.request_repaint();
+                }
                 StudioAction::Upload(file) => {
-                    host.upload_media_with_lease(file.path().to_owned(), file)?;
+                    if let Some(settings) = self.upload.take() {
+                        host.upload_studio_file(settings, file)?;
+                    }
                 }
                 StudioAction::Reveal(path) => platform::reveal(&path)?,
                 StudioAction::Share(path) => {
