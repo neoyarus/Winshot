@@ -80,7 +80,39 @@ fn mosaic(source: PixmapRef<'_>, region: Rect, bounds: Rect) -> Option<Pixmap> {
     if (ow, oh) == (sw, sh) {
         return Some(small);
     }
-    resize(small.as_ref(), Rect::new(0., 0., sw.into(), sh.into()), ow, oh, false)
+    expand_mosaic(small.as_ref(), ow, oh)
+}
+
+fn expand_mosaic(source: PixmapRef<'_>, w: u32, h: u32) -> Option<Pixmap> {
+    let (sw, sh) = (source.width() as usize, source.height() as usize);
+    let (w, h) = (w as usize, h as usize);
+    // Use the same inverse f32 transform and pixel centers as tiny-skia.
+    let inverse =
+        tiny_skia::Transform::from_scale((w as f64 / sw as f64) as f32, (h as f64 / sh as f64) as f32).invert()?;
+    let runs = |len, step, limit| {
+        let sampled: Vec<_> = (0..len).map(|i| (((i as f32 + 0.5) * step) as usize).min(limit)).collect();
+        sampled.chunk_by(|a, b| a == b).map(|run| (run[0], run.len())).collect::<Vec<_>>()
+    };
+    let columns = runs(w, inverse.sx, sw - 1);
+    let rows = runs(h, inverse.sy, sh - 1);
+    let mut expanded = Pixmap::new(w as u32, h as u32)?;
+    let mut rest = expanded.data_mut().as_chunks_mut::<4>().0;
+    let bands: Vec<_> = rows
+        .into_iter()
+        .map(|(y, count)| (y, rest.split_off_mut(..count * w).expect("complete output rows")))
+        .collect();
+    let source = source.data().as_chunks::<4>().0;
+    bands.into_par_iter().for_each(|(y, band)| {
+        let (first, remaining) = band.split_at_mut(w);
+        let mut row = &mut *first;
+        for &(x, count) in &columns {
+            row.split_off_mut(..count).expect("complete output columns").fill(source[y * sw + x]);
+        }
+        for row in remaining.chunks_exact_mut(w) {
+            row.copy_from_slice(first);
+        }
+    });
+    Some(expanded)
 }
 
 /// Clamp the sampling position at the image edge when a censor extends outside it.
@@ -163,4 +195,24 @@ fn erase(source: PixmapRef<'_>, region: Rect, scale: f64, w: u32, h: u32) -> Opt
         }
     });
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mosaic_expansion_matches_nearest_neighbor_rasterization() {
+        for (sw, sh, w, h) in [(1, 1, 63, 51), (3, 5, 80, 115), (7, 13, 34, 95), (127, 17, 4179, 567)] {
+            let mut source = Pixmap::new(sw, sh).unwrap();
+            for (i, p) in source.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let a = (i * 61) as u8;
+                *p = [a / 2, a / 3, a, a];
+            }
+            let region = Rect::new(0., 0., sw.into(), sh.into());
+            let expected = resize(source.as_ref(), region, w, h, false).unwrap();
+            let expanded = expand_mosaic(source.as_ref(), w, h).unwrap();
+            assert_eq!(expanded.data(), expected.data(), "{sw}×{sh} → {w}×{h}");
+        }
+    }
 }

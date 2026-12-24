@@ -256,7 +256,7 @@ fn boundary_strength_matches_wpf_before_rounding_and_breaks_ties_toward_the_orig
             Rgba([0, 0, 0, 255])
         }
     });
-    let index = BoundarySnapIndex::new(&sample).unwrap();
+    let index = BoundarySnapIndex::new(sample.into()).unwrap();
     // 60% support but a mean of 27.99958. Rounding each distance made it 28.
     assert_eq!(index.vertical(1., 0., 9., 1.), None);
     let hit = index
@@ -278,7 +278,7 @@ fn snapping_uses_origin_scale_span_and_support() {
         }
         Rgba([v, v, v, 255])
     });
-    let index = BoundarySnapIndex::new(&image).unwrap();
+    let index = BoundarySnapIndex::new(image.into()).unwrap();
     let rect = [5.0, 15.0, 20.0, 15.0];
     let v = index.nearest_vertical(rect, 17.0, 17.0, 26.0, 3.0).unwrap();
     let h = index
@@ -299,7 +299,7 @@ fn snapping_uses_origin_scale_span_and_support() {
             .nearest_vertical([0.0; 4], 11.0, 15.0, 29.0, 2.0)
             .is_none()
     );
-    assert!(BoundarySnapIndex::new(&RgbaImage::new(1, 1)).is_none());
+    assert!(BoundarySnapIndex::new(RgbaImage::new(1, 1).into()).is_none());
 }
 
 #[test]

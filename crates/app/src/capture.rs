@@ -170,8 +170,6 @@ pub struct Overlay {
     doc: Option<Document>,
     selected: Option<Region>,
     edges: Option<BoundarySnapIndex>,
-    index: Option<Task<Option<BoundarySnapIndex>>>,
-    adjust_after_index: Option<Region>,
     snapped_frame: Option<Task<RgbaImage>>,
     requested_frame: bool,
     recording: Option<RecordPanel>,
@@ -318,8 +316,6 @@ impl Overlay {
             doc: None,
             selected: None,
             edges: None,
-            index: None,
-            adjust_after_index: None,
             snapped_frame: None,
             requested_frame: false,
             recording: None,
@@ -336,10 +332,10 @@ impl Overlay {
     }
     fn set_image(&mut self, image: RgbaImage, prefs: &Prefs) {
         self.image = Arc::new(image);
-        self.index = prefs.flag("boundarySnapEnabled", true).then(|| {
-            let copy = self.image.clone();
-            Task::start(move || Ok(BoundarySnapIndex::new(&copy)))
-        });
+        self.edges = prefs
+            .flag("boundarySnapEnabled", true)
+            .then(|| BoundarySnapIndex::new(self.image.clone()))
+            .flatten();
     }
     pub fn fixture(image: RgbaImage, selection: Option<Region>, prefs: &Prefs) -> Self {
         let desktop = Region::new(0, 0, image.width(), image.height());
@@ -402,7 +398,6 @@ impl Overlay {
         }
     }
     fn select(&mut self, host: &mut Host) -> Result<Option<Edit>> {
-        self.adjust_after_index = None;
         self.copy_clicks = Default::default();
         let Some(rect) = self.selection.rect else {
             self.doc = None;
@@ -482,31 +477,27 @@ impl Overlay {
     }
 
     fn adjust_selection(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<()> {
-        let Some(rect) = self.selected else {
+        if self.selected.is_none() {
+            return Ok(());
+        }
+        if self.edges.is_none() {
+            self.edges = BoundarySnapIndex::new(self.image.clone());
+        }
+        let Some(edges) = &self.edges else {
+            self.set_status(ctx, "Could not analyze selection edges", true);
             return Ok(());
         };
-        if let Some(edges) = self.edges.as_ref() {
-            let bounds = Region::new(0, 0, self.desktop.w, self.desktop.h);
-            let message = match self.selection.auto_adjust(edges, bounds) {
-                Some(Adjustment::Adjusted) => {
-                    self.select(host)?;
-                    "Selection adjusted"
-                }
-                Some(Adjustment::Aligned) => "Selection is already aligned",
-                Some(Adjustment::NoEdges) => "No nearby edges found",
-                None => return Ok(()),
-            };
-            self.set_status(ctx, message, false);
-        } else {
-            if self.adjust_after_index != Some(rect) {
-                self.set_status(ctx, "Detecting nearby edges…", false);
+        let bounds = Region::new(0, 0, self.desktop.w, self.desktop.h);
+        let message = match self.selection.auto_adjust(edges, bounds) {
+            Some(Adjustment::Adjusted) => {
+                self.select(host)?;
+                "Selection adjusted"
             }
-            self.adjust_after_index = Some(rect);
-            if self.index.is_none() {
-                let image = self.image.clone();
-                self.index = Some(Task::start(move || Ok(BoundarySnapIndex::new(&image))));
-            }
-        }
+            Some(Adjustment::Aligned) => "Selection is already aligned",
+            Some(Adjustment::NoEdges) => "No nearby edges found",
+            None => return Ok(()),
+        };
+        self.set_status(ctx, message, false);
         Ok(())
     }
     fn perform(&mut self, action: Edit, ctx: &egui::Context, host: &mut Host) -> Result<Flow> {
@@ -748,7 +739,7 @@ impl View for Overlay {
     fn layout(&self) -> Layout {
         Layout::float(
             Role::Overlay,
-            format!("Winshot · {}", tr("Capture")),
+            format!("Winshot Â· {}", tr("Capture")),
             self.desktop,
             true,
         )
@@ -791,25 +782,6 @@ impl Overlay {
             && self.doc.as_ref().is_some_and(Document::recognizing_text)
         {
             return self.perform(Edit::Close, ctx, host);
-        }
-        if let Some(task) = &self.index
-            && let Some(found) = task.poll()
-        {
-            self.edges = found.ok().flatten();
-            self.index = None;
-            if let Some(previous) = self.adjust_after_index.take()
-                && self.selection.rect == Some(previous)
-                && !self.selection.dragging()
-            {
-                if self.edges.is_some() {
-                    self.adjust_selection(ctx, host)?;
-                } else {
-                    self.set_status(ctx, "Could not analyze selection edges", true);
-                }
-            }
-        }
-        if self.index.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(32));
         }
         // A snapped window may be partially covered. Only request its own
         // frame when the user chooses Beautify for that exact selection.
@@ -1401,25 +1373,10 @@ mod tests {
     }
 
     #[test]
-    fn adjusting_reports_progress_and_results_at_the_top_of_the_overlay() -> Result<()> {
+    fn adjusting_without_drag_snapping_reports_results_at_the_top_of_the_overlay() -> Result<()> {
         let (_folder, mut host, mut overlay) = fixture(Some(SELECTION))?;
         overlay.fixture_document(&mut host)?;
         let ctx = egui::Context::default();
-        let (hold, worker) = crossbeam_channel::bounded::<()>(1);
-        overlay.index = Some(Task::start(move || {
-            let _ = worker.recv();
-            Ok(None)
-        }));
-        frame(&ctx, &mut host, &mut overlay, vec![key(Key::S, true)])?;
-        let (_, output) = frame(&ctx, &mut host, &mut overlay, vec![key(Key::S, false)])?;
-        assert!(overlay.adjust_after_index.is_some());
-        let pos = text_at(&output, &tr("Detecting nearby edges…")).unwrap();
-        assert_eq!(pos.y, 46.);
-        assert!((pos.x - DESKTOP[0] as f32 / 2.).abs() < 120.);
-
-        drop(hold);
-        overlay.index = None;
-        overlay.adjust_after_index = None;
         let card = Region::new(153, 130, 267, 170);
         let image = RgbaImage::from_fn(DESKTOP[0], DESKTOP[1], |x, y| {
             let gray = if card.contains(x as i32, y as i32) {
@@ -1429,14 +1386,18 @@ mod tests {
             };
             Rgba([gray, gray, gray, 255])
         });
-        overlay.edges = BoundarySnapIndex::new(&image);
+        overlay.set_image(image, &host.prefs);
+        assert!(overlay.edges.is_none());
         for label in [
             "Selection adjusted",
             "Selection is already aligned",
             "No nearby edges found",
         ] {
             if label == "No nearby edges found" {
-                overlay.edges = BoundarySnapIndex::new(&overlay.image);
+                overlay.set_image(
+                    RgbaImage::from_pixel(DESKTOP[0], DESKTOP[1], Rgba([28, 31, 34, 255])),
+                    &host.prefs,
+                );
             }
             frame(&ctx, &mut host, &mut overlay, vec![key(Key::S, true)])?;
             let (_, output) = frame(&ctx, &mut host, &mut overlay, vec![key(Key::S, false)])?;

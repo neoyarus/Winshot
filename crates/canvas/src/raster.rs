@@ -1,6 +1,5 @@
 //! A drawing surface over a tiny-skia pixmap, in canvas units.
 
-use rayon::prelude::*;
 use tiny_skia::{
     BlendMode, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint,
     PixmapRef, Shader, SpreadMode, Stroke, StrokeDash, Transform,
@@ -270,44 +269,6 @@ pub(crate) fn dots_along(points: &[Pt], count: usize, omit_end: bool, offset: f6
 
 /// Three box passes approximating a Gaussian, extending the edge pixels outward.
 pub(crate) fn blur(pixmap: &mut Pixmap, sigma: f64) {
-    let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
-    let mut small = (4.0 * sigma * sigma + 1.0).sqrt().floor() as i64;
-    small -= i64::from(small % 2 == 0);
-    let s = small as f64;
-    let small_passes =
-        ((12.0 * sigma * sigma - 3.0 * s * s - 12.0 * s - 9.0) / (-4.0 * s - 4.0)).round_ties_even() as i64;
-    // Lines run along rows, so the vertical pass works on a transposed copy.
-    let mut data = pixmap.data().to_vec();
-    let mut turned = vec![0u8; data.len()];
-    for pass in 0..3 {
-        let radius = ((if pass < small_passes { small } else { small + 2 }) - 1) / 2;
-        if radius < 1 {
-            continue;
-        }
-        box_rows(&data, &mut turned, w, h, radius as usize);
-        box_rows(&turned, &mut data, h, w, radius as usize);
-    }
-    pixmap.data_mut().copy_from_slice(&data);
-}
-
-/// Blurs each row of `src` and writes it as a column of `dst`.
-fn box_rows(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
-    let diameter = (radius * 2 + 1) as u32;
-    let mut rows = vec![0u8; src.len()];
-    rows.par_chunks_exact_mut(w * 4).zip(src.par_chunks_exact(w * 4)).for_each(|(out, row)| {
-        for c in 0..4 {
-            let at = |i: isize| row[i.clamp(0, w as isize - 1) as usize * 4 + c] as u32;
-            let mut sum = at(0) * (radius as u32 + 1) + (1..=radius as isize).map(at).sum::<u32>();
-            for x in 0..w {
-                out[x * 4 + c] = ((sum + diameter / 2) / diameter) as u8;
-                sum = sum + at((x + radius + 1) as isize) - at(x as isize - radius as isize);
-            }
-        }
-    });
-    dst.par_chunks_exact_mut(h * 4).enumerate().for_each(|(x, column)| {
-        for (y, p) in column.chunks_exact_mut(4).enumerate() {
-            let i = (y * w + x) * 4;
-            p.copy_from_slice(&rows[i..i + 4]);
-        }
-    });
+    let width = pixmap.width() as usize;
+    winshot_imaging::gaussian_blur_rgba(pixmap.data_mut(), width, sigma);
 }
