@@ -181,6 +181,7 @@ pub struct Host {
     pub suspended: bool,
     pub stop_requested: bool,
     pub(crate) recording_start: Option<winshot_recording::StartCancellation>,
+    pub(crate) device_timing: Option<winshot_vision::DeviceTiming>,
     pub update_busy: bool,
     pub pending_update: Option<winshot_update::PreparedUpdate>,
     pub(crate) restart_requested: bool,
@@ -230,6 +231,7 @@ impl Host {
             suspended: false,
             stop_requested: false,
             recording_start: None,
+            device_timing: None,
             update_busy: false,
             pending_update: None,
             restart_requested: false,
@@ -656,6 +658,10 @@ impl Host {
         }
         self.poll_writes();
         self.cleanup();
+        if let Some(timing) = &self.device_timing {
+            timing
+                .set_busy(self.capture_busy() || self.recording_start.is_some() || self.jobs != 0);
+        }
         if let Some(tray) = &self.tray {
             tray.protect_pending_work(self.needs_shutdown_wait());
         }
@@ -672,6 +678,9 @@ impl Host {
     }
     fn run(&mut self) -> Result<()> {
         self.gpu.prepare();
+        if !self.isolated {
+            self.device_timing = Some(winshot_vision::DeviceTiming::start(&self.paths.data));
+        }
         let mut rest: Option<Instant> = None;
         loop {
             self.tick();

@@ -1,19 +1,27 @@
 use crate::{
     Rect,
-    geometry::tiles,
-    inference::{Model, bgr_tile, run, with_model},
+    geometry::rectangular_tiles,
+    inference::{GPU_LARGE, Model, bgr_tile, gpu_size, run, with_model},
 };
 use anyhow::{Result, ensure};
 use image::RgbaImage;
 
 pub(crate) fn detect(image: &RgbaImage) -> Result<Vec<Rect>> {
-    with_model(Model::Text, |session| {
+    with_model(Model::Text, |session, gpu| {
         let mut boxes = Vec::new();
         let mut count = 0;
-        for tile in tiles(image.width(), image.height(), 1920, 96) {
+        let size = if gpu { GPU_LARGE } else { (1920, 1920) };
+        for tile in rectangular_tiles(image.width(), image.height(), size, 96) {
             count += 1;
-            let width = tile.width.next_multiple_of(32) as usize;
-            let height = tile.height.next_multiple_of(32) as usize;
+            let (width, height) = if gpu {
+                gpu_size(tile.width, tile.height)
+            } else {
+                (
+                    tile.width.next_multiple_of(32),
+                    tile.height.next_multiple_of(32),
+                )
+            };
+            let (width, height) = (width as usize, height as usize);
             let data = bgr_tile(image, tile, (width, height), [127.5; 3], 1. / 127.5);
             let output = run(session, data, 1, width, height)?;
             let (_, values) = output[0].try_extract_tensor::<f32>()?;

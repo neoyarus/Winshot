@@ -113,7 +113,16 @@ pub(crate) fn tiles(
     size: u32,
     overlap: u32,
 ) -> impl Iterator<Item = Rect> {
-    let spans = move |length: u32| {
+    rectangular_tiles(width, height, (size, size), overlap)
+}
+
+pub(crate) fn rectangular_tiles(
+    width: u32,
+    height: u32,
+    size: (u32, u32),
+    overlap: u32,
+) -> impl Iterator<Item = Rect> {
+    let spans = move |length: u32, size: u32| {
         let count = length
             .saturating_sub(overlap)
             .div_ceil(size - overlap)
@@ -124,7 +133,8 @@ pub(crate) fn tiles(
             (offset as u32, span)
         })
     };
-    spans(height).flat_map(move |(y, h)| spans(width).map(move |(x, w)| Rect::new(x, y, w, h)))
+    spans(height, size.1)
+        .flat_map(move |(y, h)| spans(width, size.0).map(move |(x, w)| Rect::new(x, y, w, h)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
