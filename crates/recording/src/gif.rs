@@ -1,7 +1,7 @@
 //! Streaming GIF89a writer. Each frame stores only its changed rectangle with its own palette.
 
 use anyhow::{Result, ensure};
-use std::{collections::HashMap, io::Write};
+use std::io::Write;
 
 const BINS: usize = 1 << 15;
 
@@ -211,7 +211,7 @@ fn quantize(colours: &[[u64; 4]]) -> (Vec<[u8; 3]>, Vec<u8>) {
 
 struct Lzw<'a> {
     out: &'a mut Vec<u8>,
-    codes: HashMap<u32, u16>,
+    codes: Vec<u32>,
     min_width: u32,
     width: u32,
     next: u16,
@@ -222,11 +222,14 @@ struct Lzw<'a> {
 }
 
 impl<'a> Lzw<'a> {
+    const TABLE_BITS: u32 = 13;
+    const TABLE_SIZE: usize = 1 << Self::TABLE_BITS;
+
     fn new(out: &'a mut Vec<u8>, min_width: u32) -> Self {
         out.push(min_width as u8);
         let mut lzw = Self {
             out,
-            codes: HashMap::with_capacity(4096),
+            codes: vec![0; Self::TABLE_SIZE],
             min_width,
             width: 0,
             next: 0,
@@ -241,7 +244,7 @@ impl<'a> Lzw<'a> {
     }
 
     fn reset(&mut self) {
-        self.codes.clear();
+        self.codes.fill(0);
         self.width = self.min_width + 1;
         self.next = (1 << self.min_width) + 2;
     }
@@ -252,13 +255,19 @@ impl<'a> Lzw<'a> {
             return;
         };
         let key = u32::from(prefix) << 8 | u32::from(index);
-        if let Some(&code) = self.codes.get(&key) {
-            self.prefix = Some(code);
-            return;
+        let mut slot = (key.wrapping_mul(0x9e37_79b1) >> (32 - Self::TABLE_BITS)) as usize;
+        // The 12-bit dictionary occupies less than half the table even before a reset.
+        while self.codes[slot] != 0 {
+            let entry = self.codes[slot];
+            if entry >> 12 == key {
+                self.prefix = Some((entry & 0xfff) as u16);
+                return;
+            }
+            slot = (slot + 1) & (Self::TABLE_SIZE - 1);
         }
         self.emit(prefix);
         if self.next < 4096 {
-            self.codes.insert(key, self.next);
+            self.codes[slot] = (key << 12) | u32::from(self.next);
             self.next += 1;
             if u32::from(self.next) > 1 << self.width {
                 self.width += 1;
@@ -370,6 +379,27 @@ mod tests {
     fn needs_a_frame() {
         assert!(GifWriter::new(Vec::new(), 4, 4).unwrap().finish(1).is_err());
         assert!(GifWriter::new(Vec::new(), 0, 4).is_err());
+    }
+
+    #[test]
+    fn a_full_lzw_dictionary_preserves_every_index_after_reset() {
+        let mut random = 1u32;
+        let bgra: Vec<_> = (0..128 * 128)
+            .flat_map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                let value = random as u8;
+                [value & 0xc0, (value & 0x38) << 2, (value & 7) << 5, 255]
+            })
+            .collect();
+        let mut gif = GifWriter::new(Vec::new(), 128, 128).unwrap();
+        gif.frame(&bgra, 0).unwrap();
+        let frames = decode(gif.finish(10).unwrap());
+        assert_eq!(frames.len(), 1);
+        for (decoded, source) in frames[0].buffer().pixels().zip(bgra.chunks_exact(4)) {
+            assert_eq!(decoded.0, [source[2], source[1], source[0], 255]);
+        }
     }
 
     #[test]

@@ -483,7 +483,9 @@ impl Studio {
             let (post, closing) = (self.post(ctx), self.closing.clone());
             std::thread::spawn(move || {
                 let loaded = Track::load(&media, &closing).map(|track| {
-                    let peaks = track.peaks(2400, media.duration);
+                    let peaks = track
+                        .peaks(2400, media.duration, &closing)
+                        .unwrap_or_default();
                     (Arc::new(track), peaks)
                 });
                 if !closing.load(Ordering::Relaxed) {
