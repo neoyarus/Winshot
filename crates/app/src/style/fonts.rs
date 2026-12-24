@@ -1,12 +1,79 @@
 //! Windows font fallbacks for content in a different language from the UI.
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use egui::{Context, FontData, FontFamily, Id};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    path::Path,
+    sync::{LazyLock, Mutex},
+};
+use windows_sys::Win32::{
+    Foundation::CloseHandle,
+    Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ},
+    System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY},
+};
 
 pub(super) fn directory() -> std::path::PathBuf {
     std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| r"C:\Windows".into())
         .join("Fonts")
+}
+
+struct MappedFont {
+    _file: File,
+    bytes: &'static [u8],
+}
+
+impl MappedFont {
+    fn open(path: &Path) -> Option<Self> {
+        let file = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path)
+            .ok()?;
+        let len = isize::try_from(file.metadata().ok()?.len()).ok()? as usize;
+        unsafe {
+            let mapping = CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            if mapping.is_null() {
+                return None;
+            }
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+            CloseHandle(mapping);
+            if view.Value.is_null() {
+                return None;
+            }
+            // The mapping stays valid until exit. The cached file handle denies writes.
+            let bytes = std::slice::from_raw_parts(view.Value.cast(), len);
+            Some(Self { _file: file, bytes })
+        }
+    }
+}
+
+pub(super) fn system_font(name: &'static str) -> Option<FontData> {
+    // egui can use static bytes directly instead of cloning the file per window.
+    static FONTS: LazyLock<Mutex<HashMap<&str, MappedFont>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut fonts = FONTS.lock().unwrap();
+    if let Some(font) = fonts.get(name) {
+        return Some(FontData::from_static(font.bytes));
+    }
+    let path = directory().join(name);
+    if let Some(font) = MappedFont::open(&path) {
+        let data = FontData::from_static(font.bytes);
+        fonts.insert(name, font);
+        return Some(data);
+    }
+    drop(fonts);
+    fs::read(path).ok().map(FontData::from_owned)
 }
 
 const GROUPS: [&[&str]; 7] = [
@@ -60,7 +127,7 @@ pub fn ensure_script_fonts(ctx: &Context, text: &str) {
             continue;
         }
         for &name in names {
-            if let Ok(data) = std::fs::read(directory().join(name)) {
+            if let Some(data) = system_font(name) {
                 let families = [FontFamily::Proportional, FontFamily::Monospace]
                     .into_iter()
                     .map(|family| InsertFontFamily {
@@ -68,7 +135,7 @@ pub fn ensure_script_fonts(ctx: &Context, text: &str) {
                         priority: FontPriority::Lowest,
                     })
                     .collect();
-                ctx.add_font(FontInsert::new(name, FontData::from_owned(data), families));
+                ctx.add_font(FontInsert::new(name, data, families));
                 ctx.request_repaint();
                 break;
             }
@@ -79,6 +146,16 @@ pub fn ensure_script_fonts(ctx: &Context, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_share_the_same_font_bytes() {
+        let file = "segoeui.ttf";
+        let original = fs::read(directory().join(file)).unwrap();
+        let first = system_font(file).unwrap();
+        let second = system_font(file).unwrap();
+        assert!(std::ptr::eq(first.as_ref(), second.as_ref()));
+        assert_eq!(first.as_ref(), original);
+    }
 
     #[test]
     fn both_families_can_show_recognized_text_in_other_scripts() {
