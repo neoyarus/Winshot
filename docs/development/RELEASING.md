@@ -54,6 +54,7 @@ that helps.
 |---|---|
 | `Winshot.exe` | `crates/app`, built with `WINSHOT_VERSION=<version>` |
 | `WinshotRust-Apply.exe` | `crates/update`, with the C runtime linked in, because it runs from a folder without DLLs |
+| `WinshotRust-Elevated.exe` | `crates/elevated`, with the C runtime linked in so the protected copy can run on its own |
 | `onnxruntime.dll` | NuGet package Microsoft.ML.OnnxRuntime.DirectML 1.24.4 |
 | `DirectML.dll` | NuGet package Microsoft.AI.DirectML 1.15.4 |
 | `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` | The Visual Studio build tools' redistributable folder. ONNX Runtime needs all four. |
@@ -69,6 +70,7 @@ that helps.
 - `fetch-models.ps1` keeps models that are already there. It checks downloads against pinned hashes, but not a model
   that is already converted to FP16.
 - The build stops if a program isn't x64, or needs a DLL that neither Windows nor the installer has.
+  The helper and applier must use only Windows DLLs.
 - Packaging compiles into `target\package` and `target\package-static`, apart from the developer's builds. It keeps the
   Windows account name out of the source paths in the programs. `--locked` stops it when `Cargo.lock` is out of date.
 
@@ -109,6 +111,19 @@ download with its publisher's checksum. `licenses\ffmpeg\BUILD.txt` records the 
 - `/RELAUNCH=1` starts Winshot afterwards. The in-app updater passes it.
 - Uninstalling keeps settings, history and recordings. It removes the launch-at-login entry only if that entry starts
   this copy.
+
+### Optional administrator helper
+
+The app component includes `WinshotRust-Elevated.exe`, so component updates can add it to older installations.
+Setup only copies the file. Enabling the feature in Settings requires a signed release manifest for the installed
+version and UAC consent. An unsigned local build can test packaging without installing the helper.
+The native package check uses copies of the shipped executables and a temporary test signature to exercise the
+Windows pipe and file verification. Follow the [interactive checks](../../crates/elevated/README.md#interactive-verification)
+on a signed release to cover consent, recording over elevated apps, upgrades and removal.
+
+The protected copy lives at `%ProgramFiles%\Winshot Rust\WinshotRust-Elevated.exe`. During uninstall, that copy
+checks for the current user's scheduled task with `--is-installed`. Only a successful check triggers `--uninstall`,
+which asks for UAC consent to remove the task. The test installer skips both commands.
 
 ### Kept apart from the WPF edition
 

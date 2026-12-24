@@ -247,6 +247,10 @@
 "Show floating thumbnail after capture" = "Visa flytande miniatyrbild efter f\U00E5ngst";
 "Launch at login" = "Starta vid inloggning";
 "Run as administrator" = "Kör som administratör";
+"Connected" = "Ansluten";
+"Disconnected" = "Frånkopplad";
+"Retry" = "Försök igen";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows ber en gång om tillstånd att installera ett hjälpprogram. Då fungerar genvägar, överlägg vid inspelning och rullfångst även i appar som körs som administratör. Winshot behåller sina vanliga behörigheter.";
 "Show snap alignment guides" = "Visa f\U00E4stlinjer";
 "Snap selection edges to image boundaries" = "F\U00E4st markeringskanter mot bildgr\U00E4nser";
 "Enhance browser and Electron element snapping" = "F\U00F6rb\U00E4ttra elementf\U00E5ngst f\U00F6r webbl\U00E4sare och Electron";

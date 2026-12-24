@@ -240,6 +240,10 @@
 "Show floating thumbnail after capture" = "பிடிப்புக்குப் பிறகு மிதக்கும் சிறுபடத்தைக் காட்டு";
 "Launch at login" = "உள்நுழையும்போது தொடங்கு";
 "Run as administrator" = "நிர்வாகியாக இயக்கு";
+"Connected" = "இணைக்கப்பட்டது";
+"Disconnected" = "இணைப்பு துண்டிக்கப்பட்டது";
+"Retry" = "மீண்டும் முயலவும்";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "உதவி நிரலை நிறுவ Windows ஒருமுறை மட்டும் அனுமதி கேட்கும். அதன்பின் நிர்வாகியாக இயங்கும் செயலிகளிலும் குறுக்குவழிகள், பதிவின் மேல் தோன்றும் குறியீடுகள் மற்றும் உருள் பிடிப்பு வேலை செய்யும். Winshot வழக்கமான அனுமதிகளுடன் தொடர்ந்து இயங்கும்.";
 "Show snap alignment guides" = "ஒட்டு சீரமைப்பு வழிகாட்டிகளைக் காட்டு";
 "Snap selection edges to image boundaries" = "தேர்வின் விளிம்புகளைப் படத்தின் எல்லைகளுக்கு ஒட்டவை";
 "Capture mouse cursor in screenshot" = "திரைப்பிடிப்பில் சுட்டியைப் பிடி";

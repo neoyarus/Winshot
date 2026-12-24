@@ -233,6 +233,10 @@
 "Show floating thumbnail after capture" = "キャプチャ後にフローティングサムネイルを表示";
 "Launch at login" = "ログイン時に起動";
 "Run as administrator" = "管理者として実行";
+"Connected" = "接続済み";
+"Disconnected" = "未接続";
+"Retry" = "再試行";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "ヘルパーのインストール時に一度だけ Windows が許可を求めます。管理者として実行中のアプリでもショートカット、録画時のオーバーレイ、スクロールキャプチャが使えるようになります。Winshot 本体は通常の権限で動作します。";
 "Show snap alignment guides" = "スナップ整列ガイドを表示";
 "Snap selection edges to image boundaries" = "選択範囲の端を画像の境界にスナップ";
 "Enhance browser and Electron element snapping" = "ブラウザと Electron の要素スナップを強化";

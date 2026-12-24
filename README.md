@@ -73,7 +73,11 @@ Studio supports cuts, speed changes, freezes, zooms, titles, blur, camera placem
 
 ### Windows integration
 
-The Rust app uses Win32, Windows Graphics Capture, Media Foundation, DirectWrite and an egui interface rendered through Direct3D 12 or a software fallback. The original icons and 40 language tables are embedded. It runs with the signed-in user's privileges. The earlier optional administrator helper is absent, so input over elevated apps and protected Windows desktops is subject to normal Windows restrictions.
+The Rust app uses Win32, Windows Graphics Capture, Media Foundation, DirectWrite and an egui interface rendered through Direct3D 12 or a software fallback. The original icons and 40 language tables are embedded.
+
+To use shortcuts, recording effects and scrolling capture over administrator windows, turn on **Settings → General → Run as administrator**. The option appears for accounts that can approve elevation for themselves while Winshot runs with normal permissions. Windows asks once to install a separate helper. Winshot itself keeps its normal permissions. Secure desktops such as the UAC prompt remain outside capture.
+
+The helper requires a [signed Rust release](docs/development/RELEASING.md#optional-administrator-helper). Winshot verifies the installed files before requesting consent. The Rust edition has its own opt-in, separate from older Winshot installations. If the helper disconnects, ordinary shortcuts return automatically. Use **Retry** to reconnect. Turning the option off stops the helper. Uninstalling Winshot offers to remove its scheduled task.
 
 The app accepts local image, video and `.winshot` paths and the commands `--capture`, `--fullscreen`, `--history`, `--record`, `--stop-recording` and `--settings`. The installer offers `winshot://` link handling. File associations and the Rust login entry are managed separately from the previous edition.
 

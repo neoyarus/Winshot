@@ -4,6 +4,7 @@
 //! is held, and drops everything else at once.
 
 mod shapes;
+mod streams;
 use crate::{clock, config::Region, sidecar::SidecarWriter};
 use anyhow::{Context, Result, anyhow};
 use std::{
@@ -12,27 +13,14 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+pub use streams::{Input, RecentInputs, RecordingScope};
 use windows::Win32::{
     Foundation::{LPARAM, LRESULT, POINT, WPARAM},
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 use windows::core::PCWSTR;
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Input {
-    /// A button went down, in screen pixels. `ring` is false for buttons that get no highlight.
-    Click {
-        time: i64,
-        x: i32,
-        y: i32,
-        ring: bool,
-    },
-    Shortcut {
-        time: i64,
-        keys: Vec<String>,
-    },
-}
+use winshot_elevated::RecordingEvent;
 
 /// Screen coordinates on this thread become physical pixels on every monitor.
 pub fn use_physical_pixels() {
@@ -146,22 +134,23 @@ fn with_handler(action: impl FnOnce(&mut Handler)) {
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
-    let ring = match message.0 as u32 {
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN => Some(true),
-        WM_MBUTTONDOWN | WM_XBUTTONDOWN => Some(false),
+    let button = match message.0 as u32 {
+        WM_LBUTTONDOWN => Some(1),
+        WM_RBUTTONDOWN => Some(2),
+        WM_MBUTTONDOWN => Some(3),
+        WM_XBUTTONDOWN => Some(4),
         _ => None,
     };
     if code >= 0
-        && let Some(ring) = ring
+        && let Some(button) = button
     {
         let point = unsafe { &*(data.0 as *const MSLLHOOKSTRUCT) }.pt;
         with_handler(|handler| {
-            (handler.send)(Input::Click {
-                time: clock::now(),
+            (handler.send)(Input::local(RecordingEvent::Click {
                 x: point.x,
                 y: point.y,
-                ring,
-            })
+                button,
+            }))
         });
     }
     unsafe { CallNextHookEx(None, code, message, data) }
@@ -172,11 +161,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM
         let key = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
         let down = matches!(message.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         with_handler(|handler| {
+            if down {
+                // Across an integrity change the local hook can miss a
+                // modifier release. Reconcile before interpreting any key.
+                handler
+                    .keys
+                    .refresh_modifiers(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 });
+            }
             if let Some(keys) = handler.keys.press(key.vkCode, key.scanCode, down, key_name) {
-                (handler.send)(Input::Shortcut {
-                    time: clock::now(),
-                    keys,
-                });
+                (handler.send)(Input::local(RecordingEvent::Shortcut { keys }));
             }
         });
     }
@@ -194,6 +187,17 @@ struct Keys {
 }
 
 impl Keys {
+    fn refresh_modifiers(&mut self, held: impl Fn(VIRTUAL_KEY) -> bool) {
+        let ctrl = [held(VK_LCONTROL), held(VK_RCONTROL)];
+        let alt = [held(VK_LMENU), held(VK_RMENU)];
+        let shift = [held(VK_LSHIFT), held(VK_RSHIFT)];
+        let win = [held(VK_LWIN), held(VK_RWIN)];
+        if (self.ctrl, self.alt, self.shift, self.win) != (ctrl, alt, shift, win) {
+            self.repeating = None;
+        }
+        (self.ctrl, self.alt, self.shift, self.win) = (ctrl, alt, shift, win);
+    }
+
     /// Returns the keys of a shortcut when this key completes one.
     fn press(
         &mut self,
@@ -245,30 +249,33 @@ impl Keys {
     }
 }
 
+const SPECIAL_KEYS: &[(VIRTUAL_KEY, &str)] = &[
+    (VK_BACK, "Backspace"),
+    (VK_TAB, "Tab"),
+    (VK_RETURN, "Enter"),
+    (VK_ESCAPE, "Esc"),
+    (VK_SPACE, "Space"),
+    (VK_PRIOR, "Page Up"),
+    (VK_NEXT, "Page Down"),
+    (VK_END, "End"),
+    (VK_HOME, "Home"),
+    (VK_LEFT, "←"),
+    (VK_UP, "↑"),
+    (VK_RIGHT, "→"),
+    (VK_DOWN, "↓"),
+    (VK_INSERT, "Insert"),
+    (VK_DELETE, "Delete"),
+    (VK_SNAPSHOT, "Print Screen"),
+    (VK_PAUSE, "Pause"),
+];
+
 fn key_name(key: u32, scan: u32) -> Option<String> {
-    let special = match VIRTUAL_KEY(key as u16) {
-        VK_BACK => "Backspace",
-        VK_TAB => "Tab",
-        VK_RETURN => "Enter",
-        VK_ESCAPE => "Esc",
-        VK_SPACE => "Space",
-        VK_PRIOR => "Page Up",
-        VK_NEXT => "Page Down",
-        VK_END => "End",
-        VK_HOME => "Home",
-        VK_LEFT => "←",
-        VK_UP => "↑",
-        VK_RIGHT => "→",
-        VK_DOWN => "↓",
-        VK_INSERT => "Insert",
-        VK_DELETE => "Delete",
-        VK_SNAPSHOT => "Print Screen",
-        VK_PAUSE => "Pause",
-        VIRTUAL_KEY(code @ 0x70..=0x87) => return Some(format!("F{}", code - 0x6f)),
-        _ => "",
-    };
-    if !special.is_empty() {
-        return Some(special.into());
+    let vk = VIRTUAL_KEY(key as u16);
+    if let Some((_, name)) = SPECIAL_KEYS.iter().find(|(code, _)| *code == vk) {
+        return Some((*name).into());
+    }
+    if let VIRTUAL_KEY(code @ 0x70..=0x87) = vk {
+        return Some(format!("F{}", code - 0x6f));
     }
     let mut text = [0; 8];
     let count = unsafe {
@@ -301,7 +308,7 @@ impl Tracker {
         poll_buttons: bool,
         editable: Option<Region>,
     ) -> Result<Self> {
-        let (send, inputs) = mpsc::channel();
+        let (send, inputs) = mpsc::channel::<Input>();
         let thread = thread::Builder::new()
             .name("winshot pointer".into())
             .spawn(move || {
@@ -310,8 +317,14 @@ impl Tracker {
                 let mut images = editable.map(shapes::Sampler::new);
                 loop {
                     match inputs.recv_timeout(Duration::from_millis(8)) {
-                        Ok(Input::Click { time, x, y, .. }) => sidecar.pointer(time, x, y, true)?,
-                        Ok(Input::Shortcut { time, keys }) => sidecar.key(time, keys.join("+")),
+                        Ok(input) => match input.event {
+                            RecordingEvent::Click { x, y, .. } => {
+                                sidecar.pointer(input.time, x, y, true)?;
+                            }
+                            RecordingEvent::Shortcut { keys } => {
+                                sidecar.key(input.time, keys.join("+"))
+                            }
+                        },
                         Err(RecvTimeoutError::Timeout) => {
                             let Some((x, y)) = pointer() else { continue };
                             let down = poll_buttons
@@ -397,6 +410,25 @@ mod tests {
         press(&mut keys, VK_LCONTROL.0.into(), false);
         press(&mut keys, VK_LSHIFT.0.into(), false);
         assert_eq!(press(&mut keys, LETTER, true).unwrap(), ["Alt", "C"]);
+    }
+
+    #[test]
+    fn a_release_over_an_administrator_window_cannot_turn_typing_into_shortcuts() {
+        let mut keys = Keys::default();
+        press(&mut keys, VK_LCONTROL.0.into(), true);
+        assert_eq!(press(&mut keys, LETTER, true).unwrap(), ["Ctrl", "C"]);
+        keys.refresh_modifiers(|_| false);
+        assert!(
+            keys.press(LETTER, 0, true, |_, _| panic!("plain typing"))
+                .is_none()
+        );
+        keys.refresh_modifiers(|vk| vk == VK_LWIN);
+        assert_eq!(press(&mut keys, LETTER, true).unwrap(), ["Win", "C"]);
+        keys.refresh_modifiers(|vk| vk == VK_LCONTROL || vk == VK_RMENU);
+        assert!(
+            keys.press(LETTER, 0, true, |_, _| panic!("AltGr typing"))
+                .is_none()
+        );
     }
 
     #[test]

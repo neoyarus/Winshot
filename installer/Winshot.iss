@@ -292,11 +292,34 @@ begin
       RegDeleteValue(HKEY_CURRENT_USER, RunKey, Name);
 end;
 
+{ A different user may own the only task on this PC. Both commands run as the uninstalling user,
+  from the protected folder. The helper identifies that user before requesting UAC consent. }
+procedure RemoveElevatedHelper;
+var
+  Folder, Helper: String;
+  ResultCode: Integer;
+begin
+  Folder := ExpandConstant('{commonpf64}\Winshot Rust');
+  Helper := AddBackslash(Folder) + 'WinshotRust-Elevated.exe';
+  if not FileExists(Helper) then Exit;
+  if not Exec(Helper, '--is-installed', Folder, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('Could not check the administrator helper: ' + SysErrorMessage(ResultCode));
+    Exit;
+  end;
+  if ResultCode <> 0 then Exit;
+  if Exec(Helper, '--uninstall', Folder, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Log(Format('Administrator helper uninstall returned %d.', [ResultCode]))
+  else
+    Log('Could not start administrator helper removal: ' + SysErrorMessage(ResultCode));
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   { User data (settings, history, recordings) is kept, like macshot keeps ~/Library data when the app is deleted. }
   if CurUninstallStep = usUninstall then
   begin
+    RemoveElevatedHelper;
     RemoveLinks;
     RemoveStartup('Winshot');
     RemoveStartup('WinshotRust');

@@ -236,6 +236,10 @@
 "Show floating thumbnail after capture" = "Yakalamadan sonra kayan küçük resim göster";
 "Launch at login" = "Oturum açılışında başlat";
 "Run as administrator" = "Yönetici olarak çalıştır";
+"Connected" = "Bağlı";
+"Disconnected" = "Bağlantı kesildi";
+"Retry" = "Yeniden dene";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows, yardımcı programı yüklemek için yalnızca bir kez onay ister. Böylece kısayollar, kayıt sırasında ekranda gösterilen işaretler ve kaydırmalı yakalama, yönetici olarak çalıştırılan uygulamalarda da çalışır. Winshot normal izinlerini korur.";
 "Show snap alignment guides" = "Hizalama kılavuzlarını göster";
 "Snap selection edges to image boundaries" = "Seçim kenarlarını görüntü sınırlarına yapıştır";
 "Capture mouse cursor in screenshot" = "Ekran görüntüsünde fare imlecini yakala";

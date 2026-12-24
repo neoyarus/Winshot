@@ -236,6 +236,10 @@
 "Show floating thumbnail after capture" = "عرض الصورة المصغرة العائمة بعد الالتقاط";
 "Launch at login" = "التشغيل عند تسجيل الدخول";
 "Run as administrator" = "تشغيل كمسؤول";
+"Connected" = "متصل";
+"Disconnected" = "غير متصل";
+"Retry" = "إعادة المحاولة";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "يطلب Windows إذنك مرة واحدة لتثبيت برنامج مساعد. بعدها تعمل الاختصارات وتراكبات التسجيل والالتقاط بالتمرير في التطبيقات التي تعمل بصفة مسؤول. يحتفظ Winshot بأذوناته العادية.";
 "Show snap alignment guides" = "عرض خطوط المحاذاة";
 "Snap selection edges to image boundaries" = "محاذاة حواف التحديد إلى حدود الصورة";
 "Capture mouse cursor in screenshot" = "التقاط مؤشر الفأرة في لقطة الشاشة";

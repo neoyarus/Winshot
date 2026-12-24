@@ -247,6 +247,10 @@
 "Show floating thumbnail after capture" = "Vis flydende miniature efter optagelse";
 "Launch at login" = "Start ved login";
 "Run as administrator" = "Kør som administrator";
+"Connected" = "Forbundet";
+"Disconnected" = "Ikke forbundet";
+"Retry" = "Prøv igen";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows beder én gang om tilladelse til at installere et hjælpeprogram. Genveje, visninger oven på optagelsen og rulleoptagelse virker så også i apps, der kører som administrator. Winshot beholder sine normale rettigheder.";
 "Show snap alignment guides" = "Vis fastg\U00F8relses-hj\U00E6lpelinjer";
 "Snap selection edges to image boundaries" = "Fastg\U00F8r markeringskanter til billedgr\U00E6nser";
 "Enhance browser and Electron element snapping" = "Forbedr browser- og Electron-elementfangst";

@@ -157,9 +157,10 @@ function Assert-Dependencies {
     foreach ($file in Get-ChildItem -LiteralPath $publish -Recurse -File | Where-Object { $_.Extension -in ".exe", ".dll" }) {
         $output = @(Get-Native $dumpbin @("/nologo", "/headers", "/dependents", $file.FullName))
         if (-not ($output -match '^\s+8664 machine')) { throw "$($file.Name) isn't an x64 program." }
+        # The applier and the protected administrator helper run outside the app folder.
+        $standalone = $file.Name -in "WinshotRust-Apply.exe", $ElevatedFileName
         foreach ($line in $output -match '^    \S+\.dll\s*$') {
             $name = $line.Trim()
-            $standalone = $file.Name -eq "WinshotRust-Apply.exe"
             if (-not $standalone -and (Test-Path -LiteralPath (Join-Path $file.DirectoryName $name))) { continue }
             if ($name -match '^(api|ext)-ms-') { continue }
             # This PC may have the C++ runtime installed; other PCs may not.
@@ -170,14 +171,18 @@ function Assert-Dependencies {
     }
 }
 
-function Assert-AppVersion([string]$Program) {
+function Assert-ProgramVersion([string]$Program) {
     $info = (Get-Item -LiteralPath $Program).VersionInfo
+    $name = Split-Path -Leaf $Program
     if ("$($info.ProductVersion)".Trim() -cne $Version) {
-        throw "Winshot.exe says it is version '$($info.ProductVersion)', not $Version. crates\app\build.rs must take WINSHOT_VERSION."
+        throw "$name has version '$($info.ProductVersion)'. Expected WINSHOT_VERSION $Version."
+    }
+    if ($info.OriginalFilename -cne $name) {
+        throw "The embedded filename '$($info.OriginalFilename)' differs from $name."
     }
     $bytes = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($Program))
     if ($bytes.IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-        Write-Warning "Winshot.exe contains this PC's user folder name."
+        Write-Warning "$name contains this PC's user folder name."
     }
 }
 
@@ -210,9 +215,12 @@ $signer = Build-Signer
 if (-not $SyntheticPayload) {
     Write-Step "Building Winshot $Version"
     $app = Build-Program "winshot" "Winshot" -AppVersion $Version
-    Assert-AppVersion $app
+    Assert-ProgramVersion $app
     Write-Step "Building the update applier"
     $applier = Build-Applier
+    Write-Step "Building the administrator helper"
+    $elevated = Build-Program "winshot-elevated" $ElevatedProgram -StaticRuntime -AppVersion $Version
+    Assert-ProgramVersion $elevated
     Write-Step "Fetching models"
     & (Join-Path $PSScriptRoot "fetch-models.ps1") | Out-Null
 }
@@ -223,7 +231,8 @@ $publish = Join-Path $OutDir "publish"
 New-EmptyFolder $publish
 $ffmpegVersion = $null
 if ($SyntheticPayload) {
-    $placeholders = @("Winshot.exe", "WinshotRust-Apply.exe", "onnxruntime.dll", "DirectML.dll", "ffmpeg\ffmpeg.exe", "ffmpeg\ffprobe.exe") +
+    $placeholders = @("Winshot.exe", "WinshotRust-Apply.exe", $ElevatedFileName, "onnxruntime.dll", "DirectML.dll",
+        "ffmpeg\ffmpeg.exe", "ffmpeg\ffprobe.exe") +
         @($models | ForEach-Object { "Resources\Models\$_" })
     foreach ($name in $placeholders) {
         $path = Join-Path $publish $name
@@ -234,6 +243,7 @@ if ($SyntheticPayload) {
 else {
     Copy-New $app (Join-Path $publish "Winshot.exe")
     Copy-New $applier (Join-Path $publish "WinshotRust-Apply.exe")
+    Copy-New $elevated (Join-Path $publish $ElevatedFileName)
     foreach ($model in $models) {
         Copy-New (Join-Path $RepositoryRoot "src\Winshot\Resources\Models\$model") (Join-Path $publish "Resources\Models\$model")
     }

@@ -41,6 +41,11 @@
         clicks and shortcut labels. Editable recordings can include separate pointer and camera
         files. The Rust edition excludes ordinary typing from shortcut labels. Camera preview
         starts when you request it in recording setup.</p>
+      <p><strong>Run as administrator</strong> is optional. A separate Windows helper handles
+        configured shortcuts and scroll capture in administrator windows. During a recording
+        it can send Winshot the requested click effects and shortcut labels for the captured
+        area. The helper communicates locally with Winshot and stops when you disable the
+        option or quit Winshot. It does not save its own input history.</p>
 
       <h2>When Winshot uses the network</h2>
       <h3>Updates</h3>
@@ -50,6 +55,10 @@
         or its <code>/latest</code> endpoint. The Rust edition checks its own manifest.
         When you choose to download an update, the release
         download comes from GitHub.</p>
+      <p>When administrator access is enabled, Winshot also needs the signed release manifest
+        for the installed version. It retrieves that file from GitHub when a verified copy is
+        missing, even if automatic update checks are off. The request contains no captures or
+        input events.</p>
 
       <h3>Translation</h3>
       <p>When you request a translation, Winshot sends the text to translate and the

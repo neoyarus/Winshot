@@ -4,10 +4,12 @@
 .DESCRIPTION
   Makes two versions of a payload, A and B: B changes a file, adds one in a subfolder and drops one. By default it only
   checks the file lists, that the applier refuses an unsigned update, and that the test installer compiles.
-  It writes to a new folder, dist\rust-component-test-<time>, and uploads nothing. The versions are 0.0.1-test.*, older
+  It writes to a new folder, dist\rust-component-test-<time> by default, and uploads nothing. The versions are 0.0.1-test.*, older
   than any release, so no installed copy would ever take them.
 .PARAMETER Payload
   The publish folder of a real build (dist\rust-<version>\publish). The default is a small placeholder payload.
+.PARAMETER OutDir
+  A new folder in which to create the test files.
 .PARAMETER RunSetup
   Also installs A with the test installer (its own app id, no shortcuts or file types), compares every file and
   uninstalls it. This adds and removes an "installer test" entry under Installed apps.
@@ -19,7 +21,7 @@
   powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1
   powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1 -Payload dist\rust-1.0.0\publish -RunSetup -UseReleaseKey
 #>
-param([string]$Payload, [switch]$RunSetup, [switch]$UseReleaseKey)
+param([string]$Payload, [switch]$RunSetup, [switch]$UseReleaseKey, [string]$OutDir)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "packaging\common.ps1")
@@ -29,7 +31,8 @@ $versionB = "0.0.1-test.2"
 $fileList = "winshot-rust-files.json"
 $manifestName = "winshot-rust-update.json"
 $testKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D0B6E0B4-6F0C-4C57-9C1B-3E1B7A5D2F68}_is1"
-$work = Join-Path $RepositoryRoot "dist\rust-component-test-$(Get-Date -Format yyyyMMdd-HHmmss)"
+if (-not $OutDir) { $OutDir = Join-Path $RepositoryRoot "dist\rust-component-test-$(Get-Date -Format yyyyMMdd-HHmmss)" }
+$work = Resolve-FullPath $OutDir
 $a = Join-Path $work "A"
 $b = Join-Path $work "B"
 
@@ -57,7 +60,7 @@ if ($Payload) {
     Remove-Item -LiteralPath (Join-Path $a $fileList) -ErrorAction SilentlyContinue
 }
 else {
-    foreach ($name in "Winshot.exe", "onnxruntime.dll", "LICENSE.txt", "Resources\Models\yolox_s.onnx") {
+    foreach ($name in "Winshot.exe", $ElevatedFileName, "onnxruntime.dll", "LICENSE.txt", "Resources\Models\yolox_s.onnx") {
         $path = Join-Path $a $name
         New-Item -ItemType Directory -Force (Split-Path -Parent $path) | Out-Null
         [IO.File]::WriteAllText($path, "Placeholder for $name`n" * 500)
@@ -74,6 +77,7 @@ Invoke-Native $signer @("files", $b, $versionB)
 $listed = @((Get-Content -LiteralPath (Join-Path $a $fileList) -Raw | ConvertFrom-Json).files)
 Check ($listed.Count -eq (Get-Tree $a).Count - 1) "A's file list names every file but itself"
 Check (($listed | Where-Object { $_.path -eq "Winshot.exe" }).component -eq "app") "Winshot.exe is in the app part"
+Check (($listed | Where-Object { $_.path -eq $ElevatedFileName }).component -eq "app") "$ElevatedFileName is in the app part"
 
 Write-Step "Offering the applier an unsigned update"
 $badWork = Join-Path $work "unsigned"

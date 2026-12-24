@@ -248,6 +248,10 @@
 "Show floating thumbnail after capture" = "Εμφάνιση αιωρούμενης μικρογραφίας μετά τη λήψη";
 "Launch at login" = "Εκκίνηση κατά τη σύνδεση";
 "Run as administrator" = "Εκτέλεση ως διαχειριστής";
+"Connected" = "Σε σύνδεση";
+"Disconnected" = "Χωρίς σύνδεση";
+"Retry" = "Νέα προσπάθεια";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Τα Windows ζητούν μία φορά άδεια εγκατάστασης ενός βοηθητικού προγράμματος. Έτσι οι συντομεύσεις, οι επικαλύψεις κατά την εγγραφή και η λήψη με κύλιση λειτουργούν και σε εφαρμογές που εκτελούνται ως διαχειριστής. Το Winshot διατηρεί τα κανονικά του δικαιώματα.";
 "Show snap alignment guides" = "Εμφάνιση οδηγών ευθυγράμμισης κουμπώματος";
 "Snap selection edges to image boundaries" = "Κούμπωμα των άκρων επιλογής στα όρια της εικόνας";
 "Capture mouse cursor in screenshot" = "Λήψη δρομέα ποντικιού στο στιγμιότυπο";

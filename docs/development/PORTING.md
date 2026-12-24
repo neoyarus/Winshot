@@ -20,6 +20,7 @@ Use an FFmpeg build with ffprobe and H.264 support for Studio. Set `WINSHOT_FFMP
 | Crate in `crates/` | Responsibility |
 |---|---|
 | `app` | Entry point, tray, global shortcuts, native windows, overlay, history, pins, Settings, clipboard and sharing |
+| [`elevated`](../../crates/elevated/README.md) | Opt-in administrator helper, task lifecycle, signed installation checks and local protocol |
 | `canvas` | Annotation model, undo, hit testing, editable layers, measurements, text and compositing |
 | `imaging` | Color adjustments, presentation frames, boundary snapping and scroll stitching |
 | `resources` | Translation tables, language selection and vector icons |
@@ -72,4 +73,4 @@ The optional `-Native` switch builds the vision and Studio test programs, runs t
 
 On a test Windows desktop, check shortcuts while other applications are focused, capture across mixed-DPI displays, and switch between annotation and moving the selection. Verify that a detached editor and a pin retain their contents. Exercise automatic scrolling in both directions. Record a short clip with consent to use the chosen microphone and camera, pause and resume, and compare the preview with the final file. Check device removal, codec failures, and clipboard and share targets. Use test accounts for network workflows.
 
-An offscreen test cannot establish live device behavior, cross-process focus or GPU driver compatibility. The app runs at the current user's integrity level. Windows may restrict interaction with elevated or protected windows.
+An offscreen test cannot establish live device behavior, cross-process focus or GPU driver compatibility. Use the [administrator helper checks](../../crates/elevated/README.md#interactive-verification) on a signed release to cover UAC, automatic reconnection and interaction with administrator windows. Protected Windows desktops remain outside capture.

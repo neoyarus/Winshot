@@ -13,6 +13,7 @@ use crate::{
 use anyhow::{Result, anyhow};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{self, ViewportBuilder};
+mod administrator;
 pub(crate) mod raster;
 mod windows;
 use windows::Wake;
@@ -147,6 +148,7 @@ impl Bus {
 }
 
 pub struct Host {
+    pub admin: administrator::Admin,
     pub paths: Paths,
     pub prefs: Prefs,
     saved: Prefs,
@@ -194,6 +196,7 @@ impl Host {
             ))
             .unwrap_or(UNIX_EPOCH);
         Ok(Self {
+            admin: administrator::Admin::new(&prefs, isolated),
             paths,
             saved,
             prefs,
@@ -541,6 +544,7 @@ impl Host {
             }
         }
         self.flush()?;
+        self.admin.stop();
         if let Some(update) = self.pending_update.take() {
             update.launch()?;
         }
@@ -668,6 +672,7 @@ pub fn launch(args: Vec<String>) -> Result<()> {
     app.bus = bus;
     app.inbox = inbox;
     app.tray = Some(tray);
+    app.start_administrator_if_enabled();
     app.refresh();
     if !app.prefs.flag("rustUploadMigrated", false) {
         match app.uploader.import_credentials(&app.prefs.json()) {

@@ -127,8 +127,15 @@ Saved beside an MP4 as `video.with_extension("winshot.json")`:
   one timestamp. Long tracks are thinned to at most 50,000 samples, keeping the first and last positions.
 - Readers should ignore fields they do not know.
 
-**Privacy:** the keyboard hook exists only while `show_shortcuts` or `record_shortcuts` is on. It names a key only while
-Ctrl, Alt or Win is held, and never for AltGr characters. Typed text is neither looked up nor stored.
+### Shortcut privacy
+
+Winshot follows shortcuts only when you enable `show_shortcuts` or both `write_sidecar` and `record_shortcuts`.
+Showing shortcuts in the video alone keeps them out of the sidecar. Winshot labels shortcuts with Ctrl, Alt or Win
+and excludes ordinary typing, Shift alone and AltGr characters.
+
+If you have enabled the optional administrator helper, the same settings apply to administrator windows. The recorder
+accepts only completed shortcut labels and clicks inside the recording region from the helper. Local recording
+continues if the helper is unavailable.
 
 ## How it works
 

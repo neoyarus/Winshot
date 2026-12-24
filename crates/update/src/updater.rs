@@ -10,13 +10,14 @@ use tempfile::TempDir;
 
 use crate::apply::{InstallLock, created_at, current_process};
 use crate::crypto::{LockedFile, TrustedKeys};
-use crate::error::{IoContext, Result, UpdateError, invalid, untrusted};
+use crate::error::{IoContext, Result, UpdateError, invalid};
 use crate::github::{Release, newest_release};
-use crate::manifest::{MAX_MANIFEST_BYTES, Manifest, read_file_list, read_signed};
+use crate::installed;
+use crate::manifest::{Manifest, read_file_list};
 use crate::stage::{Download, plan, stage_components};
 use crate::transport::{HttpTransport, Transport};
 use crate::version::{Channel, CheckOrigin, parse_version, should_offer};
-use crate::{APPLIER_NAME, MANIFEST_NAME, Version, download_url};
+use crate::{APPLIER_NAME, MANIFEST_NAME, Version};
 
 const STAGE_PREFIX: &str = "update-";
 const LAST_RESULT_NAME: &str = "last-update.json";
@@ -148,26 +149,20 @@ impl Updater {
         if *version <= self.current {
             return invalid(format!("{version} isn't newer than {}.", self.current));
         }
-        let signed = self
-            .transport
-            .get(&download_url(version, MANIFEST_NAME))?
-            .text(MAX_MANIFEST_BYTES, cancel)?;
-        let manifest = read_signed(&signed, &self.trusted)?;
-        if manifest.version()? != *version {
-            return untrusted(format!(
-                "The update manifest is for {}, not {version}.",
-                manifest.version
-            ));
-        }
+        let (signed, manifest) =
+            installed::download(&*self.transport, version, cancel, &self.trusted)?;
 
         self.clean_up();
         std::fs::create_dir_all(&self.work).at("create", &self.work)?;
-        let fallback_reason = match self.prepare_components(&signed, &manifest, cancel, progress) {
-            Ok(update) => return Ok(update),
+        let update = match self.prepare_components(&signed, &manifest, cancel, progress) {
+            Ok(update) => update,
             Err(UpdateError::Cancelled) => return Err(UpdateError::Cancelled),
-            Err(error) => error.to_string(),
+            Err(error) => self.prepare_installer(&manifest, error.to_string(), cancel, progress)?,
         };
-        self.prepare_installer(&manifest, fallback_reason, cancel, progress)
+        // A signed copy lets the helper verify the new installation offline.
+        // A missing cache can be fetched later and must never block an update.
+        let _ = installed::save_verified(&self.work, version, &signed);
+        Ok(update)
     }
 
     fn prepare_components(
@@ -396,6 +391,7 @@ pub fn until_next_check(last_check: Option<SystemTime>, now: SystemTime) -> Dura
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download_url;
     use crate::testing::{Fixture, files_in, github_release, v};
     use serde_json::json;
 
@@ -652,11 +648,19 @@ mod tests {
         update.launch().unwrap();
         assert!(program.exists());
 
-        // Not a program: nothing starts and the files go.
+        // A failed launch removes the staged program. The verified envelope
+        // is independent of staging and remains available for a later install.
         let fixture = Fixture::new();
         std::fs::remove_file(fixture.install.join(crate::FILE_LIST_NAME)).unwrap();
         assert!(prepare(&fixture).unwrap().launch().is_err());
-        assert!(files_in(&fixture.work).is_empty());
+        let signed = crate::sign(&fixture.manifest, &crate::testing::signing_key(1)).unwrap();
+        assert_eq!(
+            files_in(&fixture.work),
+            [(
+                "manifest-cache/rust-v2.0.0.json".into(),
+                signed.into_bytes()
+            )]
+        );
     }
 
     #[test]

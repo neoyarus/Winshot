@@ -221,6 +221,10 @@
 "Show floating thumbnail after capture" = "Show floating thumbnail after capture";
 "Launch at login" = "Launch at login";
 "Run as administrator" = "Run as administrator";
+"Connected" = "Connected";
+"Disconnected" = "Disconnected";
+"Retry" = "Retry";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions.";
 "Show snap alignment guides" = "Show snap alignment guides";
 "Snap selection edges to image boundaries" = "Snap selection edges to image boundaries";
 "Enhance browser and Electron element snapping" = "Enhance browser and Electron element snapping";

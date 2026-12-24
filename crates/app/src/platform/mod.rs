@@ -16,7 +16,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    System::{Com::CoTaskMemFree, Registry::*},
+    System::{Com::CoTaskMemFree, Registry::*, Threading::GetCurrentProcessId},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 use windows_sys::core::w;
@@ -181,7 +181,7 @@ pub fn position(hwnd: HWND, area: Region, focus: bool, exclude: bool) {
             flags,
         );
         if focus {
-            SetForegroundWindow(hwnd);
+            foreground(hwnd);
         }
     }
 }
@@ -192,7 +192,21 @@ pub fn focus(hwnd: HWND) {
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
-            SetForegroundWindow(hwnd);
+            foreground(hwnd);
+        }
+    }
+}
+
+fn foreground(hwnd: HWND) {
+    unsafe {
+        if SetForegroundWindow(hwnd) != 0 || winshot_elevated::session_id() == 0 {
+            return;
+        }
+        // Restoring a previous app after capture also goes through focus(). Only
+        // Winshot's own windows can ask the helper for a second attempt.
+        let mut pid = 0;
+        if GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == GetCurrentProcessId() {
+            let _ = winshot_elevated::activate(hwnd as isize);
         }
     }
 }

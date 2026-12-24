@@ -125,6 +125,23 @@ fn looking_at_the_settings_changes_nothing() {
 }
 
 #[test]
+fn general_hides_an_unsupported_administrator_helper_and_preserves_legacy_settings() {
+    let mut prefs = Prefs::default();
+    prefs.set("runAsAdministrator", true);
+    let mut bench = Bench::new(prefs.clone());
+    let texts = bench.texts(vec2(700., 4000.));
+    assert!(!bench.host.admin.supported());
+    assert!(!bench.host.admin.enabled());
+    assert!(texts.iter().any(|(text, _)| text == &tr("Launch at login")));
+    assert!(
+        !texts
+            .iter()
+            .any(|(text, _)| text == &tr("Run as administrator"))
+    );
+    assert_eq!(bench.host.prefs, prefs);
+}
+
+#[test]
 fn a_click_switches_a_setting_and_a_tab() {
     let mut bench = Bench::new(Prefs::default());
     bench.click(&tr("Capture"));

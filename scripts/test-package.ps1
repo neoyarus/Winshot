@@ -3,7 +3,7 @@
   Verify a local Rust build without installing it. Accepts either a staged or a full build.
 .DESCRIPTION
   Checks the file inventory, sizes and SHA-256, then runs the packaged app's isolated self-test.
-  With -Native, run the Studio and vision test executables next to copies of the shipped libraries,
+  With -Native, verify the administrator protocol and run the Studio and vision test executables next to copies of the shipped libraries,
   models and FFmpeg. This needs the English OCR language pack and Windows face analysis.
   Only use this on your own local builds. File hashes are consistency checks, not authentication.
 .EXAMPLE
@@ -24,7 +24,7 @@ Write-Step "Verifying Winshot $($list.version) in $publish"
 # Compare against the directory listing before interpreting any path in the manifest.
 $actual = Get-Tree $publish
 $actual.Remove($fileList)
-foreach ($required in "Winshot.exe", "WinshotRust-Apply.exe", "onnxruntime.dll", "DirectML.dll") {
+foreach ($required in "Winshot.exe", "WinshotRust-Apply.exe", $ElevatedFileName, "onnxruntime.dll", "DirectML.dll") {
     if (-not $actual.ContainsKey($required)) { throw "Missing $required" }
 }
 foreach ($file in $list.files) {
@@ -37,6 +37,10 @@ foreach ($file in $list.files) {
 }
 if ($actual.Count) { throw "Files absent from the manifest: $($actual.Keys -join ', ')" }
 Write-Step "$($list.files.Count) payload files verified"
+$helper = Get-Item -LiteralPath (Join-Path $publish $ElevatedFileName)
+if ($helper.VersionInfo.ProductVersion -cne $list.version -or $helper.VersionInfo.OriginalFilename -cne $ElevatedFileName) {
+    throw "The administrator helper metadata differs from the package."
+}
 $metadata = Join-Path $BuildDir "build.json"
 if (Test-Path -LiteralPath $metadata -PathType Leaf) {
     $build = Get-Content -LiteralPath $metadata -Encoding UTF8 -Raw | ConvertFrom-Json
@@ -54,6 +58,16 @@ $ui = Join-Path $work "ui"
 $result = Get-Content -LiteralPath (Join-Path $ui "result.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($result.version -cne $list.version) { throw "The application version differs from the package version." }
 if (-not $Native) { return }
+
+Write-Step "Checking the packaged app and administrator helper over a test pipe"
+$previousRelease = $env:WINSHOT_TEST_RELEASE
+try {
+    $env:WINSHOT_TEST_RELEASE = $publish
+    Invoke-Native "cargo" @("test","--locked","--manifest-path",(Join-Path $RepositoryRoot "Cargo.toml"),
+        "-p","winshot-elevated","--lib","server::protocol_tests::verify_packaged_binaries_over_windows_pipe",
+        "--","--exact","--ignored")
+}
+finally { $env:WINSHOT_TEST_RELEASE = $previousRelease }
 
 Write-Step "Building the native test programs"
 $manifest = Join-Path $RepositoryRoot "Cargo.toml"

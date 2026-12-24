@@ -3,6 +3,8 @@
 
 $RepositoryRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $Triple = "x86_64-pc-windows-msvc"
+$ElevatedProgram = "WinshotRust-Elevated"
+$ElevatedFileName = "$ElevatedProgram.exe"
 $VersionPattern = '^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-([a-z]+(?:\.(?:0|[1-9]\d*))?))?$'
 
 function Write-Step([string]$Text) { Write-Host "==> $Text" }

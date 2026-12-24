@@ -147,7 +147,7 @@ impl Chord {
     pub fn valid(self) -> bool {
         !matches!(self.key_code,0|255|0x10..=0x12|0x5b|0x5c|0xa0..=0xa5)
             && self.modifiers < 16
-            && (self.modifiers != 0 || matches!(self.key_code, 0x2c | 0x70..=0x83))
+            && (self.modifiers != 0 || matches!(self.key_code, 0x2c | 0x70..=0x87))
     }
     pub fn label(self) -> String {
         let mut key = String::new();
@@ -348,8 +348,11 @@ mod tests {
         assert_eq!(Action::Area.defaults()[0].label(), "Ctrl+Shift+X");
         assert_eq!(Action::Area.defaults()[2].label(), "Shift+Win+S");
         assert!(Chord::new(0x2c, 0).valid());
+        assert!(Chord::new(0x87, 0).valid());
+        assert_eq!(Chord::new(0x87, 0).label(), "F24");
         for k in [
             Chord::new(b'A', 0),
+            Chord::new(0x88, 0),
             Chord::new(0, 6),
             Chord::new(0xa2, 4),
             Chord::new(b'K', 17),

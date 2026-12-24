@@ -22,6 +22,12 @@ store pointer data in a separate file and camera video in a separate MP4.
 The shortcut overlay records combinations such as Ctrl+C and excludes ordinary
 typing. Camera preview starts when you request it in recording setup.
 
+**Run as administrator** is optional. A separate Windows helper handles configured
+shortcuts and scroll capture in administrator windows. During a recording it can
+send Winshot the requested click effects and shortcut labels for the captured area.
+The helper communicates locally with Winshot and stops when you disable the option
+or quit Winshot. The helper does not save its own input history.
+
 ## When Winshot uses the network
 
 ### Updates
@@ -31,6 +37,11 @@ Winshot checks the GitHub Releases API once a day while it is running if
 The check requests release metadata from `api.github.com/repos/neoyarus/Winshot/releases`
 and checks the Rust release manifest. When you choose to download an update, the release
 download comes from GitHub.
+
+When administrator access is enabled, Winshot also needs the signed release
+manifest for the installed version. It retrieves that file from GitHub when a
+verified copy is missing, even if automatic update checks are off. The request
+contains no captures or input events.
 
 ### Translation
 

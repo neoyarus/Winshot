@@ -251,6 +251,10 @@
 "Show floating thumbnail after capture" = "Ipakita ang lumulutang na thumbnail pagkatapos kumuha";
 "Launch at login" = "Buksan kapag nag-login";
 "Run as administrator" = "Patakbuhin bilang administrator";
+"Connected" = "Nakakonekta";
+"Disconnected" = "Hindi nakakonekta";
+"Retry" = "Subukan muli";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Isang beses lang hihingi ng pahintulot ang Windows na mag-install ng pantulong na programa. Gagana na ang mga shortcut, overlay sa pag-record at scroll capture sa mga app na pinapatakbo bilang administrator. Mananatili ang karaniwang mga pahintulot ng Winshot.";
 "Show snap alignment guides" = "Ipakita ang mga gabay sa pagkakahanay";
 "Snap selection edges to image boundaries" = "I-snap ang mga gilid ng seleksiyon sa hangganan ng imahe";
 "Enhance browser and Electron element snapping" = "Pahusayin ang element snapping ng browser at Electron";

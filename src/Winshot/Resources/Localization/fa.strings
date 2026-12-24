@@ -236,6 +236,10 @@
 "Show floating thumbnail after capture" = "نمایش تصویر بندانگشتی شناور پس از ضبط";
 "Launch at login" = "اجرا هنگام ورود";
 "Run as administrator" = "اجرا به‌عنوان سرپرست";
+"Connected" = "متصل";
+"Disconnected" = "قطع ارتباط";
+"Retry" = "تلاش دوباره";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "ویندوز فقط یک بار برای نصب برنامهٔ کمکی اجازه می‌خواهد. سپس میانبرها، لایه‌های نمایشی ضبط و ضبط پیمایشی در برنامه‌هایی که به‌عنوان سرپرست اجرا می‌شوند هم کار می‌کنند. Winshot مجوزهای عادی خود را حفظ می‌کند.";
 "Show snap alignment guides" = "نمایش خطوط راهنمای تراز";
 "Snap selection edges to image boundaries" = "چسباندن لبه‌های انتخاب به مرزهای تصویر";
 "Capture mouse cursor in screenshot" = "ضبط نشانگر موس در تصویر صفحه";

@@ -5226,6 +5226,7 @@ dependencies = [
  "winit",
  "winresource",
  "winshot-canvas",
+ "winshot-elevated",
  "winshot-imaging",
  "winshot-recording",
  "winshot-resources",
@@ -5255,6 +5256,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "winshot-elevated"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "crossbeam-channel",
+ "p256",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+ "winresource",
+ "winshot-update",
+]
+
+[[package]]
 name = "winshot-imaging"
 version = "1.0.0"
 dependencies = [
@@ -5275,6 +5294,7 @@ dependencies = [
  "serde_json",
  "windows 0.62.2",
  "windows-core 0.62.2",
+ "winshot-elevated",
 ]
 
 [[package]]

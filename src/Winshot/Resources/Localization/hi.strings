@@ -236,6 +236,10 @@
 "Show floating thumbnail after capture" = "कैप्चर के बाद फ़्लोटिंग थंबनेल दिखाएँ";
 "Launch at login" = "लॉगिन पर लॉन्च करें";
 "Run as administrator" = "व्यवस्थापक के रूप में चलाएँ";
+"Connected" = "कनेक्ट है";
+"Disconnected" = "कनेक्ट नहीं है";
+"Retry" = "फिर कोशिश करें";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "सहायक प्रोग्राम इंस्टॉल करने के लिए Windows सिर्फ़ एक बार अनुमति माँगता है। इसके बाद व्यवस्थापक के रूप में चल रहे ऐप में भी शॉर्टकट, रिकॉर्डिंग ओवरले और स्क्रॉल कैप्चर काम करते हैं। Winshot सामान्य अनुमतियों के साथ ही चलता है।";
 "Show snap alignment guides" = "स्नैप संरेखण गाइड दिखाएँ";
 "Snap selection edges to image boundaries" = "चयन के किनारों को छवि की सीमाओं पर स्नैप करें";
 "Capture mouse cursor in screenshot" = "स्क्रीनशॉट में माउस कर्सर कैप्चर करें";

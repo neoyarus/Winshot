@@ -10,6 +10,7 @@ name = "Winshot"
 path = "src/main.rs"
 
 [dependencies]
+winshot-elevated = { path = "../elevated" }
 winshot-canvas = { path = "../canvas" }
 winshot-studio = { path = "../studio" }
 winshot-resources = { path = "../resources" }

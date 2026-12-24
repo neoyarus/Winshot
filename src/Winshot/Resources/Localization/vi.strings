@@ -250,6 +250,10 @@
 "Show floating thumbnail after capture" = "Hiển thị ảnh thu nhỏ nổi sau khi chụp";
 "Launch at login" = "Khởi chạy khi đăng nhập";
 "Run as administrator" = "Chạy với tư cách quản trị viên";
+"Connected" = "Đã kết nối";
+"Disconnected" = "Mất kết nối";
+"Retry" = "Thử lại";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows chỉ xin phép một lần để cài đặt chương trình hỗ trợ. Sau đó, phím tắt, lớp phủ khi ghi hình và chụp cuộn cũng hoạt động trong các ứng dụng chạy với tư cách quản trị viên. Winshot vẫn giữ các quyền thông thường.";
 "Show snap alignment guides" = "Hiển thị đường căn chỉnh bắt dính";
 "Snap selection edges to image boundaries" = "Bắt dính cạnh vùng chọn vào ranh giới ảnh";
 "Enhance browser and Electron element snapping" = "Nâng cao bắt dính phần tử trình duyệt và Electron";

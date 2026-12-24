@@ -30,6 +30,7 @@ pub mod apply;
 mod crypto;
 mod error;
 mod github;
+mod installed;
 mod manifest;
 mod package;
 #[cfg(feature = "signer")]
@@ -45,6 +46,7 @@ mod testing;
 pub use crypto::{TRUSTED_PUBLIC_KEYS, TrustedKeys, hash_file};
 pub use error::{Result, UpdateError};
 pub use github::Release;
+pub use installed::{cache_manifest, installed_manifest, installed_manifest_path};
 #[cfg(any(test, feature = "signer"))]
 pub use manifest::sign;
 pub use manifest::{Component, FileEntry, FileList, Installer, Manifest, read_signed};

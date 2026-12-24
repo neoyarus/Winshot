@@ -121,6 +121,40 @@ fn language_name(ui: &Ui, code: &str, name: &str) -> String {
     if shown { name.into() } else { english.into() }
 }
 
+/// Show a pending check while connecting. Only the host can persist the
+/// setting, so declining the Windows prompt restores the previous state.
+fn administrator(ui: &mut Ui, enabled: bool, busy: bool, connected: bool) -> Option<bool> {
+    let help = tr(
+        "Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions.",
+    );
+    indented(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut requested = enabled || busy;
+            let toggle = ui
+                .add_enabled_ui(!busy, |ui| {
+                    check(ui, &mut requested, tr("Run as administrator"))
+                })
+                .inner;
+            if toggle.on_hover_text(help).changed() {
+                return Some(requested);
+            }
+            if busy {
+                ui.spinner();
+                hint(ui, tr("Waiting..."));
+            } else if enabled && connected {
+                hint(ui, tr("Connected"));
+            } else if enabled {
+                hint(ui, tr("Disconnected"));
+                if ui.button(tr("Retry")).clicked() {
+                    return Some(true);
+                }
+            }
+            None
+        })
+        .inner
+    })
+}
+
 impl Settings {
     pub(super) fn general(&mut self, ui: &mut Ui, host: &mut Host) -> Result<()> {
         let prefs = &mut host.prefs;
@@ -157,6 +191,17 @@ impl Settings {
                 prefs.set("rustLaunchAtLogin", !on);
             }
         }
+        if host.admin.supported()
+            && let Some(enabled) = administrator(
+                ui,
+                host.admin.enabled(),
+                host.admin.busy(),
+                host.admin.connected(),
+            )
+        {
+            host.set_administrator(enabled);
+        }
+        let prefs = &mut host.prefs;
         indented_toggle(ui, prefs, "Hide menu bar icon", "hideMenuBarIcon", false);
         indented(ui, |ui| {
             hint(
@@ -307,6 +352,62 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise the actual controls without installing or starting a helper.
+    #[test]
+    fn administrator_requests_only_follow_available_controls() {
+        let toggle = "Run as administrator";
+        let disconnected = Some("Disconnected");
+        for (enabled, busy, connected, status, click, expected) in [
+            (false, false, false, None, toggle, Some(true)),
+            (false, true, false, Some("Waiting..."), toggle, None),
+            (true, true, false, Some("Waiting..."), toggle, None),
+            (true, false, true, Some("Connected"), toggle, Some(false)),
+            (true, false, false, disconnected, "Retry", Some(true)),
+            (true, false, false, disconnected, toggle, Some(false)),
+        ] {
+            let ctx = Context::default();
+            style::apply(&ctx);
+            let frame = |events| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500., 200.))),
+                    events,
+                    ..Default::default()
+                };
+                let mut request = None;
+                let output = ctx.run(input, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        request = administrator(ui, enabled, busy, connected);
+                    });
+                });
+                (request, output)
+            };
+            let (request, output) = frame(vec![]);
+            assert_eq!(request, None);
+            let find = |label: &str| {
+                let label = tr(label);
+                output.shapes.iter().find_map(|item| match &item.shape {
+                    Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                    _ => None,
+                })
+            };
+            if let Some(status) = status {
+                assert!(find(status).unwrap().right() <= 500.);
+            }
+            assert_eq!(find("Retry").is_some(), enabled && !connected && !busy);
+            let target = find(click).unwrap();
+            assert!(target.right() <= 500.);
+            let pos = target.center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            assert_eq!(frame(vec![Event::PointerMoved(pos), button(true)]).0, None);
+            assert_eq!(frame(vec![button(false)]).0, expected, "{click} {status:?}");
+        }
+    }
 
     #[test]
     fn presets_are_found_despite_rounding() {

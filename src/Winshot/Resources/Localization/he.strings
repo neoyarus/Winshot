@@ -236,6 +236,10 @@
 "Show floating thumbnail after capture" = "הצג תמונה ממוזערת צפה לאחר לכידה";
 "Launch at login" = "הפעל בהתחברות";
 "Run as administrator" = "הפעל כמנהל";
+"Connected" = "מחובר";
+"Disconnected" = "מנותק";
+"Retry" = "ניסיון חוזר";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows מבקש פעם אחת אישור להתקנת תוכנת עזר. לאחר מכן קיצורי דרך, שכבות תצוגה בהקלטה ולכידת גלילה פועלים גם ביישומים המופעלים כמנהל מערכת. ההרשאות הרגילות של Winshot נשמרות.";
 "Show snap alignment guides" = "הצג קווי הצמדה";
 "Snap selection edges to image boundaries" = "הצמד את קצות הבחירה לגבולות התמונה";
 "Capture mouse cursor in screenshot" = "לכוד סמן עכבר בצילום מסך";

@@ -256,6 +256,10 @@
 "Show floating thumbnail after capture" = "Zobraziť plávajúci náhľad po zachytení";
 "Launch at login" = "Spustiť pri prihlásení";
 "Run as administrator" = "Spustiť ako správca";
+"Connected" = "Pripojené";
+"Disconnected" = "Odpojené";
+"Retry" = "Skúsiť znova";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows vás raz požiada o povolenie na inštaláciu pomocného programu. Skratky, prekrytia pri nahrávaní a snímanie s posúvaním potom fungujú aj v aplikáciách spustených ako správca. Winshot si ponechá bežné oprávnenia.";
 "Show snap alignment guides" = "Zobraziť vodiace čiary zarovnania";
 "Snap selection edges to image boundaries" = "Prichytiť okraje výberu k hraniciam obrázka";
 "Enhance browser and Electron element snapping" = "Zlepšiť prichytenie prvkov v prehliadači a Electron";

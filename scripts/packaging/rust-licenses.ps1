@@ -29,7 +29,7 @@ foreach ($node in $metadata.resolve.nodes) { $nodes[$node.id] = $node }
 $seen = @{}
 $queue = New-Object Collections.Generic.Queue[string]
 foreach ($package in $metadata.packages) {
-    if (-not $package.source -and $package.name -in "winshot", "winshot-update") { $queue.Enqueue($package.id) }
+    if (-not $package.source -and $package.name -in "winshot", "winshot-update", "winshot-elevated") { $queue.Enqueue($package.id) }
 }
 while ($queue.Count) {
     $id = $queue.Dequeue()

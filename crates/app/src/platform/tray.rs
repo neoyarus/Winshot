@@ -318,7 +318,13 @@ impl Window {
             WM_HOTKEY | hotkeys::HOOK_HOTKEY => {
                 let action = self.hotkeys.borrow().action(wparam);
                 if let Some(action) = action {
-                    self.emit(Request::Action(action));
+                    self.shortcut(action);
+                }
+            }
+            hotkeys::HELPER_HOTKEY => {
+                let actions = self.hotkeys.borrow().helper_actions();
+                for action in actions {
+                    self.shortcut(action);
                 }
             }
             TRAY => match lparam as u32 & 0xFFFF {
@@ -380,6 +386,14 @@ impl Window {
             _ => return None,
         }
         Some(0)
+    }
+
+    fn shortcut(&self, action: Action) {
+        // Settings can suspend shortcuts before the queued SYNC has released them.
+        if self.shared.state().suspended {
+            return;
+        }
+        self.emit(Request::Action(action));
     }
 
     /// Passes a request on, after closing the menu so that it can't end up in a screenshot.
@@ -693,6 +707,7 @@ mod tests {
             // Not a shortcut that is in force, not our data, and not a stop that we asked for.
             SendMessageW(hwnd, WM_HOTKEY, 1, 0);
             SendMessageW(hwnd, hotkeys::HOOK_HOTKEY, 0xBFFF, 0);
+            SendMessageW(hwnd, hotkeys::HELPER_HOTKEY, 1, 0);
             assert_eq!(SendMessageW(hwnd, WM_COPYDATA, 0, 0), 0);
             SendMessageW(hwnd, STOP, 0, 0);
             assert_eq!(SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0), 1);

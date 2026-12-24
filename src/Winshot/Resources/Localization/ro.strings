@@ -236,6 +236,10 @@
 "Show floating thumbnail after capture" = "Afișează miniatura flotantă după captură";
 "Launch at login" = "Pornește la autentificare";
 "Run as administrator" = "Executare ca administrator";
+"Connected" = "Conectat";
+"Disconnected" = "Deconectat";
+"Retry" = "Reîncearcă";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows cere o singură dată permisiunea de a instala un program auxiliar. Scurtăturile, suprapunerile din înregistrări și capturile cu derulare funcționează apoi și în aplicațiile rulate ca administrator. Winshot își păstrează permisiunile obișnuite.";
 "Show snap alignment guides" = "Afișează ghidajele de aliniere";
 "Snap selection edges to image boundaries" = "Aliniază marginile selecției la limitele imaginii";
 "Capture mouse cursor in screenshot" = "Capturează cursorul mouse-ului în captura de ecran";

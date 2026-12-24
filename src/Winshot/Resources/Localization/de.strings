@@ -239,6 +239,10 @@
 "Show floating thumbnail after capture" = "Schwebendes Vorschaubild nach Aufnahme anzeigen";
 "Launch at login" = "Bei Anmeldung starten";
 "Run as administrator" = "Als Administrator ausführen";
+"Connected" = "Verbunden";
+"Disconnected" = "Getrennt";
+"Retry" = "Erneut versuchen";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows fragt einmalig, ob ein Hilfsprogramm installiert werden darf. Danach funktionieren Kurzbefehle, Einblendungen bei der Aufnahme und Scroll-Aufnahmen auch in Apps, die als Administrator ausgeführt werden. Winshot behält seine normalen Rechte.";
 "Show snap alignment guides" = "Ausrichtungshilfen anzeigen";
 "Snap selection edges to image boundaries" = "Auswahlkanten an Bildgrenzen ausrichten";
 "Enhance browser and Electron element snapping" = "Browser- und Electron-Element-Einrasten verbessern";

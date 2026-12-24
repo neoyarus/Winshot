@@ -65,6 +65,8 @@ pub(super) struct Desktop {
     registered: [bool; 3],
     held: [bool; 3],
     target: HWND,
+    helper: Option<winshot_elevated::ScrollGuard>,
+    via_helper: bool,
 }
 
 impl Desktop {
@@ -89,10 +91,24 @@ impl Desktop {
             registered,
             held,
             target: null_mut(),
+            helper: winshot_elevated::ScrollGuard::begin([
+                region.x,
+                region.y,
+                region.right(),
+                region.bottom(),
+            ]),
+            via_helper: false,
         }
     }
 
     fn shortcut(&mut self) -> Option<Command> {
+        if self
+            .helper
+            .as_ref()
+            .is_some_and(|session| session.cancelled())
+        {
+            return Some(Command::Cancel);
+        }
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0 } {
             if msg.message == WM_HOTKEY
@@ -169,10 +185,26 @@ impl Source for Desktop {
     fn center_cursor(&mut self) -> bool {
         let (x, y) = self.region.center();
         self.target = window_at((x, y));
-        !self.target.is_null() && unsafe { SetCursorPos(x, y) != 0 }
+        self.via_helper = self
+            .helper
+            .as_ref()
+            .is_some_and(|session| session.center(self.target as isize));
+        self.via_helper || (!self.target.is_null() && unsafe { SetCursorPos(x, y) != 0 })
     }
 
     fn scroll(&self, axis: Axis, ticks: u8) -> bool {
+        if self.via_helper {
+            // A lost reply may mean the wheel burst already ran. Never
+            // issue another one locally when the helper disconnects.
+            return self.helper.as_ref().is_some_and(|session| {
+                session.wheel(
+                    self.target as isize,
+                    matches!(axis, Axis::Horizontal),
+                    1,
+                    ticks,
+                )
+            });
+        }
         // Never send a wheel to another location or turn a modifier-wheel
         // combination into zoom. A failed burst returns to manual mode.
         (0..ticks).all(|_| {

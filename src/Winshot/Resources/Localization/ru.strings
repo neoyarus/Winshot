@@ -256,6 +256,10 @@
 "Show floating thumbnail after capture" = "Показывать миниатюру после захвата";
 "Launch at login" = "Запускать при входе в систему";
 "Run as administrator" = "Запуск от имени администратора";
+"Connected" = "Подключено";
+"Disconnected" = "Нет связи";
+"Retry" = "Повторить";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows один раз запросит разрешение на установку вспомогательной программы. Горячие клавиши, отображение нажатий в записи и захват с прокруткой будут работать и в приложениях, запущенных от имени администратора. Сам Winshot сохранит обычные права.";
 "Show snap alignment guides" = "Показывать направляющие привязки";
 "Snap selection edges to image boundaries" = "Привязывать края выделения к границам изображения";
 "Enhance browser and Electron element snapping" = "Улучшить привязку элементов в браузере и Electron";

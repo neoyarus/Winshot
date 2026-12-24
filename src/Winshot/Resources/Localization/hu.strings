@@ -248,6 +248,10 @@
 "Show floating thumbnail after capture" = "Lebegő bélyegkép megjelenítése rögzítés után";
 "Launch at login" = "Indítás bejelentkezéskor";
 "Run as administrator" = "Futtatás rendszergazdaként";
+"Connected" = "Csatlakozva";
+"Disconnected" = "Nincs kapcsolat";
+"Retry" = "Újra";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "A Windows egyszer kér engedélyt egy segédprogram telepítésére. Ezután a gyorsbillentyűk, a felvételre kerülő jelzések és a görgetett rögzítés a rendszergazdaként futó alkalmazásokban is működnek. A Winshot megtartja szokásos jogosultságait.";
 "Show snap alignment guides" = "Illesztési segédvonalak megjelenítése";
 "Snap selection edges to image boundaries" = "Kijelölés széleinek illesztése a kép határaihoz";
 "Capture mouse cursor in screenshot" = "Egérmutató rögzítése a képernyőképen";

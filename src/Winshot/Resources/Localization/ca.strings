@@ -236,6 +236,10 @@
 "Show floating thumbnail after capture" = "Mostrar miniatura flotant després de la captura";
 "Launch at login" = "Iniciar en iniciar sessió";
 "Run as administrator" = "Executa com a administrador";
+"Connected" = "Connectat";
+"Disconnected" = "Desconnectat";
+"Retry" = "Torna-ho a provar";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "El Windows demana permís un sol cop per instal·lar un auxiliar. Les dreceres, les superposicions de gravació i la captura amb desplaçament funcionaran també a les aplicacions que s’executin com a administrador. El Winshot manté els permisos habituals.";
 "Show snap alignment guides" = "Mostrar guies d'alineació";
 "Snap selection edges to image boundaries" = "Ajustar les vores de la selecció als límits de la imatge";
 "Capture mouse cursor in screenshot" = "Capturar el cursor del ratolí a la captura";

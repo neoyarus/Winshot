@@ -325,6 +325,23 @@ mod tests {
     }
 
     #[test]
+    fn adding_the_administrator_helper_only_replaces_the_app_package() {
+        let build = Build::new();
+        let first = build.release("1.0.0", &[]);
+        let helper = "WinshotRust-Elevated.exe";
+        write_file(&build.publish(), helper, "", "administrator helper");
+        let second = build.release("1.1.0", &["1.0.0"]);
+        let entry = second
+            .files
+            .iter()
+            .find(|file| file.path == helper)
+            .unwrap();
+        assert_eq!(entry.component, "app");
+        assert_eq!(build.packages("1.1.0"), ["rust-app-1.1.0.pkg"]);
+        assert_eq!(second.components[1..], first.components[1..]);
+    }
+
+    #[test]
     fn stable_releases_never_point_at_betas() {
         let build = Build::new();
         build.release("1.0.0-beta.1", &[]);

@@ -233,6 +233,10 @@
 "Show floating thumbnail after capture" = "捕获后显示浮动缩略图";
 "Launch at login" = "登录时启动";
 "Run as administrator" = "以管理员身份运行";
+"Connected" = "已连接";
+"Disconnected" = "未连接";
+"Retry" = "重试";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows 只会请求一次安装辅助程序的权限。安装后，快捷键、录制时的叠加显示和滚动捕获也能在以管理员身份运行的应用中使用。Winshot 本身仍以普通权限运行。";
 "Show snap alignment guides" = "显示对齐辅助线";
 "Snap selection edges to image boundaries" = "将选区边缘吸附到图像边界";
 "Enhance browser and Electron element snapping" = "增强浏览器和 Electron 元素吸附";

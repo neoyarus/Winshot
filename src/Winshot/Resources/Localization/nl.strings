@@ -238,6 +238,10 @@
 "Show floating thumbnail after capture" = "Zwevende miniatuur tonen na opname";
 "Launch at login" = "Open bij inloggen";
 "Run as administrator" = "Als administrator uitvoeren";
+"Connected" = "Verbonden";
+"Disconnected" = "Geen verbinding";
+"Retry" = "Opnieuw proberen";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows vraagt één keer toestemming om een hulpprogramma te installeren. Sneltoetsen, overlays bij opnamen en scrollopnamen werken dan ook in apps die als administrator worden uitgevoerd. Winshot behoudt de normale rechten.";
 "Show snap alignment guides" = "Uitlijnhulplijnen tonen";
 "Snap selection edges to image boundaries" = "Selectieranden uitlijnen op afbeeldingsgrenzen";
 "Enhance browser and Electron element snapping" = "Verbeter browser- en Electron-element-snap";

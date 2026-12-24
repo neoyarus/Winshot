@@ -5,7 +5,7 @@ use crate::{
     clock::{self, Pacer, SECOND, Timeline, lock},
     config::{AudioTracks, Config, Region, WebcamOutput},
     effects::Effects,
-    input::{Hooks, Input, Tracker},
+    input::{Hooks, RecentInputs, RecordingScope, Tracker},
     pcm::{Pcm, Preroll},
     power,
     screen::{Canvas, FrameSource, Notify},
@@ -23,6 +23,7 @@ use std::{
     },
     time::Duration,
 };
+use winshot_elevated::{RecordingEvent, RecordingGuard};
 
 /// About five seconds of sound from two sources. More is dropped rather than kept in memory.
 pub const QUEUE: usize = 1024;
@@ -109,7 +110,9 @@ pub enum Outcome {
 /// Everything that produces data. Dropping it stops every capture thread.
 struct Inputs {
     audio: Vec<AudioCapture>,
-    // The hooks hold senders to the tracker, so they are dropped first.
+    // Both input sources feed the effects worker, which holds a tracker sender.
+    // Close them first on every exit, including cancellation and errors.
+    elevated: Option<RecordingGuard>,
     hooks: Option<Hooks>,
     tracker: Option<Tracker>,
     camera: Option<Camera>,
@@ -357,6 +360,7 @@ impl Engine {
         let live = self.live_camera();
         let Inputs {
             audio,
+            elevated,
             hooks,
             tracker,
             camera,
@@ -364,12 +368,13 @@ impl Engine {
             &mut self.inputs,
             Inputs {
                 audio: Vec::new(),
+                elevated: None,
                 hooks: None,
                 tracker: None,
                 camera: None,
             },
         );
-        drop((audio, hooks));
+        drop((elevated, hooks, audio));
         let camera = camera.map(Camera::finish);
         // What the captures sent before they ended.
         while let Ok(message) = self.messages.try_recv() {
@@ -435,34 +440,33 @@ impl Engine {
 fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> Inputs {
     let config = &job.config;
     let region = job.region;
-    let mouse = config.write_sidecar || config.highlight_clicks;
-    let keyboard = config.show_shortcuts || (config.write_sidecar && config.record_shortcuts);
+    let scope = RecordingScope::new(config, region);
 
     let sidecar = config
         .write_sidecar
         .then(|| SidecarWriter::new(&job.video, shared.timeline.clone(), (region.x, region.y)));
-    // The tracker must exist before the hooks that feed it, but it polls buttons only when they fail.
-    let probe = (mouse || keyboard).then(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Input>();
-        let hooks = Hooks::start(mouse, keyboard, move |input| {
-            let _ = send.send(input);
-        });
-        (hooks, receive)
-    });
-    let (hooks, receive) = match probe {
-        Some((Ok(hooks), receive)) => (Some(hooks), Some(receive)),
-        Some((Err(error), _)) => {
+    let (hooks, elevated, receive) = if scope.clicks || scope.shortcuts {
+        let (send, receive) = std::sync::mpsc::channel();
+        let local = send.clone();
+        let hooks = Hooks::start(scope.clicks, scope.shortcuts, move |input| {
+            let _ = local.send(input);
+        })
+        .inspect_err(|error| {
             shared.warn(format!("Clicks and shortcuts are incomplete: {error:#}"));
-            (None, None)
-        }
-        None => (None, None),
+        })
+        .ok();
+        let elevated = scope.subscribe(send);
+        (hooks, elevated, Some(receive))
+    } else {
+        (None, None, None)
     };
+    let poll_buttons = hooks.is_none();
     let tracker = sidecar.and_then(|sidecar| {
         sidecar
             .and_then(|sidecar| {
                 Tracker::start(
                     sidecar,
-                    hooks.is_none(),
+                    poll_buttons,
                     (!config.show_cursor).then_some(region),
                 )
             })
@@ -474,18 +478,26 @@ fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> In
     if let Some(receive) = receive {
         let to_tracker = tracker.as_ref().and_then(Tracker::sender);
         let (config, effects, shared) = (config.clone(), effects.clone(), shared.clone());
-        // Ends when the hooks are dropped.
+        let mut recent = (hooks.is_some() && elevated.is_some()).then(RecentInputs::default);
+        // Ends when both input sources have been dropped.
         let _ = std::thread::Builder::new()
             .name("winshot effects".into())
             .spawn(move || {
                 for input in receive {
-                    let drawn = match &input {
-                        Input::Click { time, x, y, ring } if config.highlight_clicks && *ring => {
-                            lock(&effects).click(*time, x - region.x, y - region.y);
+                    if recent.as_mut().is_some_and(|seen| seen.duplicate(&input)) {
+                        continue;
+                    }
+                    let drawn = match &input.event {
+                        RecordingEvent::Click {
+                            x,
+                            y,
+                            button: 1 | 2,
+                        } if config.highlight_clicks => {
+                            lock(&effects).click(input.time, x - region.x, y - region.y);
                             true
                         }
-                        Input::Shortcut { time, keys } if config.show_shortcuts => {
-                            lock(&effects).shortcut(*time, &keys.join(" "));
+                        RecordingEvent::Shortcut { keys } if config.show_shortcuts => {
+                            lock(&effects).shortcut(input.time, &keys.join(" "));
                             true
                         }
                         _ => false,
@@ -493,9 +505,9 @@ fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> In
                     if drawn {
                         shared.wake();
                     }
-                    let wanted =
-                        !matches!(input, Input::Shortcut { .. }) || config.record_shortcuts;
-                    if let Some(tracker) = to_tracker.as_ref().filter(|_| wanted) {
+                    if let Some(tracker) = &to_tracker
+                        && input.for_tracker(&config, poll_buttons)
+                    {
                         let _ = tracker.send(input);
                     }
                 }
@@ -515,6 +527,7 @@ fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> In
     });
     Inputs {
         audio: Vec::new(),
+        elevated,
         hooks,
         tracker,
         camera,

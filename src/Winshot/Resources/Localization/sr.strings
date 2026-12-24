@@ -256,6 +256,10 @@
 "Show floating thumbnail after capture" = "Прикажи плутајући приказ после снимања";
 "Launch at login" = "Покрени при пријављивању";
 "Run as administrator" = "Покрени као администратор";
+"Connected" = "Повезано";
+"Disconnected" = "Веза прекинута";
+"Retry" = "Покушај поново";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows само једном тражи дозволу за инсталирање помоћног програма. Пречице, прикази преко снимка и снимање скроловањем затим раде и у апликацијама покренутим као администратор. Winshot задржава уобичајена овлашћења.";
 "Show snap alignment guides" = "Прикажи водиље за поравнање";
 "Snap selection edges to image boundaries" = "Привежи ивице избора уз границе слике";
 "Enhance browser and Electron element snapping" = "Побољшај лепљење елемената у прегледачу и Electron-у";

@@ -250,6 +250,10 @@
 "Show floating thumbnail after capture" = "แสดงภาพขนาดย่อลอยหลังจับภาพ";
 "Launch at login" = "เปิดเมื่อเข้าสู่ระบบ";
 "Run as administrator" = "เรียกใช้ในฐานะผู้ดูแลระบบ";
+"Connected" = "เชื่อมต่อแล้ว";
+"Disconnected" = "ไม่ได้เชื่อมต่อ";
+"Retry" = "ลองอีกครั้ง";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows จะขออนุญาตติดตั้งโปรแกรมช่วยเพียงครั้งเดียว จากนั้นจะใช้ปุ่มลัด การแสดงข้อมูลซ้อนขณะบันทึก และการจับภาพแบบเลื่อนในแอปที่เรียกใช้ในฐานะผู้ดูแลระบบได้ โดย Winshot ยังคงใช้สิทธิ์ปกติ";
 "Show snap alignment guides" = "แสดงเส้นจัดแนว";
 "Snap selection edges to image boundaries" = "ดูดขอบพื้นที่เลือกเข้ากับขอบเขตของภาพ";
 "Enhance browser and Electron element snapping" = "เพิ่มการจับองค์ประกอบของเบราว์เซอร์และ Electron";

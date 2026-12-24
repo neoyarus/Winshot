@@ -352,6 +352,7 @@ fn portable(k: &str) -> bool {
                 | "selectedCameraDeviceUID"
                 | "selectedMicDeviceUID"
                 | "runAsAdministrator"
+                | "rustAdminHelperEnabled"
                 | "knownToolRawValues"
                 | "knownActionTags"
                 | "gdriveUserEmail"
@@ -436,6 +437,33 @@ mod tests {
         p.import(&path).unwrap();
         assert_eq!(p.text("saveDirectory", ""), "own");
         assert!(!p.flag("showFloatingThumbnail", true));
+    }
+    #[test]
+    fn importing_settings_cannot_enable_or_disable_either_administrator_helper() {
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let mut local = Prefs::default();
+        local.set("runAsAdministrator", true);
+        local.set("rustAdminHelperEnabled", false);
+        local.export(&path).unwrap();
+        let exported = read_map(&path).unwrap();
+        assert!(exported["settings"].get("runAsAdministrator").is_none());
+        assert!(exported["settings"].get("rustAdminHelperEnabled").is_none());
+
+        write_json(&path, &json!({
+            "type": "macshot-settings", "schemaVersion": 1,
+            "settings": {
+                "runAsAdministrator": false, "rustAdminHelperEnabled": true, "captureCursor": true
+            }
+        })).unwrap();
+        local.import(&path).unwrap();
+        assert!(local.flag("captureCursor", false));
+        assert!(local.flag("runAsAdministrator", false));
+        assert!(!local.flag("rustAdminHelperEnabled", true));
+
+        let mut fresh = Prefs::default();
+        fresh.import(&path).unwrap();
+        assert!(!fresh.0.contains_key("runAsAdministrator"));
+        assert!(!fresh.0.contains_key("rustAdminHelperEnabled"));
     }
     #[test]
     fn invalid_import_does_not_erase() {

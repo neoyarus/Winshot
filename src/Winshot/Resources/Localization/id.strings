@@ -251,6 +251,10 @@
 "Show floating thumbnail after capture" = "Tampilkan thumbnail mengambang setelah tangkapan";
 "Launch at login" = "Jalankan saat masuk";
 "Run as administrator" = "Jalankan sebagai administrator";
+"Connected" = "Terhubung";
+"Disconnected" = "Terputus";
+"Retry" = "Coba lagi";
+"Windows asks once for permission to install a helper. Shortcuts, recording overlays and scroll capture then work in apps running as administrator. Winshot keeps its normal permissions." = "Windows meminta izin satu kali untuk menginstal program pembantu. Setelah itu, pintasan, hamparan rekaman, dan tangkapan gulir juga berfungsi di aplikasi yang dijalankan sebagai administrator. Winshot tetap menggunakan izin biasa.";
 "Show snap alignment guides" = "Tampilkan panduan perataan jepret";
 "Snap selection edges to image boundaries" = "Jepretkan tepi pilihan ke batas gambar";
 "Enhance browser and Electron element snapping" = "Tingkatkan penjepretan elemen browser dan Electron";

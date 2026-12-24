@@ -1,10 +1,13 @@
-//! Global shortcuts. RegisterHotKey takes the ones it can. A combination Windows or another app
+//! Global shortcuts. The optional administrator helper takes supported combinations while connected.
+//! Locally, RegisterHotKey takes the ones it can. A combination Windows or another app
 //! already owns (Win+Shift+S, a GPU driver's Ctrl+Shift+S) and PrtScn are claimed with a low-level
 //! keyboard hook, which sees the key before the system acts on it.
 //!
 //! The hook only compares a key with the user's own shortcuts. Other keys pass straight through
 //! and are never stored, logged or sent anywhere. It is installed only while a shortcut needs it,
 //! on a thread of its own so that nothing else can delay typing.
+
+mod helper;
 
 use std::{cell::RefCell, collections::HashMap, io::Error, ptr::null_mut, thread::JoinHandle};
 use windows_sys::Win32::{
@@ -17,6 +20,8 @@ use crate::action::{Action, Chord};
 
 /// Posted to the tray window with a shortcut's id, as WM_HOTKEY is.
 pub const HOOK_HOTKEY: u32 = WM_APP + 0x52;
+/// Wakes the tray. The helper's shortcut ids arrive on a private channel.
+pub const HELPER_HOTKEY: u32 = WM_APP + 0x55;
 
 const ALT: u8 = 1;
 const CTRL: u8 = 2;
@@ -29,6 +34,7 @@ pub struct Hotkeys {
     hwnd: HWND,
     armed: Vec<(Action, Chord)>,
     actions: HashMap<i32, Action>,
+    helper: Option<helper::Bindings>,
     registered: Vec<i32>,
     hook: Option<Hook>,
     last_id: i32,
@@ -40,6 +46,7 @@ impl Hotkeys {
             hwnd,
             armed: vec![],
             actions: HashMap::new(),
+            helper: None,
             registered: vec![],
             hook: None,
             last_id: 0,
@@ -50,18 +57,27 @@ impl Hotkeys {
         self.actions.get(&i32::try_from(id).ok()?).copied()
     }
 
-    /// Replaces every shortcut. Does nothing if they are the same, so a held key stays claimed.
+    pub fn helper_actions(&self) -> Vec<Action> {
+        self.helper.as_ref().map_or_else(Vec::new, |bindings| {
+            bindings.pending(winshot_elevated::session_id())
+        })
+    }
+
+    /// Replaces every shortcut when the settings or the helper connection change.
     pub fn arm(&mut self, wanted: Vec<(Action, Chord)>) {
-        if self.armed == wanted {
+        let session = winshot_elevated::session_id();
+        if self.armed == wanted && self.helper.as_ref().map_or(0, |h| h.session) == session {
             return;
         }
-        self.clear();
+        self.clear_local();
+        let mut local = wanted
+            .iter()
+            .filter(|(_, chord)| chord.valid())
+            .map(|&(action, chord)| (self.next_id(), action, chord))
+            .collect();
+        self.helper = helper::Bindings::install(self.hwnd, session, &mut local);
         let mut hooked = vec![];
-        for &(action, chord) in &wanted {
-            if !chord.valid() {
-                continue;
-            }
-            let id = self.next_id();
+        for (id, action, chord) in local {
             if chord.key_code == VK_SNAPSHOT as u8 {
                 hooked.push((id, chord));
             } else {
@@ -91,6 +107,13 @@ impl Hotkeys {
     }
 
     pub fn clear(&mut self) {
+        self.clear_local();
+        if let Some(helper) = self.helper.take() {
+            helper.clear();
+        }
+    }
+
+    fn clear_local(&mut self) {
         self.hook = None;
         for id in self.registered.drain(..) {
             unsafe { UnregisterHotKey(self.hwnd, id) };
