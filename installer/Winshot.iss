@@ -67,6 +67,8 @@ Compression=none
 #else
 UninstallDisplayName={#AppName}
 Compression=lzma2/ultra64
+; ffmpeg.exe and ffprobe.exe are mostly the same 84 MB, which only a larger window than ultra64's 64 MB can see.
+LZMADictionarySize=131072
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
 ChangesAssociations=yes
