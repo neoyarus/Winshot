@@ -5,6 +5,7 @@
 #![doc = include_str!("../README.md")]
 
 mod beautify;
+mod blur;
 mod catalog;
 mod effects;
 mod gradient;
@@ -14,6 +15,7 @@ pub mod scroll;
 mod snap;
 
 pub use beautify::{Beautify, BeautifyMode, FrameCorner, FramePreview, RenderError};
+pub use blur::gaussian_blur_rgba;
 pub use catalog::STYLE_NAMES;
 pub use effects::{Effects, Preset};
 pub use gradient::style_swatch;
