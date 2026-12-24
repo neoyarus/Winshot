@@ -1239,7 +1239,7 @@ mod tests {
             let c = if f(x, y) { 245 } else { 20 };
             image::Rgba([c, c, c, 255])
         });
-        BoundarySnapIndex::new(&image).unwrap()
+        BoundarySnapIndex::new(std::sync::Arc::new(image)).unwrap()
     }
 
     #[test]

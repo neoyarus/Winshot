@@ -1,5 +1,6 @@
+use std::sync::Arc;
+
 use image::RgbaImage;
-use rayon::prelude::*;
 
 const MIN_STRENGTH: f32 = 28.0;
 const MIN_FRACTION: f32 = 0.55;
@@ -12,35 +13,18 @@ pub struct Hit {
     pub strength: f32,
 }
 
-/// Keep only RGB and compute the original floating-point distances on the
-/// candidate rows or columns. Quantizing them can turn a weak edge into a snap.
+/// Share the frozen RGBA capture and read RGB only where an edge is queried.
 pub struct BoundarySnapIndex {
-    width: usize,
-    height: usize,
-    colors: Vec<[u8; 3]>,
+    image: Arc<RgbaImage>,
 }
 
 impl BoundarySnapIndex {
-    pub fn new(image: &RgbaImage) -> Option<Self> {
+    pub fn new(image: Arc<RgbaImage>) -> Option<Self> {
         let (w, h) = image.dimensions();
         if w < 2 || h < 2 || u64::from(w) * u64::from(h) > 40_000_000 {
             return None;
         }
-        let width = w as usize;
-        let height = h as usize;
-        let mut colors = Vec::new();
-        colors.try_reserve_exact(width * height).ok()?;
-        colors.resize(width * height, [0; 3]);
-        colors
-            .par_iter_mut()
-            .zip(image.as_raw().as_chunks::<4>().0.par_iter())
-            .with_min_len(16384)
-            .for_each(|(rgb, p)| rgb.copy_from_slice(&p[..3]));
-        Some(Self {
-            width,
-            height,
-            colors,
-        })
+        Some(Self { image })
     }
 
     /// All coordinates and the search radius are relative to the screenshot, in pixels.
@@ -86,8 +70,8 @@ impl BoundarySnapIndex {
         if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
             return None;
         }
-        let sx = self.width as f32 / w;
-        let sy = self.height as f32 / h;
+        let sx = self.image.width() as f32 / w;
+        let sy = self.image.height() as f32 / h;
         let (origin, across, scale, other) = if vertical {
             (x, y, sx, sy)
         } else {
@@ -107,10 +91,12 @@ impl BoundarySnapIndex {
         if ![at, from, to, radius].iter().all(|n| n.is_finite()) {
             return None;
         }
+        let (width, height) = (self.image.width() as usize, self.image.height() as usize);
+        let pixels = self.image.as_raw().as_chunks::<4>().0;
         let (size, span_size, step, neighbor) = if vertical {
-            (self.width, self.height, self.width, 1)
+            (width, height, width, 1)
         } else {
-            (self.height, self.width, 1, self.width)
+            (height, width, 1, width)
         };
         let center = (at.round() as usize).min(size);
         let radius = (radius.round() as usize).clamp(1, size);
@@ -127,17 +113,24 @@ impl BoundarySnapIndex {
                     continue;
                 }
                 let mut i = if vertical {
-                    first * self.width + boundary
+                    first * width + boundary
                 } else {
-                    boundary * self.width + first
+                    boundary * width + first
                 };
                 let mut sum = 0.;
                 let mut support = 0;
-                for _ in first..=last {
-                    let diff = color_distance(self.colors[i], self.colors[i - neighbor]);
-                    sum += diff;
-                    support += (diff >= MIN_STRENGTH) as u32;
-                    i += step;
+                for start in (first..=last).step_by(64) {
+                    let end = (start + 64).min(last + 1);
+                    for _ in start..end {
+                        let diff = color_distance(pixels[i], pixels[i - neighbor]);
+                        sum += diff;
+                        support += (diff >= MIN_STRENGTH) as u32;
+                        i += step;
+                    }
+                    let remaining = (last + 1 - end) as u32;
+                    if ((support + remaining) as f32) / count < MIN_FRACTION {
+                        break;
+                    }
                 }
                 let mean = sum / count;
                 if mean >= MIN_STRENGTH && support as f32 / count >= MIN_FRACTION {
@@ -156,9 +149,38 @@ impl BoundarySnapIndex {
     }
 }
 
-fn color_distance(a: [u8; 3], b: [u8; 3]) -> f32 {
+fn color_distance(a: [u8; 4], b: [u8; 4]) -> f32 {
     let r = f32::from(a[0]) - f32::from(b[0]);
     let g = f32::from(a[1]) - f32::from(b[1]);
     let b = f32::from(a[2]) - f32::from(b[2]);
     (r * r + g * g + b * b).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn shares_capture_pixels_and_ignores_alpha_at_edges() {
+        let image = Arc::new(RgbaImage::from_fn(12, 10, |x, y| {
+            let gray = if y >= 6 { 225 } else { 25 };
+            Rgba([gray, gray, gray, if x >= 5 { 255 } else { 0 }])
+        }));
+        let snap = BoundarySnapIndex::new(image.clone()).unwrap();
+        assert!(Arc::ptr_eq(&image, &snap.image));
+        assert_eq!(snap.vertical(5., 0., 9., 2.), None);
+        assert_eq!(snap.horizontal(5., 0., 11., 2.), Some(6));
+    }
+
+    #[test]
+    fn an_edge_can_reach_the_support_threshold_near_the_end() {
+        let image = RgbaImage::from_fn(2, 200, |x, y| {
+            let gray = if x == 1 && y >= 90 { 255 } else { 0 };
+            Rgba([gray, gray, gray, 255])
+        });
+        let snap = BoundarySnapIndex::new(image.into()).unwrap();
+        assert_eq!(snap.vertical(1., 0., 199., 1.), Some(1));
+        assert_eq!(snap.vertical(1., 0., 198., 1.), None);
+    }
 }

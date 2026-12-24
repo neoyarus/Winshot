@@ -31,7 +31,7 @@ fn export(image: &RgbaImage, pixels_per_point: f32) -> Result<RgbaImage, RenderE
 
 ## Snapping
 
-Build `BoundarySnapIndex::new(&screen)` once per frozen desktop. `vertical(x, y_min, y_max, radius)` and `horizontal(y, x_min, x_max, radius)` work in physical image pixels. The nearest qualifying coordinate is returned. The origin-aware `nearest_vertical` and `nearest_horizontal` accept a display-space rectangle and return both display and pixel coordinates. The index stores three bytes per pixel and declines screens over 40 megapixels.
+Build `BoundarySnapIndex::new(screen.clone())` from the shared frozen desktop image. `vertical(x, y_min, y_max, radius)` and `horizontal(y, x_min, x_max, radius)` work in physical image pixels. The nearest qualifying coordinate is returned. The origin-aware `nearest_vertical` and `nearest_horizontal` accept a display-space rectangle and return both display and pixel coordinates. The index reads the shared pixels and declines screens over 40 megapixels.
 
 ## Scroll capture
 
