@@ -149,6 +149,7 @@ pub enum RecordingEvent {
 pub(crate) enum Event {
     Hotkey { token: u64, id: u16 },
     Escape { token: u64 },
+    ManualWheel { token: u64, horizontal: bool },
     Recording { token: u64, event: RecordingEvent },
     Applied { request: u64, ok: bool },
 }

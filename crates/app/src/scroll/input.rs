@@ -67,6 +67,7 @@ pub(super) struct Desktop {
     target: HWND,
     helper: Option<winshot_elevated::ScrollGuard>,
     via_helper: bool,
+    initial_axis: Axis,
 }
 
 impl Desktop {
@@ -98,6 +99,7 @@ impl Desktop {
                 region.bottom(),
             ]),
             via_helper: false,
+            initial_axis: Axis::Vertical,
         }
     }
 
@@ -155,11 +157,26 @@ fn window_at((x, y): (i32, i32)) -> HWND {
 }
 
 impl Source for Desktop {
-    fn wait(&mut self, duration: Duration) -> Option<Command> {
-        let until = Instant::now() + duration;
+    fn wait(&mut self, duration: Duration, manual: bool) -> Option<Command> {
+        let start = Instant::now();
+        let until = start + duration;
         loop {
             if let Some(command) = self.shortcut() {
                 return Some(command);
+            }
+            // Give the document a display refresh to move, then interrupt
+            // the longer idle poll. The stitcher takes precedence once
+            // it has measured the direction from real frames.
+            if manual
+                && start.elapsed() >= Duration::from_millis(16)
+                && let Some(horizontal) = self.helper.as_ref().and_then(|s| s.take_manual_wheel())
+            {
+                self.initial_axis = if horizontal {
+                    Axis::Horizontal
+                } else {
+                    Axis::Vertical
+                };
+                return None;
             }
             let remaining = until.saturating_duration_since(Instant::now());
             match self
@@ -172,6 +189,10 @@ impl Source for Desktop {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    fn initial_axis(&self) -> Axis {
+        self.initial_axis
     }
 
     fn capture(&mut self) -> Result<RgbaImage> {

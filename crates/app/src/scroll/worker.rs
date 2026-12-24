@@ -75,7 +75,8 @@ impl Drop for Worker {
 }
 
 pub(super) trait Source {
-    fn wait(&mut self, duration: Duration) -> Option<Command>;
+    fn wait(&mut self, duration: Duration, manual: bool) -> Option<Command>;
+    fn initial_axis(&self) -> Axis;
     fn capture(&mut self) -> Result<RgbaImage>;
     fn cursor(&self) -> (i32, i32);
     fn center_cursor(&mut self) -> bool;
@@ -90,13 +91,13 @@ enum Event {
 /// Sample at least two display refreshes apart. Animated regions may never
 /// match pixel-for-pixel, so bound the wait and let the matcher mask them.
 fn sample(io: &mut impl Source, delay_ms: u64, settle: bool) -> Result<Event> {
-    if let Some(command) = io.wait(Duration::from_millis(delay_ms)) {
+    if let Some(command) = io.wait(Duration::from_millis(delay_ms), !settle) {
         return Ok(Event::Command(command));
     }
     let mut last = io.capture()?;
     if settle {
         for delay in [34, 51, 76, 80, 80, 80] {
-            if let Some(command) = io.wait(Duration::from_millis(delay)) {
+            if let Some(command) = io.wait(Duration::from_millis(delay), false) {
                 return Ok(Event::Command(command));
             }
             let next = io.capture()?;
@@ -222,7 +223,7 @@ fn run(io: &mut impl Source, options: Options, updates: &Updates) -> Result<Opti
         // consume a no-movement retry or suggest forward displacement.
         let stepped = automatic && !center;
         let reseed = center && stitcher.axis().is_none();
-        let event = if let Some(command) = io.wait(Duration::ZERO) {
+        let event = if let Some(command) = io.wait(Duration::ZERO, false) {
             Ok(Event::Command(command))
         } else if center {
             center = false;
@@ -234,7 +235,7 @@ fn run(io: &mut impl Source, options: Options, updates: &Updates) -> Result<Opti
             // Keep the hover highlight in the same place for every frame.
             sample(io, 300, true)
         } else if automatic {
-            let axis = stitcher.axis().unwrap_or(Axis::Vertical);
+            let axis = stitcher.axis().unwrap_or_else(|| io.initial_axis());
             if !io.scroll(axis, motion.ticks(options.speed)) {
                 // Leaving the selected rectangle or holding a modifier
                 // pauses automatic input. The manual session remains valid.

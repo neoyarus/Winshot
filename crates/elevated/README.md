@@ -18,7 +18,7 @@ The wire format uses a little-endian 32-bit length and a bounded payload. The si
 
 - The app supplies up to 64 configured shortcuts. Bare keys are limited to Print Screen and F1–F24. Other keys need Ctrl, Alt or Win. Settings suspends these bindings while assigning shortcuts. Matching actions return an ID.
 - The recorder requests clicks and shortcut labels separately. Clicks must be inside the recording rectangle. Labels require a foreground administrator window that intersects the capture. Ordinary typing, Shift-only typing and AltGr are excluded. The helper sends completed labels and button effects without raw keyboard events. The recorder merges duplicates during focus changes.
-- A scroll capture has an explicit rectangle and lifetime. The helper can center the pointer there and scroll the selected administrator window. Each wheel action checks the window, process, pointer and modifiers. Escape cancels the capture. A failed burst returns to manual mode.
+- A scroll capture has an explicit rectangle and lifetime. A manual wheel turn in that rectangle wakes the capture worker and supplies an initial direction. The helper can center the pointer there and scroll the selected administrator window. Each automatic wheel action checks the window, process, pointer and modifiers. Escape cancels the capture. A failed burst returns to manual mode.
 - Foreground requests are restricted to visible top-level windows of the authenticated Winshot process.
 
 The helper has no request for launching a program, reading arbitrary files, entering text or interacting with a secure desktop.

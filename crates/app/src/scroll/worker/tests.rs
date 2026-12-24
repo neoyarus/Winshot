@@ -12,6 +12,7 @@ struct Synthetic {
     captured: usize,
     wheels: RefCell<Vec<(Axis, u8)>>,
     refuse_wheel: bool,
+    first_axis: Option<Axis>,
 }
 
 fn pixels(w: u32, h: u32, left: u32, top: u32) -> RgbaImage {
@@ -33,7 +34,7 @@ impl Synthetic {
 }
 
 impl Source for Synthetic {
-    fn wait(&mut self, _: Duration) -> Option<Command> {
+    fn wait(&mut self, _: Duration, _manual: bool) -> Option<Command> {
         if self
             .commands
             .front()
@@ -42,6 +43,9 @@ impl Source for Synthetic {
             return self.commands.pop_front().map(|(_, command)| command);
         }
         None
+    }
+    fn initial_axis(&self) -> Axis {
+        self.first_axis.unwrap_or(Axis::Vertical)
     }
     fn capture(&mut self) -> Result<RgbaImage> {
         self.captured += 1;
@@ -129,6 +133,17 @@ fn auto_reseeds_after_hover_and_alternates_bursts_until_the_end() {
         .map(|&(_, count)| count)
         .collect();
     assert_eq!(ticks, [3, 3, 3, 2, 3, 2, 3, 2]);
+}
+
+#[test]
+fn manual_wheel_direction_is_used_before_the_first_measured_strip() {
+    let mut source = Synthetic::vertical(&[0, 0, 0, 0, 0, 0], &[(2, Command::Toggle), (5, STOP)]);
+    source.first_axis = Some(Axis::Horizontal);
+    let done = run(&mut source, options(), &Updates::default())
+        .unwrap()
+        .unwrap();
+    assert!(done.warning.is_none());
+    assert_eq!(*source.wheels.borrow(), [(Axis::Horizontal, 3)]);
 }
 
 #[test]

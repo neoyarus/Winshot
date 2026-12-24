@@ -5,7 +5,7 @@ use crossbeam_channel::{Sender, bounded};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -52,6 +52,7 @@ struct Scroll {
     token: u64,
     area: Area,
     cancel: Arc<AtomicBool>,
+    motion: Arc<AtomicU8>,
 }
 struct Hub {
     link: Option<Link>,
@@ -138,6 +139,14 @@ impl Hub {
                     && s.token == token
                 {
                     s.cancel.store(true, Ordering::Release);
+                }
+            }
+            Event::ManualWheel { token, horizontal } => {
+                if let Some(s) = &self.scroll
+                    && s.token == token
+                {
+                    s.motion
+                        .store(if horizontal { 2 } else { 1 }, Ordering::Release);
                 }
             }
             Event::Recording { token, event } => {
@@ -257,6 +266,7 @@ impl Drop for RecordingGuard {
 pub struct ScrollGuard {
     token: u64,
     cancel: Arc<AtomicBool>,
+    motion: Arc<AtomicU8>,
 }
 impl ScrollGuard {
     pub fn begin(area: Area) -> Option<Self> {
@@ -269,13 +279,28 @@ impl ScrollGuard {
         }
         let token = next();
         let cancel = Arc::new(AtomicBool::new(false));
+        let motion = Arc::new(AtomicU8::new(0));
         hub.scroll = Some(Scroll {
             token,
             area,
             cancel: cancel.clone(),
+            motion: motion.clone(),
         });
         hub.send(Request::BeginScroll { token, area });
-        Some(Self { token, cancel })
+        Some(Self {
+            token,
+            cancel,
+            motion,
+        })
+    }
+    /// A single pending wake-up is enough for any burst of manual input.
+    /// True denotes the horizontal wheel.
+    pub fn take_manual_wheel(&self) -> Option<bool> {
+        match self.motion.swap(0, Ordering::AcqRel) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
     }
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
@@ -440,7 +465,32 @@ mod tests {
             token: 10,
             area: [0, 0, 1, 1],
             cancel: cancel.clone(),
+            motion: Arc::new(AtomicU8::new(0)),
         });
+        let motion = hub.scroll.as_ref().unwrap().motion.clone();
+        let _ = hub.route(
+            8,
+            Event::ManualWheel {
+                token: 9,
+                horizontal: true,
+            },
+        );
+        assert_eq!(motion.load(Ordering::Acquire), 0);
+        let _ = hub.route(
+            8,
+            Event::ManualWheel {
+                token: 10,
+                horizontal: false,
+            },
+        );
+        let _ = hub.route(
+            8,
+            Event::ManualWheel {
+                token: 10,
+                horizontal: true,
+            },
+        );
+        assert_eq!(motion.load(Ordering::Acquire), 2);
         let _ = hub.route(8, Event::Escape { token: 9 });
         assert!(!cancel.load(Ordering::Acquire));
         let _ = hub.route(8, Event::Escape { token: 10 });

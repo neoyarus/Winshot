@@ -1,5 +1,5 @@
 //! One message thread per authenticated session. Hooks never wait on IPC.
-//! Mouse observation is enabled only during a recording that requested it.
+//! The mouse hook exists only for requested clicks or an active scroll capture.
 mod bindings;
 mod scroll;
 use crate::{
@@ -103,30 +103,19 @@ impl State {
                 None
             }
             Request::Recording { capture } => {
-                if capture.is_some_and(|c| c.clicks) {
-                    if self.mouse.is_null() {
-                        self.mouse = unsafe {
-                            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null()), 0)
-                        };
-                        if self.mouse.is_null() {
-                            return false;
-                        }
-                    }
-                } else {
-                    self.remove_mouse()
-                }
                 with_bindings(|b| b.recording = capture);
-                None
+                return self.sync_mouse();
             }
             Request::BeginScroll { token, area } => {
                 self.scroll = Some(Scroll::new(token, area));
-                with_bindings(|b| b.scroll = Some(token));
-                None
+                with_bindings(|b| b.scroll = Some((token, area)));
+                return self.sync_mouse();
             }
             Request::EndScroll { token } => {
                 if self.scroll.as_ref().is_some_and(|s| s.token == token) {
                     self.scroll = None;
                     with_bindings(|b| b.scroll = None);
+                    return self.sync_mouse();
                 }
                 None
             }
@@ -165,6 +154,21 @@ impl State {
                 .with_borrow(|h| h.as_ref().is_some_and(|h| emit(&h.events, &h.stop, event)));
         }
         true
+    }
+    fn sync_mouse(&mut self) -> bool {
+        let clicks = ACTIVE.with_borrow(|h| {
+            h.as_ref()
+                .is_some_and(|h| h.bindings.recording.is_some_and(|c| c.clicks))
+        });
+        if !clicks && self.scroll.is_none() {
+            self.remove_mouse();
+            return true;
+        }
+        if self.mouse.is_null() {
+            self.mouse =
+                unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), GetModuleHandleW(null()), 0) };
+        }
+        !self.mouse.is_null()
     }
     fn remove_mouse(&mut self) {
         if !self.mouse.is_null() {
@@ -354,34 +358,89 @@ fn localize_keycap(key: u8, keys: &mut [String]) {
     }
 }
 unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
-    let button = match message as u32 {
-        WM_LBUTTONDOWN => 1,
-        WM_RBUTTONDOWN => 2,
-        WM_MBUTTONDOWN => 3,
-        _ => 0,
-    };
-    if code == HC_ACTION as i32 && button != 0 {
+    let message = message as u32;
+    if code == HC_ACTION as i32
+        && matches!(
+            message,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+        )
+    {
         let info = unsafe { &*(data as *const MSLLHOOKSTRUCT) };
         if info.dwExtraInfo != MARKER && info.flags & LLMHF_INJECTED == 0 {
             ACTIVE.with(|cell| {
                 let Ok(state) = cell.try_borrow() else { return };
                 let Some(hook) = state.as_ref() else { return };
-                let Some(c) = hook.bindings.recording else {
-                    return;
-                };
                 let POINT { x, y } = info.pt;
-                if c.clicks && inside(c.area, x, y) && is_elevated(pid(root_at(x, y))) {
-                    emit(
-                        &hook.events,
-                        &hook.stop,
-                        Event::Recording {
-                            token: c.token,
-                            event: RecordingEvent::Click { x, y, button },
-                        },
-                    );
+                if let Some(event) = mouse_event(&hook.bindings, message, x, y)
+                    && is_elevated(pid(root_at(x, y)))
+                {
+                    emit(&hook.events, &hook.stop, event);
                 }
             });
         }
     }
-    unsafe { CallNextHookEx(null_mut(), code, message, data) }
+    unsafe { CallNextHookEx(null_mut(), code, message as WPARAM, data) }
+}
+
+fn mouse_event(bindings: &Bindings, message: u32, x: i32, y: i32) -> Option<Event> {
+    let button = match message {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let (token, area) = bindings.scroll?;
+            return inside(area, x, y).then_some(Event::ManualWheel {
+                token,
+                horizontal: message == WM_MOUSEHWHEEL,
+            });
+        }
+        WM_LBUTTONDOWN => 1,
+        WM_RBUTTONDOWN => 2,
+        WM_MBUTTONDOWN => 3,
+        _ => return None,
+    };
+    let c = bindings
+        .recording
+        .filter(|c| c.clicks && inside(c.area, x, y))?;
+    Some(Event::Recording {
+        token: c.token,
+        event: RecordingEvent::Click { x, y, button },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manual_wheel_notices_are_region_scoped_and_independent_of_click_effects() {
+        let mut b = Bindings::default();
+        assert!(mouse_event(&b, WM_MOUSEWHEEL, 10, 10).is_none());
+        b.scroll = Some((7, [0, 0, 120, 100]));
+        assert!(matches!(
+            mouse_event(&b, WM_MOUSEHWHEEL, 10, 10),
+            Some(Event::ManualWheel {
+                token: 7,
+                horizontal: true
+            })
+        ));
+        assert!(matches!(
+            mouse_event(&b, WM_MOUSEWHEEL, 10, 10),
+            Some(Event::ManualWheel {
+                token: 7,
+                horizontal: false
+            })
+        ));
+        assert!(mouse_event(&b, WM_MOUSEWHEEL, 120, 10).is_none());
+        assert!(mouse_event(&b, WM_LBUTTONDOWN, 10, 10).is_none());
+        b.recording = Some(Capture {
+            token: 9,
+            area: [10, 10, 120, 100],
+            clicks: true,
+            shortcuts: false,
+        });
+        assert!(matches!(
+            mouse_event(&b, WM_RBUTTONDOWN, 10, 10),
+            Some(Event::Recording { token: 9, .. })
+        ));
+        assert!(mouse_event(&b, WM_MOUSEMOVE, 10, 10).is_none());
+        b.scroll = None;
+        assert!(mouse_event(&b, WM_MOUSEWHEEL, 10, 10).is_none());
+    }
 }

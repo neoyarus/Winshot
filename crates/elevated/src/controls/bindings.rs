@@ -9,7 +9,7 @@ use crate::{
 pub(super) struct Bindings {
     pub token: u64,
     pub keys: Vec<Hotkey>,
-    pub scroll: Option<u64>,
+    pub scroll: Option<(u64, crate::wire::Area)>,
     pub recording: Option<Capture>,
     // Only claimed actions and displayed chords need repeat suppression.
     held: Vec<(u8, u32)>,
@@ -60,7 +60,7 @@ impl Bindings {
             }
             return false;
         }
-        if let Some(token) = self.scroll
+        if let Some((token, _)) = self.scroll
             && key == 0x1b
         {
             if elevated(None) {
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn escape_and_recording_are_limited_to_the_requested_context() {
         let mut keys = Bindings {
-            scroll: Some(12),
+            scroll: Some((12, [0, 0, 100, 100])),
             ..Default::default()
         };
         let reject = |_| panic!("must not be forwarded");
