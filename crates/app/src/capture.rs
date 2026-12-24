@@ -43,9 +43,11 @@ struct Start {
     auto_record: bool,
     previous: HWND,
     source: Source,
+    requested_at: Option<Instant>,
 }
 impl Host {
     pub fn capture(&mut self, goal: Goal) -> Result<()> {
+        let requested_at = Instant::now();
         if self.capture_busy() {
             return Ok(());
         }
@@ -61,6 +63,7 @@ impl Host {
             goal,
             previous,
             source: Source::foreground(previous),
+            requested_at: Some(requested_at),
         };
         self.set_capture_hidden(true);
         if seconds > 0 {
@@ -301,6 +304,7 @@ impl Overlay {
                 auto_record: false,
                 previous: std::ptr::null_mut(),
                 source: Source::default(),
+                requested_at: None,
             },
             desktop,
             desktop,
@@ -656,6 +660,14 @@ impl Overlay {
 }
 
 impl View for Overlay {
+    fn first_presented(&mut self) {
+        if let Some(started) = self.start.requested_at.take() {
+            let elapsed = started.elapsed().as_secs_f64() * 1000.;
+            std::thread::spawn(move || {
+                log::info!(target: "winshot_diagnostics", "Capture to first overlay: {elapsed:.2} ms");
+            });
+        }
+    }
     fn preferences_changed(&mut self, prefs: &Prefs) {
         self.theme = crate::settings::theme(prefs);
         if let Some(doc) = self.doc.as_mut() {

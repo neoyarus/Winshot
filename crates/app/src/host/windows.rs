@@ -396,6 +396,9 @@ impl Surface {
             } else {
                 platform::show_inactive(hwnd);
             }
+            if let Some(view) = app.panels[idx].view.as_mut() {
+                view.first_presented();
+            }
             self.window.request_redraw();
         }
         Ok(())

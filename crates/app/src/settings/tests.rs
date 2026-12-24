@@ -116,6 +116,7 @@ fn every_pane_fits_the_window() {
 #[test]
 fn original_window_size_tracks_windows_theme_on_every_pane() {
     let mut bench = Bench::new(Prefs::default());
+    let before = bench.host.prefs.clone();
     let mut renderer = crate::host::raster::Raster::default();
     let output_dir = std::env::var_os("WINSHOT_SETTINGS_TEST_RENDER_DIR").map(PathBuf::from);
     if let Some(dir) = &output_dir {
@@ -156,7 +157,7 @@ fn original_window_size_tracks_windows_theme_on_every_pane() {
             }
         }
     }
-    assert_eq!(bench.host.prefs, Prefs::default());
+    assert_eq!(bench.host.prefs, before);
 }
 
 #[test]
@@ -221,19 +222,21 @@ fn relaunch_after_import_respects_the_host_quit_path() {
 #[test]
 fn looking_at_the_settings_changes_nothing() {
     let mut bench = Bench::new(Prefs::default());
+    let before = bench.host.prefs.clone();
     for tab in Tab::ALL {
         bench.view.tab = tab;
         bench.texts(vec2(700., 4000.));
     }
     bench.view.finish(&mut bench.host);
-    assert_eq!(bench.host.prefs, Prefs::default());
+    assert_eq!(bench.host.prefs, before);
 }
 
 #[test]
 fn general_hides_an_unsupported_administrator_helper_and_preserves_legacy_settings() {
     let mut prefs = Prefs::default();
     prefs.set("runAsAdministrator", true);
-    let mut bench = Bench::new(prefs.clone());
+    let mut bench = Bench::new(prefs);
+    let before = bench.host.prefs.clone();
     let texts = bench.texts(vec2(700., 4000.));
     assert!(!bench.host.admin.supported());
     assert!(!bench.host.admin.enabled());
@@ -243,7 +246,8 @@ fn general_hides_an_unsupported_administrator_helper_and_preserves_legacy_settin
             .iter()
             .any(|(text, _)| text == &tr("Run as administrator"))
     );
-    assert_eq!(bench.host.prefs, prefs);
+    assert!(bench.host.prefs.flag("runAsAdministrator", false));
+    assert_eq!(bench.host.prefs, before);
 }
 
 #[test]

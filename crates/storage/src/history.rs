@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+const CORRUPT_INDEX: &str = "index.json.corrupt";
 const SIDECARS: [&str; 5] = [
     "thumb.png",
     "preview.png",
@@ -204,11 +205,7 @@ impl Index {
         let Some(bytes) = bytes else {
             return Ok(Self::default());
         };
-        let rows = bounded_json::parse(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
-            .context("The screenshot history index is damaged. No captures have been changed.")?;
-        let Value::Array(rows) = rows else {
-            anyhow::bail!("Expected a list of screenshot history entries.");
-        };
+        let rows = Self::rows(&bytes)?;
         let mut index = Self {
             original: Some(bytes),
             ..Default::default()
@@ -227,6 +224,13 @@ impl Index {
             }
         }
         Ok(index)
+    }
+
+    fn rows(bytes: &[u8]) -> Result<Vec<Value>> {
+        match bounded_json::parse(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))? {
+            Value::Array(rows) => Ok(rows),
+            _ => anyhow::bail!("Expected a list of screenshot history entries."),
+        }
     }
 
     fn sort(&mut self, by_edit: bool) {
@@ -279,18 +283,50 @@ impl Index {
 pub struct History {
     root: PathBuf,
     snapshot: Arc<Mutex<Option<Index>>>,
+    recovered: bool,
 }
 
 impl History {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         fs::create_dir_all(dir.as_ref())?;
-        let history = Self {
+        let mut history = Self {
             root: std::path::absolute(dir)?,
             snapshot: Arc::default(),
+            recovered: false,
         };
+        history.recovered = history.recover_index().unwrap_or(false);
         // Sweeping is best effort and confined to known, unreferenced caches.
         let _ = history.sweep();
         Ok(history)
+    }
+
+    pub fn recovered_index(&self) -> bool {
+        self.recovered
+    }
+
+    fn recover_index(&self) -> Result<bool> {
+        let _lock = self.lock(true)?;
+        let path = self.root.join("index.json");
+        let Some(bytes) = optional(&path, MAX_INDEX_BYTES)? else {
+            return Ok(false);
+        };
+        if Index::rows(&bytes).is_ok() {
+            return Ok(false);
+        }
+        let backup = self.root.join(CORRUPT_INDEX);
+        let backup = if regular(&backup)? {
+            self.root
+                .join(format!("index.{}.json.corrupt", Uuid::new_v4()))
+        } else {
+            backup
+        };
+        replace(&backup, |file| Ok(file.write_all(&bytes)?))?;
+        Index {
+            original: Some(bytes),
+            ..Index::default()
+        }
+        .publish(&self.root)?;
+        Ok(true)
     }
 
     fn lock(&self, exclusive: bool) -> Result<File> {
@@ -599,6 +635,10 @@ impl History {
     /// that unindexed captures, raw files or unfamiliar revisions are disposable.
     pub fn sweep(&self) -> Result<usize> {
         let _lock = self.lock(true)?;
+        // A recovered index cannot establish which old previews belong to captures.
+        if regular(&self.root.join(CORRUPT_INDEX))? {
+            return Ok(0);
+        }
         let index = Index::read(&self.root)?;
         if index.original.is_none() || !index.unrecognized.is_empty() || index.duplicates {
             return Ok(0);

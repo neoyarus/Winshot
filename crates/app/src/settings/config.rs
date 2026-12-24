@@ -185,10 +185,7 @@ fn windows_is_light() -> bool {
 /// Applies the saved tool styles, colors, toolbar and shortcuts. `grow_to_fit` and `interactive` stay as they are.
 /// Call on a new canvas. Existing editors should use refresh_canvas_controls.
 pub fn configure_canvas(canvas: &mut Canvas, prefs: &Prefs) {
-    let mut settings = winshot_canvas::Settings::from_json(prefs.as_json());
-    if prefs.get::<i32>("pencilSmoothMode").is_none() {
-        settings.pencil_smooth_mode = prefs.flag("pencilSmoothEnabled", true).into();
-    }
+    let settings = winshot_canvas::Settings::from_json(prefs.as_json());
     if canvas.settings() != &settings {
         canvas.set_settings(settings);
     }
@@ -252,7 +249,8 @@ pub fn recording_config(prefs: &Prefs, gif: bool) -> Config {
         fps: within("recordingFPS", 1..=120, 30),
         system_audio: !gif && prefs.flag("recordSystemAudio", false),
         microphone: !gif && prefs.flag("recordMicAudio", false),
-        microphone_device: device("selectedMicDeviceUID"),
+        microphone_device: winshot_recording::microphone_id(prefs.text("selectedMicDeviceUID", ""))
+            .map(str::to_owned),
         audio_tracks: if to_editor {
             AudioTracks::Separate
         } else {
@@ -298,6 +296,53 @@ pub fn recording_config(prefs: &Prefs, gif: bool) -> Config {
 
 /// Moves values from keys that older versions used. Safe to repeat.
 pub fn migrate(prefs: &mut Prefs) {
+    if prefs
+        .as_json()
+        .get("filenameTemplate")
+        .is_none_or(serde_json::Value::is_null)
+    {
+        let template = if prefs.flag("useWindowTitleInFilename", false) {
+            "Screenshot {date} at {time} — {window}"
+        } else {
+            winshot_storage::DEFAULT_TEMPLATE
+        };
+        prefs.set("filenameTemplate", template);
+        prefs.remove("useWindowTitleInFilename");
+    }
+    if !prefs.flag("legacyVividEffectStateCleared", false) {
+        if prefs.int("effectsPreset", 0) == winshot_imaging::Preset::Vivid as i32
+            && (prefs.num("effectsContrast", 0.) - 1.2).abs() < 0.0001
+            && (prefs.num("effectsSaturation", 0.) - 1.5).abs() < 0.0001
+        {
+            for key in [
+                "effectsPreset",
+                "effectsBrightness",
+                "effectsContrast",
+                "effectsSaturation",
+                "effectsSharpness",
+            ] {
+                prefs.remove(key);
+            }
+        }
+        prefs.set("legacyVividEffectStateCleared", true);
+    }
+    if prefs
+        .as_json()
+        .get("pencilSmoothEnabled")
+        .is_some_and(|value| !value.is_null())
+    {
+        prefs.set(
+            "pencilSmoothMode",
+            i32::from(prefs.flag("pencilSmoothEnabled", false)),
+        );
+        prefs.remove("pencilSmoothEnabled");
+    }
+    if prefs
+        .text("selectedMicDeviceUID", "")
+        .starts_with("CADefaultDeviceAggregate")
+    {
+        prefs.remove("selectedMicDeviceUID");
+    }
     if prefs.get::<i32>("ocrAction").is_none() && !prefs.flag("autoCopyOCRText", true) {
         prefs.set("ocrAction", 1);
     }
@@ -397,6 +442,7 @@ mod tests {
         }));
         ENABLED_TOOLS.set(&mut p, Tool::Stamp as i64, false);
         ACTIONS.set(&mut p, ToolbarAction::AutoRedact as i64, false);
+        migrate(&mut p);
         configure_canvas(&mut canvas, &p);
         assert_eq!(
             (
@@ -545,6 +591,67 @@ mod tests {
         );
         let mut fresh = Prefs::default();
         migrate(&mut fresh);
-        assert_eq!(fresh, Prefs::default());
+        assert_eq!(
+            fresh.text("filenameTemplate", ""),
+            winshot_storage::DEFAULT_TEMPLATE
+        );
+        let saved = fresh.clone();
+        migrate(&mut fresh);
+        assert_eq!(fresh, saved);
+    }
+
+    #[test]
+    fn original_filename_and_pencil_preferences_migrate_once() {
+        let mut p = prefs(
+            json!({"useWindowTitleInFilename": true, "pencilSmoothEnabled": false, "pencilSmoothMode": 2}),
+        );
+        migrate(&mut p);
+        assert_eq!(
+            p.text("filenameTemplate", ""),
+            "Screenshot {date} at {time} — {window}"
+        );
+        assert_eq!(p.int("pencilSmoothMode", -1), 0);
+        assert!(p.as_json().get("pencilSmoothEnabled").is_none());
+        assert!(p.as_json().get("useWindowTitleInFilename").is_none());
+        p.merge(json!({"filenameTemplate": "Custom", "useWindowTitleInFilename": true, "pencilSmoothMode": 2}));
+        migrate(&mut p);
+        assert_eq!(p.text("filenameTemplate", ""), "Custom");
+        assert_eq!(p.int("pencilSmoothMode", -1), 2);
+    }
+
+    #[test]
+    fn clears_only_the_obsolete_vivid_defaults_once() {
+        let legacy = json!({"effectsPreset": 7, "effectsContrast": 1.2, "effectsSaturation": 1.5, "effectsBrightness": 0.2, "effectsSharpness": 0.1});
+        let mut custom = prefs(legacy.clone());
+        custom.set("effectsSaturation", 1.6);
+        migrate(&mut custom);
+        assert_eq!(custom.int("effectsPreset", 0), 7);
+
+        let mut p = prefs(legacy.clone());
+        migrate(&mut p);
+        assert!(p.flag("legacyVividEffectStateCleared", false));
+        for key in legacy.as_object().unwrap().keys() {
+            assert!(p.as_json().get(key).is_none());
+        }
+        p.merge(legacy);
+        migrate(&mut p);
+        assert_eq!(p.int("effectsPreset", 0), 7);
+    }
+
+    #[test]
+    fn temporary_microphone_preference_uses_default_before_and_after_migration() {
+        let mut p = prefs(
+            json!({"recordMicAudio": true, "selectedMicDeviceUID": "CADefaultDeviceAggregate-123"}),
+        );
+        assert_eq!(recording_config(&p, false).microphone_device, None);
+        migrate(&mut p);
+        assert!(p.as_json().get("selectedMicDeviceUID").is_none());
+        assert!(recording_config(&p, false).microphone);
+        p.set("selectedMicDeviceUID", "explicit");
+        migrate(&mut p);
+        assert_eq!(
+            recording_config(&p, false).microphone_device.as_deref(),
+            Some("explicit")
+        );
     }
 }

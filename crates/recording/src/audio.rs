@@ -176,7 +176,7 @@ impl EndpointMeter {
                 let run = || -> Result<()> {
                     let devices = enumerator()?;
                     let meter: Endpoints::IAudioMeterInformation = unsafe {
-                        let input = match id.as_deref().filter(|value| !value.is_empty()) {
+                        let input = match id.as_deref().and_then(microphone_id) {
                             Some(id) => devices.GetDevice(&HSTRING::from(id))?,
                             None => devices.GetDefaultAudioEndpoint(eCapture, eMultimedia)?,
                         };
@@ -346,10 +346,14 @@ impl Drop for Stream {
     }
 }
 
+pub fn microphone_id(id: &str) -> Option<&str> {
+    (!id.is_empty() && !id.starts_with("CADefaultDeviceAggregate")).then_some(id)
+}
+
 fn microphone(id: Option<&str>) -> Result<IAudioClient> {
     unsafe {
         let devices = enumerator()?;
-        let device = match id.filter(|id| !id.is_empty()) {
+        let device = match id.and_then(microphone_id) {
             Some(id) => devices.GetDevice(&HSTRING::from(id))?,
             None => devices.GetDefaultAudioEndpoint(eCapture, eMultimedia)?,
         };
