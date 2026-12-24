@@ -486,6 +486,7 @@ fn portable(k: &str) -> bool {
                 | "lastUpdateCheck"
                 | "rustUpdateCheckTime"
                 | "rustSkippedVersion"
+                | "trayIconPromotedOnce"
                 | "uploadConfig"
                 | "rustUploadMigrated"
         )

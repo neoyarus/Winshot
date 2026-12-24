@@ -802,6 +802,7 @@ pub fn launch(args: Vec<String>) -> Result<()> {
     let _installer = InstallerMutex::acquire()?;
     let mut app = Host::create(paths, prefs, false)?;
     app.prefs.init_startup(platform::legacy_startup());
+    tray.promote_on_first_launch(&mut app.prefs);
     app.bus = bus;
     app.inbox = inbox;
     app.tray = Some(tray);

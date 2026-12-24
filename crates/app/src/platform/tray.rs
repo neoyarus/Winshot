@@ -4,10 +4,12 @@
 //! shortcut or leave a dead icon behind. The app only hears [`Request`]s, and reports what the menu
 //! and icon should show with [`Tray::refresh`].
 
+mod dialog;
 mod hotkeys;
 mod icon;
 mod instance;
 mod menu;
+mod promotion;
 
 use anyhow::{Result, anyhow, ensure};
 use std::{
@@ -24,7 +26,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{GetCurrentProcessId, GetCurrentThreadId},
+    },
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 use windows_sys::core::w;
@@ -91,10 +96,11 @@ impl Tray {
             previous: AtomicIsize::new(0),
         });
         let (ready, started) = crossbeam_channel::bounded(1);
+        let ui_thread = unsafe { GetCurrentThreadId() };
         let thread = std::thread::Builder::new().name("winshot-tray".into());
         let thread = thread.spawn({
             let shared = shared.clone();
-            move || run(&names, args, shared, &ready)
+            move || run(&names, args, shared, ui_thread, &ready)
         })?;
         match started.recv() {
             Ok(Ok(Some(hwnd))) => Ok(Some(Self {
@@ -112,6 +118,12 @@ impl Tray {
     pub fn refresh(&self, state: MenuState) {
         *self.shared.state() = state;
         self.shared.post_sync(self.hwnd as HWND);
+    }
+
+    pub(crate) fn promote_on_first_launch(&self, prefs: &mut Prefs) {
+        if promotion::first_launch(prefs) {
+            unsafe { PostMessageW(self.hwnd as HWND, FIRST_LAUNCH, 0, 0) };
+        }
     }
 
     /// Keep the tray thread responsive while the UI is in a save dialog.
@@ -158,6 +170,8 @@ impl Drop for Tray {
 const TRAY: u32 = WM_APP + 0x51;
 const SYNC: u32 = WM_APP + 0x53;
 const STOP: u32 = WM_APP + 0x54;
+const FIRST_LAUNCH: u32 = WM_APP + 0x56;
+const PROMOTED: u32 = WM_APP + 0x57;
 const ICON_ID: u32 = 1;
 const RETRY_TIMER: usize = 1;
 const RETRIES: u32 = 30;
@@ -216,6 +230,7 @@ struct Look {
 /// calls, so nothing here stays borrowed across one that sends messages.
 struct Window {
     hwnd: HWND,
+    ui_thread: u32,
     desktop: bool,
     shared: Arc<Shared>,
     taskbar_created: u32,
@@ -232,6 +247,7 @@ fn run(
     names: &Names,
     mut args: Vec<String>,
     shared: Arc<Shared>,
+    ui_thread: u32,
     ready: &crossbeam_channel::Sender<Result<Option<isize>>>,
 ) {
     // Menu positions and icon sizes are in pixels, whatever the app has set up so far.
@@ -248,6 +264,7 @@ fn run(
     };
     let window = Box::new(Window {
         hwnd,
+        ui_thread,
         desktop: names.desktop,
         shared,
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
@@ -356,6 +373,11 @@ impl Window {
                 _ => {}
             },
             SYNC => self.sync(),
+            FIRST_LAUNCH => self.promote(),
+            PROMOTED if self.added.get() => {
+                self.remove_icon();
+                self.sync();
+            }
             WM_TIMER if wparam == RETRY_TIMER => {
                 unsafe { KillTimer(self.hwnd, RETRY_TIMER) };
                 self.sync();
@@ -413,7 +435,7 @@ impl Window {
 
     fn shortcut(&self, action: Action) {
         // Settings can suspend shortcuts before the queued SYNC has released them.
-        if self.shared.state().suspended {
+        if self.shared.state().suspended || !dialog::allow_shortcut(self.ui_thread) {
             return;
         }
         self.emit(Request::Action(action));
@@ -454,7 +476,7 @@ impl Window {
             }
             return;
         }
-        let previous = if is_external(previous) && !is_taskbar(previous) {
+        let previous = if !previous.is_null() && !is_taskbar(previous) {
             previous as isize
         } else {
             0
@@ -478,12 +500,7 @@ impl Window {
         let shared = self.shared.clone();
         let thread = std::thread::Builder::new().name("winshot-confirm".into());
         let started = thread.spawn(move || {
-            let question = format!(
-                "{}\n\n{}",
-                tr("Clear History?"),
-                tr("This will permanently delete all screenshots from history.")
-            );
-            let clear = super::ask(&question);
+            let clear = super::confirm_clear_history(null_mut());
             shared.confirming.store(false, Ordering::Release);
             if clear {
                 shared.send(Request::Action(Action::ClearHistory));
@@ -492,6 +509,33 @@ impl Window {
         if started.is_err() {
             self.shared.confirming.store(false, Ordering::Release);
         }
+    }
+
+    fn promote(&self) {
+        if !self.desktop || !self.added.get() || !promotion::windows_11() {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let hwnd = self.hwnd as isize;
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            for attempt in 0..=5 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                if shared.stopping.load(Ordering::Acquire) {
+                    return;
+                }
+                match promotion::promote(&exe) {
+                    Ok(false) => continue,
+                    Ok(true) => unsafe { PostMessageW(hwnd as HWND, PROMOTED, 0, 0) },
+                    Err(_) => 0,
+                };
+                return;
+            }
+        });
     }
 
     /// Brings the shortcuts and icon in line with the state. Only runs from posted messages, so it
