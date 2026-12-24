@@ -1,0 +1,708 @@
+//! A Win32 tray thread owns the hotkeys. The UI thread waits on a channel
+//! while idle. A rendering device exists only while there are actual views.
+use crate::{
+    action::Request,
+    platform::{
+        self,
+        desktop::Region,
+        tray::{MenuState, Tray},
+    },
+    preferences::{Paths, Prefs},
+    style,
+};
+use anyhow::{Result, anyhow};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use egui::{self, ViewportBuilder};
+pub(crate) mod raster;
+mod windows;
+use windows::Wake;
+use winit::event_loop::{EventLoop, EventLoopProxy};
+
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use winshot_resources::{select_language, tr};
+use winshot_storage::History;
+use winshot_upload::{FileSecretStore, Uploader};
+
+pub const VERSION: &str = env!("WINSHOT_VERSION");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Overlay,
+    Countdown,
+    Editor,
+    Studio,
+    History,
+    Settings,
+    Recording,
+    Scroll,
+    ScrollPreview,
+    Pin,
+    Preview,
+    Progress,
+    Result,
+    Update,
+    Notice,
+}
+
+#[derive(Clone)]
+pub struct Layout {
+    pub role: Role,
+    pub title: String,
+    pub builder: ViewportBuilder,
+    pub placement: Option<Region>,
+    pub active: bool,
+    pub exclude: bool,
+}
+impl Layout {
+    pub fn window(role: Role, title: impl Into<String>, w: f32, h: f32) -> Self {
+        let title = title.into();
+        let builder = ViewportBuilder::default()
+            .with_title(&title)
+            .with_icon(style::app_icon())
+            .with_inner_size([w, h])
+            .with_min_inner_size([w.min(540.), h.min(360.)])
+            .with_active(true);
+        Self {
+            role,
+            title,
+            builder,
+            placement: None,
+            active: true,
+            exclude: false,
+        }
+    }
+    pub fn float(role: Role, title: impl Into<String>, bounds: Region, active: bool) -> Self {
+        let mut view = Self::window(role, title, bounds.w as f32, bounds.h as f32);
+        let scale = platform::desktop::monitor(bounds.center()).scale;
+        view.builder = view
+            .builder
+            .with_inner_size([bounds.w as f32 / scale, bounds.h as f32 / scale])
+            .with_min_inner_size([1., 1.])
+            .with_position([bounds.x as f32 / scale, bounds.y as f32 / scale])
+            .with_always_on_top()
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_active(active);
+        view.placement = Some(bounds);
+        view.active = active;
+        view
+    }
+    pub fn excluded(mut self) -> Self {
+        self.exclude = true;
+        self
+    }
+}
+
+#[derive(PartialEq, Eq, Debug, Copy, Clone)]
+pub enum Flow {
+    Keep,
+    Close,
+}
+pub trait View {
+    fn layout(&self) -> Layout;
+    fn show(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<Flow>;
+    fn close(&mut self, _host: &mut Host) -> bool {
+        true
+    }
+    fn can_quit(&self) -> bool {
+        true
+    }
+    fn edits(&self, _file: Option<&Path>, _history: Option<&str>) -> bool {
+        false
+    }
+    fn finish(&mut self, _host: &mut Host) {}
+}
+
+struct Panel {
+    uid: u64,
+    spec: Layout,
+    view: Option<Box<dyn View>>,
+    hwnd: HWND,
+
+    closing: bool,
+    hidden: bool,
+}
+
+type Completion = Box<dyn FnOnce(&mut Host) -> Result<()> + Send>;
+#[derive(Clone)]
+struct Bus {
+    tx: Sender<Completion>,
+    current: Arc<Mutex<Option<EventLoopProxy<Wake>>>>,
+}
+impl Bus {
+    fn send(&self, work: impl FnOnce(&mut Host) -> Result<()> + Send + 'static) {
+        if self.tx.send(Box::new(work)).is_ok() {
+            let ctx = self.current.lock().unwrap().clone();
+            if let Some(proxy) = ctx {
+                let _ = proxy.send_event(Wake::Inbox);
+            }
+        }
+    }
+}
+
+pub struct Host {
+    pub paths: Paths,
+    pub prefs: Prefs,
+    saved: Prefs,
+    save_at: Option<Instant>,
+    pub history: History,
+    pub(crate) history_queue: crate::history_queue::HistoryQueue,
+    pub history_revision: u64,
+    pub uploader: Uploader,
+    pub suspended: bool,
+    pub stop_requested: bool,
+    pub update_busy: bool,
+    pub pending_update: Option<winshot_update::PreparedUpdate>,
+    pub current_hwnd: HWND,
+    pub isolated: bool,
+    tray: Option<Tray>,
+    bus: Bus,
+    inbox: Receiver<Completion>,
+    panels: Vec<Panel>,
+    event_loop: Option<EventLoop<Wake>>,
+    next_id: u64,
+    jobs: usize,
+    quitting: bool,
+    armed: bool,
+    last_check: SystemTime,
+}
+
+impl Host {
+    pub fn create(paths: Paths, prefs: Prefs, isolated: bool) -> Result<Self> {
+        let mut prefs = prefs;
+        let saved = prefs.clone();
+        crate::settings::migrate(&mut prefs);
+        select_language(prefs.language());
+        let history = History::open(paths.data.join("History"))?;
+        let (tx, inbox) = unbounded();
+        let bus = Bus {
+            tx,
+            current: Default::default(),
+        };
+        let uploader = Uploader::new(Arc::new(FileSecretStore::new(
+            paths.settings.with_file_name("credentials.json"),
+        )));
+        let last_check = UNIX_EPOCH
+            .checked_add(Duration::from_secs(
+                prefs.get("rustUpdateCheckTime").unwrap_or_default(),
+            ))
+            .unwrap_or(UNIX_EPOCH);
+        Ok(Self {
+            paths,
+            saved,
+            prefs,
+            history,
+            history_queue: Default::default(),
+            history_revision: 0,
+            uploader,
+            isolated,
+            suspended: false,
+            stop_requested: false,
+            update_busy: false,
+            pending_update: None,
+            current_hwnd: std::ptr::null_mut(),
+            tray: None,
+            bus,
+            inbox,
+            panels: vec![],
+            event_loop: None,
+            next_id: 1,
+            jobs: 0,
+            quitting: false,
+            armed: false,
+            save_at: None,
+            last_check,
+        })
+    }
+    fn menu(&self) -> MenuState {
+        let recent = self
+            .history
+            .list(self.prefs.by_edit())
+            .unwrap_or_default()
+            .into_iter()
+            .take(10)
+            .map(|e| {
+                let text = format!("{} × {}    {}", e.width, e.height, e.time_ago());
+                (e.id, text)
+            })
+            .collect();
+        MenuState {
+            prefs: self.prefs.clone(),
+            recording: self.has(Role::Recording),
+            recent,
+            suspended: self.suspended,
+        }
+    }
+    pub fn refresh(&self) {
+        if let Some(tray) = &self.tray {
+            tray.refresh(self.menu());
+        }
+    }
+    pub fn history_changed(&mut self) {
+        self.history_revision += 1;
+        self.refresh();
+    }
+    pub fn suspend(&mut self, value: bool) {
+        if self.suspended != value {
+            self.suspended = value;
+            self.refresh();
+        }
+    }
+    pub fn has(&self, role: Role) -> bool {
+        self.panels
+            .iter()
+            .any(|w| w.spec.role == role && !w.closing)
+    }
+    pub fn focus_editor(&self, file: Option<&Path>, history: Option<&str>) -> bool {
+        if file.is_none() && history.is_none() {
+            return false;
+        }
+        // During View::show the caller is detached from this collection.
+        // Only another editor can match a Save As destination.
+        for panel in &self.panels {
+            if !panel.closing && panel.view.as_ref().is_some_and(|v| v.edits(file, history)) {
+                if !self.isolated {
+                    platform::focus(panel.hwnd);
+                }
+                return true;
+            }
+        }
+        false
+    }
+    pub fn count(&self, role: Role) -> usize {
+        self.panels
+            .iter()
+            .filter(|w| w.spec.role == role && !w.closing)
+            .count()
+    }
+    pub fn dismiss(&mut self, role: Role) {
+        for w in &mut self.panels {
+            if w.spec.role == role {
+                w.closing = true;
+            }
+        }
+    }
+    pub fn open(&mut self, view: impl View + 'static) {
+        let spec = view.layout();
+        if matches!(
+            spec.role,
+            Role::Settings
+                | Role::History
+                | Role::Update
+                | Role::Recording
+                | Role::Scroll
+                | Role::Overlay
+                | Role::Countdown
+        ) && let Some(w) = self
+            .panels
+            .iter()
+            .find(|w| w.spec.role == spec.role && !w.closing)
+        {
+            platform::focus(w.hwnd);
+            return;
+        }
+        if spec.role == Role::Preview && !self.prefs.flag("thumbnailStacking", true) {
+            self.dismiss(Role::Preview);
+        }
+        self.next_id += 1;
+        self.panels.push(Panel {
+            uid: self.next_id,
+            spec,
+            view: Some(Box::new(view)),
+            hwnd: std::ptr::null_mut(),
+            closing: false,
+            hidden: false,
+        });
+    }
+    pub fn post(&self, request: Request) {
+        self.bus.send(move |app| app.request(request));
+    }
+    pub fn later(&self, f: impl FnOnce(&mut Host) -> Result<()> + Send + 'static) {
+        self.bus.send(f);
+    }
+    pub fn job<T: Send + 'static>(
+        &mut self,
+        task: impl FnOnce() -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Host, T) -> Result<()> + Send + 'static,
+    ) {
+        std::thread::spawn(self.prepare_job(task, done));
+    }
+    pub(crate) fn prepare_job<T: Send + 'static>(
+        &mut self,
+        task: impl FnOnce() -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Host, T) -> Result<()> + Send + 'static,
+    ) -> impl FnOnce() + Send + 'static {
+        let bus = self.bus.clone();
+        self.jobs += 1;
+        move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                .unwrap_or_else(|_| Err(anyhow!("A background operation stopped unexpectedly.")));
+            bus.send(move |app| {
+                app.jobs -= 1;
+                done(app, result?)
+            });
+        }
+    }
+    pub fn set_capture_hidden(&mut self, hide: bool) {
+        for window in &mut self.panels {
+            if window.closing
+                || window.hwnd.is_null()
+                || matches!(
+                    window.spec.role,
+                    Role::Overlay
+                        | Role::Countdown
+                        | Role::Pin
+                        | Role::Recording
+                        | Role::Scroll
+                        | Role::ScrollPreview
+                )
+            {
+                continue;
+            }
+            if hide && !window.hidden {
+                platform::hide(window.hwnd);
+                window.hidden = true;
+            } else if !hide && window.hidden {
+                platform::show_inactive(window.hwnd);
+                window.hidden = false;
+            }
+        }
+    }
+    pub fn show_error(&mut self, err: anyhow::Error) {
+        if self.isolated {
+            eprintln!("{err:#}");
+        } else if self.quitting {
+            platform::error(&format!("{err:#}"));
+        } else {
+            self.notice(format!("{err:#}"), true);
+        }
+    }
+    pub fn notice(&mut self, text: String, is_error: bool) {
+        self.dismiss(Role::Notice);
+        self.open(Notice {
+            text,
+            is_error,
+            since: Instant::now(),
+        });
+    }
+    pub fn preferences_changed(&mut self) {
+        if self.save_at.is_none() && self.prefs != self.saved {
+            self.save_at = Some(Instant::now() + Duration::from_millis(180));
+        }
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.save_at = None;
+        if self.saved == self.prefs {
+            return Ok(());
+        }
+        self.prefs.save(&self.paths.settings)?;
+        if self.saved.language() != self.prefs.language() {
+            select_language(self.prefs.language());
+        }
+        self.saved = self.prefs.clone();
+        self.refresh();
+        Ok(())
+    }
+    pub fn quit(&mut self) {
+        if self.quitting {
+            return;
+        }
+        if !self.isolated
+            && self
+                .panels
+                .iter()
+                .filter_map(|p| p.view.as_ref())
+                .any(|v| !v.can_quit())
+            && !platform::ask(&tr("Close Winshot and discard unsaved changes?"))
+        {
+            self.pending_update = None;
+            return;
+        }
+        self.quitting = true;
+        self.stop_requested = true;
+        for p in &mut self.panels {
+            if !matches!(p.spec.role, Role::Recording | Role::Progress) {
+                p.closing = true;
+            }
+        }
+    }
+    fn closed(&self) -> bool {
+        self.quitting && self.jobs == 0 && self.panels.is_empty()
+    }
+    fn receive(&mut self, f: Completion) {
+        if let Err(e) = f(self) {
+            self.show_error(e);
+        }
+    }
+    fn cleanup(&mut self) {
+        let mut pos = 0;
+        while pos < self.panels.len() {
+            if self.panels[pos].closing {
+                let mut panel = self.panels.remove(pos);
+                if let Some(mut view) = panel.view.take() {
+                    view.finish(self);
+                }
+                if matches!(
+                    panel.spec.role,
+                    Role::Overlay | Role::Countdown | Role::Scroll
+                ) && ![
+                    Role::Overlay,
+                    Role::Countdown,
+                    Role::Scroll,
+                    Role::Recording,
+                ]
+                .into_iter()
+                .any(|role| self.has(role))
+                {
+                    self.set_capture_hidden(false);
+                }
+                if panel.spec.role == Role::Recording {
+                    self.stop_requested = false;
+                    self.refresh();
+                    self.set_capture_hidden(false);
+                }
+            } else {
+                pos += 1;
+            }
+        }
+        if self.quitting {
+            self.panels
+                .retain(|p| matches!(p.spec.role, Role::Progress | Role::Recording));
+        }
+    }
+    pub fn capture_busy(&self) -> bool {
+        self.quitting
+            || [
+                Role::Overlay,
+                Role::Countdown,
+                Role::Recording,
+                Role::Scroll,
+            ]
+            .into_iter()
+            .any(|r| self.has(r))
+    }
+    pub fn is_quitting(&self) -> bool {
+        self.quitting
+    }
+    pub fn installed(&self) -> bool {
+        self.armed
+    }
+
+    pub(crate) fn tick(&mut self) {
+        for _ in 0..32 {
+            let Ok(next) = self.inbox.try_recv() else {
+                break;
+            };
+            self.receive(next);
+        }
+        self.cleanup();
+        self.preferences_changed();
+        if (self.panels.is_empty() || self.save_at.is_some_and(|t| Instant::now() >= t))
+            && let Err(e) = self.flush()
+        {
+            self.save_at = Some(Instant::now() + Duration::from_secs(10));
+            self.show_error(e);
+        }
+        if self.armed
+            && !self.quitting
+            && !self.capture_busy()
+            && self.prefs.flag("SUEnableAutomaticChecks", true)
+            && winshot_update::until_next_check(Some(self.last_check), SystemTime::now()).is_zero()
+        {
+            self.last_check = SystemTime::now();
+            self.prefs.set(
+                "rustUpdateCheckTime",
+                self.last_check
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            );
+            self.check_updates(false);
+        }
+    }
+    fn run(&mut self) -> Result<()> {
+        loop {
+            self.tick();
+            if self.closed() {
+                break;
+            }
+            if self.panels.is_empty() {
+                if let Ok(next) = self.inbox.recv_timeout(Duration::from_secs(60)) {
+                    self.receive(next);
+                }
+            } else {
+                self.session()?;
+            }
+        }
+        self.flush()?;
+        if let Some(update) = self.pending_update.take() {
+            update.launch()?;
+        }
+        Ok(())
+    }
+    pub fn foreground(&self) -> HWND {
+        if let Some(tray) = &self.tray {
+            let prev = tray.take_previous_window();
+            if !prev.is_null() {
+                return prev;
+            }
+        }
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+    }
+}
+
+struct Notice {
+    text: String,
+    is_error: bool,
+    since: Instant,
+}
+impl View for Notice {
+    fn layout(&self) -> Layout {
+        let m = platform::desktop::monitor(platform::desktop::cursor());
+        let w = (388. * m.scale) as u32;
+        let h = (102. * m.scale) as u32;
+        let rect = Region::new(
+            m.work.right() - w as i32 - 20,
+            m.work.bottom() - h as i32 - 20,
+            w,
+            h,
+        )
+        .inside(m.work);
+        Layout::float(Role::Notice, "Winshot", rect, false).excluded()
+    }
+    fn show(&mut self, ctx: &egui::Context, _: &mut Host) -> Result<Flow> {
+        let mut close = false;
+        egui::CentralPanel::default()
+            .frame(style::surface().inner_margin(12))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        if self.is_error {
+                            style::RECORD
+                        } else {
+                            style::TEXT
+                        },
+                        egui::RichText::new("Winshot").strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close =
+                            winshot_resources::icon_button(ui, "xmark", "Close", false).clicked();
+                    });
+                });
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add(egui::Label::new(&self.text).selectable(true).wrap());
+                });
+            });
+        if ctx.input(|i| i.pointer.hover_pos().is_some()) {
+            self.since = Instant::now();
+        }
+        let duration = if self.is_error { 9 } else { 4 };
+        ctx.request_repaint_after(
+            Duration::from_secs(duration).saturating_sub(self.since.elapsed()),
+        );
+        Ok(
+            if close || self.since.elapsed() >= Duration::from_secs(duration) {
+                Flow::Close
+            } else {
+                Flow::Keep
+            },
+        )
+    }
+}
+
+struct InstallerMutex(HANDLE);
+impl InstallerMutex {
+    fn acquire() -> Result<Self> {
+        use windows_sys::{Win32::System::Threading::CreateMutexW, core::w};
+        let handle = unsafe {
+            CreateMutexW(
+                std::ptr::null(),
+                0,
+                w!("Local\\WinshotRust.SingleInstance.{FA56405A-42EC-44BE-905F-99B8759F8AB6}"),
+            )
+        };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self(handle))
+    }
+}
+impl Drop for InstallerMutex {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+pub fn launch(args: Vec<String>) -> Result<()> {
+    let paths = Paths::for_user()?;
+    let prefs = Prefs::load(&paths.settings)?;
+    let (tx, inbox) = unbounded();
+    let bus = Bus {
+        tx,
+        current: Default::default(),
+    };
+    let send = bus.clone();
+    select_language(prefs.language());
+    // Do not open, sweep or migrate any user stores in a second instance.
+    let state = MenuState {
+        prefs: prefs.clone(),
+        recording: false,
+        recent: vec![],
+        suspended: false,
+    };
+    let Some(tray) = Tray::start(args, state, move |r| send.send(move |app| app.request(r)))?
+    else {
+        return Ok(());
+    };
+    let _installer = InstallerMutex::acquire()?;
+    let mut app = Host::create(paths, prefs, false)?;
+    app.prefs.init_startup(platform::legacy_startup());
+    app.bus = bus;
+    app.inbox = inbox;
+    app.tray = Some(tray);
+    app.refresh();
+    if !app.prefs.flag("rustUploadMigrated", false) {
+        match app.uploader.import_credentials(&app.prefs.json()) {
+            Ok(_) => app.prefs.set("rustUploadMigrated", true),
+            Err(error) => app.show_error(error.into()),
+        }
+    }
+    let exe = std::env::current_exe()?;
+    app.armed = exe.with_file_name(winshot_update::FILE_LIST_NAME).is_file();
+    if app.armed {
+        if let Err(error) = platform::startup(app.prefs.flag("rustLaunchAtLogin", true)) {
+            app.show_error(error);
+        }
+        app.update_cleanup();
+    }
+    clean_scratch(&std::env::temp_dir().join("Winshot"));
+    app.run()
+}
+fn clean_scratch(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("winshot_upload_")
+                && name.ends_with(".tmp")
+                && entry.file_type().is_ok_and(|t| t.is_file())
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|t| t > Duration::from_secs(86400))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}

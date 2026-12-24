@@ -12,7 +12,6 @@ issue. Keep vulnerability details in the private report until a fix is available
 
 Auto-redact regex misses (best-effort, documented as such), issues
 requiring a compromised machine or physical access (including code already
-running under your account using Winshot or its Run as administrator helper;
-Windows doesn't treat UAC as a security boundary), vulnerabilities in
-Windows/.NET/dependencies themselves (report upstream, but tell us so we can
-ship the bumped version), and DoS of the app's UI.
+running under your account), vulnerabilities in Windows or dependencies
+themselves (report upstream, but tell us so we can ship the updated
+version), and DoS of the app's UI.

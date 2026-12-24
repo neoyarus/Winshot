@@ -1,0 +1,24 @@
+[package]
+name = "winshot-upload"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Winshot uploads to Google Drive, S3-compatible storage and imgbb"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+getrandom = "0.3"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+# reqwest rewrites "." and ".." path segments, which breaks S3 signatures; ureq sends the path as signed.
+ureq = { version = "3.4", default-features = false, features = ["native-tls"] }
+url = "2"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography",
+] }
+zeroize = "1"

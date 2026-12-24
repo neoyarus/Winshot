@@ -1,0 +1,43 @@
+[package]
+name = "winshot-update"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Signed updates for the Rust edition of Winshot"
+default-run = "winshot-update-signer"
+
+[features]
+# The app depends on this crate with default-features = false. The release tools need "signer".
+default = ["signer"]
+signer = []
+
+# Installed next to Winshot.exe: puts a staged component update in place once Winshot has quit.
+[[bin]]
+name = "WinshotRust-Apply"
+path = "src/bin/apply.rs"
+
+# Release PC only.
+[[bin]]
+name = "winshot-update-signer"
+path = "src/bin/winshot-update-signer/main.rs"
+required-features = ["signer"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+brotli = "8"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "std"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+thiserror = "2"
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "system-proxy"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_Threading",
+] }

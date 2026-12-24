@@ -1,0 +1,24 @@
+//! Winshot Studio: a video editor for recordings, as an egui widget. See the README.
+
+// Pixels and samples read better as `chunks_exact(4)` than through `as_chunks`.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
+mod audio;
+mod captions;
+mod document;
+mod export;
+mod gradients;
+mod media;
+mod model;
+mod player;
+mod raster;
+mod render;
+mod scene;
+mod source;
+mod telemetry;
+mod text;
+mod timing;
+mod ui;
+
+pub use telemetry::Telemetry;
+pub use ui::{PreparedVideo, Studio};

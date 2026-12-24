@@ -1,4 +1,6 @@
 bin/
+!crates/*/src/bin/
+__pycache__/
 obj/
 dist/
 artifacts/
@@ -9,3 +11,4 @@ artifacts/
 /scripts/.cache/
 /src/Winshot/Resources/Models/
 TestResults/
+/target/

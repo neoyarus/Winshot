@@ -1,56 +1,47 @@
-; Winshot installer (Inno Setup 6). Built by scripts/build-installer.ps1.
+; Winshot installer, Rust edition (Inno Setup 6). Built by scripts/build-installer.ps1.
 ; Per-user install (no admin rights needed), like dragging macshot into Applications.
 ;
-; Built with /DApplyOnly it becomes Winshot-Apply.exe, which applies a component update: Winshot stages the changed
-; files in <stage>\files and the obsolete ones in <stage>\remove.txt, quits, and runs <stage>\Winshot-Apply.exe with
-; Setup's update arguments plus /DIR=<install folder> /VERSION=<version>. It is compiled without version defines so
-; its bytes only change when this script or Inno Setup does, and ships as its own "updater" part.
+; It lives next to the WPF edition: its own AppId, folder, shortcuts and file types, and it never closes that edition.
+; crates/update/README.md says what the in-app updater expects from this Setup.
 
-#ifndef AppVersion
-  #define AppVersion "1.0.0"
-#endif
 #ifndef PublishDir
-  #define PublishDir "..\dist\publish"
+  #error Run scripts\build-installer.ps1, which passes PublishDir, OutputDir, AppVersion and NumericVersion.
 #endif
 #ifndef OutputDir
-  #define OutputDir "..\dist"
+  #error OutputDir is missing.
+#endif
+#ifndef AppVersion
+  #error AppVersion is missing.
 #endif
 ; Numeric x.y.z for the version resource (AppVersion may carry a -beta.N suffix).
 #ifndef NumericVersion
-  #define NumericVersion "1.0.0"
+  #error NumericVersion is missing.
 #endif
 
-#define AppName "Winshot"
+#define AppName "Winshot Rust"
 #define AppExe "Winshot.exe"
 #define AppPublisher "Winshot"
 #define AppURL "https://github.com/neoyarus/Winshot"
 
-; /DWinshotTest (scripts/test-component-update.ps1): a separate app id with no shortcuts, file associations,
-; relaunch or uninstall steps, so tests never touch the real installation.
+; /DWinshotTest (test-component-update.ps1, -SyntheticPayload): another app id and file name, and no shortcuts, file
+; types, relaunch or running-app check, so a test never touches a real installation.
 #ifdef WinshotTest
-  #define AppIdValue "{{6F1D0A57-2B9E-4C3A-A8D4-0E7C5B3F9A21}"
+  #define AppGuid "{D0B6E0B4-6F0C-4C57-9C1B-3E1B7A5D2F68}"
+  #define SetupName "WinshotRust-Test-Setup-"
+  #define InstallFolder "Winshot Rust Test"
 #else
-  #define AppIdValue "{{9C4B2E71-3F0A-4F6B-8E2D-5A1C7B9D0E42}"
+  ; INSTALLER_APP_ID in crates/update/src/lib.rs.
+  #define AppGuid "{FA56405A-42EC-44BE-905F-99B8759F8AB6}"
+  #define SetupName "WinshotRust-Setup-"
+  #define InstallFolder "Winshot Rust"
 #endif
 
 [Setup]
-AppId={#AppIdValue}
+AppId={{#AppGuid}
 AppName={#AppName}
-#ifdef ApplyOnly
-AppVersion={param:VERSION|0.0.0}
-AppVerName={#AppName} {param:VERSION|}
-OutputBaseFilename=Winshot-Apply
-UsePreviousAppDir=no
-DisableDirPage=yes
-DisableReadyPage=yes
-DisableFinishedPage=yes
-#else
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-OutputBaseFilename=Winshot-Setup-{#AppVersion}
-DisableDirPage=auto
-LicenseFile=..\LICENSE
-#endif
+OutputBaseFilename={#SetupName}{#AppVersion}
 VersionInfoVersion={#NumericVersion}
 VersionInfoProductVersion={#NumericVersion}
 VersionInfoProductTextVersion={#AppVersion}
@@ -58,11 +49,12 @@ AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
 AppUpdatesURL={#AppURL}/releases
-DefaultDirName={localappdata}\Programs\{#AppName}
-DefaultGroupName={#AppName}
+DefaultDirName={localappdata}\Programs\{#InstallFolder}
+DisableDirPage=auto
 DisableProgramGroupPage=yes
+LicenseFile=..\LICENSE
+; Always per user: updates, file types and the entry in Installed apps are all per user.
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
@@ -70,170 +62,244 @@ OutputDir={#OutputDir}
 SetupIconFile=..\src\Winshot\Resources\Images\AppIcon.ico
 UninstallDisplayIcon={app}\{#AppExe}
 #ifdef WinshotTest
-UninstallDisplayName={#AppName} (update test)
-#else
-UninstallDisplayName={#AppName}
-#endif
-#ifdef WinshotTest
+UninstallDisplayName={#AppName} (installer test)
 Compression=none
 #else
+UninstallDisplayName={#AppName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
+ChangesAssociations=yes
 #endif
 WizardStyle=modern
-CloseApplications=force
+; Only asks programs that have files in {app} open, and never by force.
+CloseApplications=yes
 RestartApplications=no
-ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
-[Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-
 [Files]
-#ifdef ApplyOnly
-Source: "{src}\files\*"; DestDir: "{app}"; Flags: external ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-#else
-; build-installer.ps1 puts LICENSE.txt, NOTICE.md, THIRD-PARTY-NOTICES.txt, Winshot-Apply.exe and update-files.json here.
+; build-installer.ps1 puts everything here, winshot-rust-files.json included.
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-#endif
 
 #ifndef WinshotTest
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "takelinks"; Description: "Open winshot:// links and .winshot projects with {#AppName} instead of the other Winshot"; GroupDescription: "File types:"; Flags: unchecked; Check: OtherEditionHasLinks
+
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Registry]
-; winshot:// URL scheme (macshot:// equivalent)
-Root: HKCU; Subkey: "Software\Classes\winshot"; ValueType: string; ValueName: ""; ValueData: "URL:Winshot"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\winshot"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\winshot\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"",0"
-Root: HKCU; Subkey: "Software\Classes\winshot\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
-; .winshot editable projects (.macshot equivalent)
-Root: HKCU; Subkey: "Software\Classes\.winshot"; ValueType: string; ValueName: ""; ValueData: "Winshot.Project"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\Winshot.Project"; ValueType: string; ValueName: ""; ValueData: "Winshot Project"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Winshot.Project\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"",0"
-Root: HKCU; Subkey: "Software\Classes\Winshot.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
-; "Open with" registration for images and videos
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".png"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".jpg"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".jpeg"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".webp"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".heic"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".mp4"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".mov"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".winshot"; ValueData: ""
+; This edition's own file types. What both editions share (winshot://, the default for .winshot) is in [Code].
+Root: HKCU; Subkey: "Software\Classes\WinshotRust.Project"; ValueType: string; ValueName: ""; ValueData: "Winshot Project"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\WinshotRust.Project\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"",0"
+Root: HKCU; Subkey: "Software\Classes\WinshotRust.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\.winshot\OpenWithProgids"; ValueType: string; ValueName: "WinshotRust.Project"; ValueData: ""; Flags: uninsdeletevalue
+; "Open with" for images and videos
+Root: HKCU; Subkey: "Software\Classes\WinshotRust.Media"; ValueType: string; ValueName: ""; ValueData: "Image or video"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\WinshotRust.Media\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#AppName}"
+Root: HKCU; Subkey: "Software\Classes\WinshotRust.Media\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
+#sub OpenWith
+Root: HKCU; Subkey: "Software\Classes\{#Extension}\OpenWithProgids"; ValueType: string; ValueName: "WinshotRust.Media"; ValueData: ""; Flags: uninsdeletevalue
+#endsub
+#dim Extensions[7] {".png", ".jpg", ".jpeg", ".webp", ".heic", ".mp4", ".mov"}
+#define Index
+#define Extension
+#for {Index = 0; Index < DimOf(Extensions); Index++} Extension = Extensions[Index], OpenWith
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 ; In-app updates run Setup silently with /RELAUNCH=1: start the updated Winshot again afterwards.
 Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsUpdateRelaunch
-
-[UninstallRun]
-Filename: "{cmd}"; Parameters: "/C taskkill /IM {#AppExe} /F"; Flags: runhidden; RunOnceId: "KillWinshot"
-
 #endif
 
 [UninstallDelete]
+; Updates add files the uninstall log doesn't know. PrepareToInstall makes sure the folder holds nothing else.
 Type: filesandordirs; Name: "{app}"
 
 [Code]
 const
-  WinshotMutex = 'Local\Winshot.SingleInstance.{0B5F3C1A-7B0C-4D8E-9F1E-5A4C2D7E9B13}';
+  FileListName = 'winshot-rust-files.json';
+
+{ Uninstalling deletes the whole folder, so it must be new, empty or already this edition's. This also keeps Setup out
+  of the WPF edition's folder. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Folder: String;
+  Entry: TFindRec;
+  Used: Boolean;
+begin
+  Result := '';
+  Folder := ExpandConstant('{app}');
+  if FileExists(AddBackslash(Folder) + FileListName) or
+     (CompareText(RemoveBackslash(Folder), RemoveBackslash(WizardForm.PrevAppDir)) = 0) then
+    Exit;
+  Used := False;
+  if FindFirst(AddBackslash(Folder) + '*', Entry) then
+  try
+    repeat
+      if (Entry.Name <> '.') and (Entry.Name <> '..') then
+        Used := True;
+    until Used or not FindNext(Entry);
+  finally
+    FindClose(Entry);
+  end;
+  if Used then
+    Result := Folder + ' already has other files in it. Choose an empty folder for {#AppName}.';
+end;
+
+#ifndef WinshotTest
+const
+  { Held by this edition only. The mutex shared with the WPF edition must not be used here. }
+  RustMutex = 'Local\WinshotRust.SingleInstance.{#AppGuid}';
+  Classes = 'Software\Classes\';
+  LinkCommand = 'Software\Classes\winshot\shell\open\command';
+  WpfUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{9C4B2E71-3F0A-4F6B-8E2D-5A1C7B9D0E42}_is1';
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
 
 function IsUpdateRelaunch: Boolean;
 begin
   Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
+function AskToQuit(Silent: Boolean): Boolean;
+begin
+  Result := True;
+  while Result and CheckForMutexes(RustMutex) do
+    Result := (not Silent) and
+      (MsgBox('{#AppName} is still running. Quit it from its tray menu, then click OK to continue.', mbInformation, MB_OKCANCEL) = IDOK);
+end;
+
 function InitializeSetup: Boolean;
 var
   Waited: Integer;
 begin
-  Result := True;
-#ifdef WinshotTest
-  Exit;
-#endif
-  { An in-app update starts Setup just before Winshot quits: give it time to drain pending saves and exit. }
+  { An in-app update starts Setup just before Winshot quits: give it two minutes to save and exit, as the applier does. }
   Waited := 0;
-  while CheckForMutexes(WinshotMutex) and (Waited < 120) do
+  while WizardSilent and CheckForMutexes(RustMutex) and (Waited < 240) do
   begin
     Sleep(500);
     Waited := Waited + 1;
   end;
-  if CheckForMutexes(WinshotMutex) then
-  begin
-    if WizardSilent then
-      Result := False
-    else
-      Result := MsgBox('Winshot is still running. Quit Winshot from its tray menu, then click OK to continue.', mbInformation, MB_OKCANCEL) = IDOK;
-  end;
+  Result := AskToQuit(WizardSilent);
 end;
 
-#ifdef ApplyOnly
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function InitializeUninstall: Boolean;
+begin
+  Result := AskToQuit(UninstallSilent);
+end;
+
+{ The program a "<exe>" "%1" command starts. }
+function CommandProgram(Command: String): String;
 begin
   Result := '';
-  if (ExpandConstant('{param:VERSION|}') = '') or not FileExists(ExpandConstant('{app}\{#AppExe}')) or
-     not DirExists(ExpandConstant('{src}\files')) then
-    Result := 'This applies an update downloaded by Winshot to an installed copy; run Winshot-Setup to install Winshot.';
+  if Copy(Command, 1, 1) = '"' then
+  begin
+    Delete(Command, 1, 1);
+    if Pos('"', Command) > 1 then
+      Result := Copy(Command, 1, Pos('"', Command) - 1);
+  end;
 end;
 
-{ Files the new version no longer has (remove.txt, one path relative to the install folder per line). }
-procedure RemoveObsoleteFiles;
-var
-  Lines: TArrayOfString;
-  I: Integer;
-  Name: String;
+function LinkProgram: String;
 begin
-  if not LoadStringsFromFile(ExpandConstant('{src}\remove.txt'), Lines) then Exit;
-  for I := 0 to GetArrayLength(Lines) - 1 do
-  begin
-    Name := Trim(Lines[I]);
-    if (Name <> '') and (Pos('..', Name) = 0) and (Pos(':', Name) = 0) and (Pos('/', Name) = 0) and (Copy(Name, 1, 1) <> '\') then
-    begin
-      if DeleteFile(ExpandConstant('{app}\') + Name) then
-        Log('Removed obsolete file: ' + Name);
-    end;
-  end;
+  Result := '';
+  if RegQueryStringValue(HKEY_CURRENT_USER, LinkCommand, '', Result) then
+    Result := CommandProgram(Result);
+end;
+
+function ProjectType: String;
+begin
+  Result := '';
+  RegQueryStringValue(HKEY_CURRENT_USER, Classes + '.winshot', '', Result);
+end;
+
+{ Another installed Winshot opens winshot:// links or .winshot projects now. }
+function OtherEditionHasLinks: Boolean;
+var
+  Other, Command: String;
+begin
+  Other := LinkProgram;
+  Result := (Other <> '') and FileExists(Other) and (CompareText(Other, AddBackslash(WizardDirValue) + '{#AppExe}') <> 0);
+  Other := ProjectType;
+  if (not Result) and (Other <> '') and (CompareText(Other, 'WinshotRust.Project') <> 0) then
+    if RegQueryStringValue(HKEY_CURRENT_USER, Classes + Other + '\shell\open\command', '', Command) then
+      Result := FileExists(CommandProgram(Command));
+end;
+
+procedure SetLinkProgram(Exe: String);
+begin
+  RegWriteStringValue(HKEY_CURRENT_USER, Classes + 'winshot', '', 'URL:Winshot');
+  RegWriteStringValue(HKEY_CURRENT_USER, Classes + 'winshot', 'URL Protocol', '');
+  RegWriteStringValue(HKEY_CURRENT_USER, Classes + 'winshot\DefaultIcon', '', '"' + Exe + '",0');
+  RegWriteStringValue(HKEY_CURRENT_USER, LinkCommand, '', '"' + Exe + '" "%1"');
+end;
+
+procedure SetProjectType(Name: String);
+begin
+  RegWriteStringValue(HKEY_CURRENT_USER, Classes + '.winshot', '', Name);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
-    RemoveObsoleteFiles;
+    if (not OtherEditionHasLinks) or WizardIsTaskSelected('takelinks') then
+    begin
+      SetLinkProgram(ExpandConstant('{app}\{#AppExe}'));
+      SetProjectType('WinshotRust.Project');
+    end;
 end;
-#endif
 
-#ifndef WinshotTest
-{ Settings > Run as administrator installed a helper in Program Files and a scheduled task. Removing them needs
-  administrator rights: one UAC prompt, only when the option was ever turned on. Checked now, not when Setup wrote
-  the uninstall log ([UninstallRun] conditions are evaluated at install time). }
-procedure RemoveElevatedHelper;
+{ Gives links and projects back to the WPF edition if it is installed, and leaves them alone if it has them already. }
+procedure RemoveLinks;
 var
-  ResultCode: Integer;
+  Exe, Wpf: String;
+  OurLinks, OurProjects, WpfInstalled: Boolean;
 begin
-  if not FileExists(ExpandConstant('{commonpf64}\Winshot\Winshot-Elevated.exe')) or
-     not FileExists(ExpandConstant('{app}\Winshot-Elevated.exe')) then Exit;
-  if ShellExec('runas', ExpandConstant('{app}\Winshot-Elevated.exe'), '--uninstall', '', SW_HIDE,
-       ewWaitUntilTerminated, ResultCode) then
-    Log(Format('Run as administrator helper removed (exit code %d)', [ResultCode]))
-  else
-    Log(Format('Run as administrator helper not removed: %s', [SysErrorMessage(ResultCode)]));
+  Exe := ExpandConstant('{app}\{#AppExe}');
+  OurLinks := CompareText(LinkProgram, Exe) = 0;
+  OurProjects := CompareText(ProjectType, 'WinshotRust.Project') = 0;
+  Wpf := '';
+  if RegQueryStringValue(HKEY_CURRENT_USER, WpfUninstallKey, 'InstallLocation', Wpf) then
+    Wpf := AddBackslash(Wpf) + '{#AppExe}';
+  WpfInstalled := (Wpf <> '') and FileExists(Wpf) and RegKeyExists(HKEY_CURRENT_USER, Classes + 'Winshot.Project');
+  if OurLinks then
+  begin
+    if WpfInstalled then
+      SetLinkProgram(Wpf)
+    else
+      RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, Classes + 'winshot');
+  end;
+  if OurProjects then
+  begin
+    if WpfInstalled then
+      SetProjectType('Winshot.Project')
+    else
+      RegDeleteValue(HKEY_CURRENT_USER, Classes + '.winshot', '');
+  end;
+end;
+
+{ Launch at login, unless the entry starts another copy. }
+procedure RemoveStartup(Name: String);
+var
+  Command: String;
+begin
+  if RegQueryStringValue(HKEY_CURRENT_USER, RunKey, Name, Command) then
+    if CompareText(CommandProgram(Command), ExpandConstant('{app}\{#AppExe}')) = 0 then
+      RegDeleteValue(HKEY_CURRENT_USER, RunKey, Name);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  { User data (settings, history, recordings) is kept, like macshot keeps ~/Library data when the app is deleted. }
   if CurUninstallStep = usUninstall then
-    RemoveElevatedHelper;
-  if CurUninstallStep = usPostUninstall then
   begin
-    { Remove the launch-at-login entry the app may have created. User data (settings, history,
-      recordings) is kept, like macshot keeps ~/Library data when the app is deleted. }
-    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Winshot');
+    RemoveLinks;
+    RemoveStartup('Winshot');
+    RemoveStartup('WinshotRust');
   end;
 end;
 #endif

@@ -1,0 +1,65 @@
+[package]
+name = "winshot"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+default-run = "Winshot"
+
+[[bin]]
+name = "Winshot"
+path = "src/main.rs"
+
+[dependencies]
+winshot-canvas = { path = "../canvas" }
+winshot-studio = { path = "../studio" }
+winshot-resources = { path = "../resources" }
+winshot-imaging = { path = "../imaging" }
+winshot-vision = { path = "../vision" }
+winshot-storage = { path = "../storage" }
+winshot-upload = { path = "../upload" }
+winshot-recording = { path = "../recording" }
+unicode-segmentation = "1"
+winshot-update = { path = "../update", default-features = false }
+windows-core = "0.62"
+windows-future = "0.3"
+windows-collections = "0.3"
+anyhow = "1"
+egui-winit = { version = "0.33", default-features = false, features = ["clipboard", "links"] }
+egui-wgpu = { version = "0.33", default-features = false, features = ["winit"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+pollster = "0.4"
+wgpu = { version = "27", default-features = false, features = ["dx12"] }
+egui = "0.33"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+raw-window-handle = "0.6"
+tempfile = "3"
+url = "2"
+base64 = "0.22"
+crossbeam-channel = "0.5"
+windows = { version = "0.62", features = [
+  "Graphics", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11",
+  "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
+  "ApplicationModel_DataTransfer", "Storage", "Storage_Streams", "Foundation_Collections",
+  "Win32_System_WinRT", "Win32_System_Com", "Win32_UI_Accessibility",
+  "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi",
+  "Win32_Graphics_DirectWrite", "Win32_Media_Audio"
+] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security",
+  "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole",
+  "Win32_System_Com", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_RemoteDesktop",
+  "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Touch",
+  "Win32_UI_Controls", "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_Storage_FileSystem",
+  "Win32_Storage_Xps", "Win32_System_Diagnostics_Debug", "Win32_System_WindowsProgramming",
+  "Win32_UI_Shell_Common"
+] }
+
+[build-dependencies]
+winresource = "0.1"

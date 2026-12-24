@@ -1,156 +1,153 @@
 <#
 .SYNOPSIS
-  End-to-end check of component updates with the real tools, without touching the installed Winshot.
+  Checks the installer and component updates of the Rust edition without touching an installed Winshot.
 .DESCRIPTION
-  Publishes Winshot once and makes two versions of it: A, and B, which changes an app file, adds a file in a
-  subfolder and drops one. It then:
-    1. installs A with a test-only Setup (installer\Winshot.iss /DWinshotTest: its own app id, no shortcuts,
-       associations or uninstall steps);
-    2. builds A's and B's release manifests, where B must reuse A's unchanged parts;
-    3. damages a runtime file in the install;
-    4. runs the app's update steps (UpdateSigner stage) and B's Winshot-Apply.exe.
-  It checks that:
-    - the install then matches B file for file;
-    - the dropped file is gone;
-    - Windows lists B's version;
-    - the updated Winshot passes a self-test.
-  Finally it uninstalls the test copy.
-  Signs the test manifests with this PC's update key. Nothing is uploaded.
+  Makes two versions of a payload, A and B: B changes a file, adds one in a subfolder and drops one. By default it only
+  checks the file lists, that the applier refuses an unsigned update, and that the test installer compiles.
+  It writes to a new folder, dist\rust-component-test-<time>, and uploads nothing. The versions are 0.0.1-test.*, older
+  than any release, so no installed copy would ever take them.
+.PARAMETER Payload
+  The publish folder of a real build (dist\rust-<version>\publish). The default is a small placeholder payload.
+.PARAMETER RunSetup
+  Also installs A with the test installer (its own app id, no shortcuts or file types), compares every file and
+  uninstalls it. This adds and removes an "installer test" entry under Installed apps.
+.PARAMETER UseReleaseKey
+  Also signs A and B with this PC's update key, and updates a copy of A with one damaged file to B with the real
+  applier. Programs trust only the release key, so this can't use a throwaway one. `cargo test -p winshot-update` covers
+  the same steps with throwaway keys.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1
+  powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1 -Payload dist\rust-1.0.0\publish -RunSetup -UseReleaseKey
 #>
-param([switch]$SkipPublish)
+param([string]$Payload, [switch]$RunSetup, [switch]$UseReleaseKey)
 
 $ErrorActionPreference = "Stop"
-$root = Split-Path -Parent $PSScriptRoot
-$dotnet = Join-Path $env:USERPROFILE ".dotnet\dotnet.exe"
-if (-not (Test-Path $dotnet)) { $dotnet = "dotnet" }
-$iscc = @(
-    (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
-    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-    "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found." }
-$iss = Join-Path $root "installer\Winshot.iss"
-$signer = Join-Path $root "tools\UpdateSigner\bin\Release\net10.0-windows\UpdateSigner.exe"
-$testKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F1D0A57-2B9E-4C3A-A8D4-0E7C5B3F9A21}_is1"
-$downloads = "https://github.com/neoyarus/Winshot/releases/download"
+. (Join-Path $PSScriptRoot "packaging\common.ps1")
 
-$work = Join-Path $root "dist\component-test"
-$publish = Join-Path $work "publish"
+$versionA = "0.0.1-test.1"
+$versionB = "0.0.1-test.2"
+$fileList = "winshot-rust-files.json"
+$manifestName = "winshot-rust-update.json"
+$testKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D0B6E0B4-6F0C-4C57-9C1B-3E1B7A5D2F68}_is1"
+$work = Join-Path $RepositoryRoot "dist\rust-component-test-$(Get-Date -Format yyyyMMdd-HHmmss)"
 $a = Join-Path $work "A"
 $b = Join-Path $work "B"
-$install = Join-Path $work "install"
-$stage = Join-Path $work "stage"
 
-function Step([string]$text) { Write-Host "==> $text" }
-function Check([bool]$condition, [string]$text) {
-    if (-not $condition) { throw "FAIL: $text" }
-    Write-Host "    ok: $text"
+function Check([bool]$Condition, [string]$Text) {
+    if (-not $Condition) { throw "FAIL: $Text" }
+    Write-Host "    ok: $Text"
 }
-function Invoke-Tool { & $signer @args; if ($LASTEXITCODE -ne 0) { throw "UpdateSigner $($args[0]) failed" } }
-function Get-Tree([string]$dir) {
-    $map = @{}
-    Get-ChildItem $dir -Recurse -File | ForEach-Object {
-        $map[$_.FullName.Substring($dir.Length + 1)] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+function Compare-Tree([string]$Actual, [string]$Expected, [string]$Text) {
+    $have = Get-Tree $Actual
+    $want = Get-Tree $Expected
+    foreach ($name in @($have.Keys)) { if ($name -like "unins000.*") { $have.Remove($name) } }
+    $wrong = @(@($want.Keys | Where-Object { $have[$_] -ne $want[$_] }) + @($have.Keys | Where-Object { -not $want.ContainsKey($_) }) | Sort-Object)
+    Check ($wrong.Count -eq 0) "$Text$(if ($wrong.Count) { " (different: $($wrong -join ', '))" })"
+}
+function Start-AndWait([string]$Program, [string]$Arguments) { (Start-Process $Program -WindowStyle Hidden -ArgumentList $Arguments -PassThru -Wait).ExitCode }
+
+Write-Step "Building the release tool and the applier"
+$signer = Build-Signer
+$applier = Build-Applier
+
+Write-Step "Making versions A and B in $work"
+New-EmptyFolder $work
+if ($Payload) {
+    Copy-Item -LiteralPath (Resolve-FullPath $Payload) -Destination $a -Recurse
+    Remove-Item -LiteralPath (Join-Path $a $fileList) -ErrorAction SilentlyContinue
+}
+else {
+    foreach ($name in "Winshot.exe", "onnxruntime.dll", "LICENSE.txt", "Resources\Models\yolox_s.onnx") {
+        $path = Join-Path $a $name
+        New-Item -ItemType Directory -Force (Split-Path -Parent $path) | Out-Null
+        [IO.File]::WriteAllText($path, "Placeholder for $name`n" * 500)
     }
-    $map
+    Copy-Item -LiteralPath $applier -Destination $a
 }
-function Wait-Until([scriptblock]$condition, [int]$seconds = 60) {
-    for ($i = 0; $i -lt $seconds * 2; $i++) { if (& $condition) { return $true }; Start-Sleep -Milliseconds 500 }
-    $false
-}
-function Remove-TestInstall {
-    $uninstaller = Join-Path $install "unins000.exe"
-    if (Test-Path $uninstaller) {
-        Start-Process $uninstaller -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
-        # The uninstaller re-runs itself from %TEMP% and returns at once.
-        [void](Wait-Until { -not (Test-Path $testKey) -and -not (Test-Path $install) })
-    }
-}
-
-Step "Building the signing tool"
-& $dotnet build (Join-Path $root "tools\UpdateSigner\UpdateSigner.csproj") -c Release --nologo -v q
-if ($LASTEXITCODE -ne 0) { throw "UpdateSigner build failed" }
-
-Remove-TestInstall
-foreach ($dir in @($a, $b, $install, $stage, (Join-Path $work "release-A"), (Join-Path $work "release-B"), (Join-Path $work "selftest"))) {
-    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
-}
-
-if (-not $SkipPublish -or -not (Test-Path $publish)) {
-    Step "Publishing Winshot (self-contained, ReadyToRun)"
-    if (Test-Path $publish) { Remove-Item -Recurse -Force $publish }
-    & $dotnet publish (Join-Path $root "src\Winshot\Winshot.csproj") -c Release -r win-x64 --self-contained true `
-        -p:PublishReadyToRun=true -p:DebugType=none -p:DebugSymbols=false -o $publish --nologo -v q
-    if ($LASTEXITCODE -ne 0) { throw "Publish failed" }
-    Copy-Item (Join-Path $root "LICENSE") (Join-Path $publish "LICENSE.txt")
-    Copy-Item (Join-Path $root "NOTICE.md") $publish
-    Copy-Item (Join-Path $root "src\Winshot\Resources\THIRD-PARTY-NOTICES.txt") $publish
-    & $iscc /Q "/DApplyOnly" "/DWinshotTest" "/DOutputDir=$publish" $iss
-    if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (test applier)" }
-}
-
-Step "Making versions A and B"
-Copy-Item $publish $a -Recurse
-Copy-Item $publish $b -Recurse
-Set-Content (Join-Path $a "Resources\obsolete-test.txt") "only in A" -Encoding ascii
+Copy-Item -LiteralPath $a -Destination $b -Recurse
+[IO.File]::WriteAllText((Join-Path $a "Resources\obsolete-test.txt"), "only in A")
 New-Item -ItemType Directory (Join-Path $b "Resources\Test") | Out-Null
-Set-Content (Join-Path $b "Resources\Test\added-test.txt") "only in B" -Encoding ascii
-Add-Content (Join-Path $b "NOTICE.md") "`nChanged in B." -Encoding ascii
-Invoke-Tool files $a "1.0.6-test.1"
-Invoke-Tool files $b "1.0.6-test.2"
+[IO.File]::WriteAllText((Join-Path $b "Resources\Test\added-test.txt"), "only in B")
+[IO.File]::AppendAllText((Join-Path $b "LICENSE.txt"), "`nChanged in B.")
+Invoke-Native $signer @("files", $a, $versionA)
+Invoke-Native $signer @("files", $b, $versionB)
+$listed = @((Get-Content -LiteralPath (Join-Path $a $fileList) -Raw | ConvertFrom-Json).files)
+Check ($listed.Count -eq (Get-Tree $a).Count - 1) "A's file list names every file but itself"
+Check (($listed | Where-Object { $_.path -eq "Winshot.exe" }).component -eq "app") "Winshot.exe is in the app part"
 
-Step "Building release manifests"
-Invoke-Tool release --publish $a --version "1.0.6-test.1" --out (Join-Path $work "release-A") --base-url "$downloads/v1.0.6-test.1/"
-Invoke-Tool release --publish $b --version "1.0.6-test.2" --out (Join-Path $work "release-B") --base-url "$downloads/v1.0.6-test.2/" `
-    --previous (Join-Path $work "release-A\winshot-update.json")
-$newPackages = @(Get-ChildItem (Join-Path $work "release-B") -Filter *.pkg | ForEach-Object { $_.Name })
-Check (($newPackages -join ",") -eq "app-1.0.6-test.2.pkg") "B uploads only its changed part (got: $($newPackages -join ', '))"
+Write-Step "Offering the applier an unsigned update"
+$badWork = Join-Path $work "unsigned"
+$badInstall = Join-Path $badWork "install"
+New-EmptyFolder (Join-Path $badWork "stage")
+Copy-Item -LiteralPath $a -Destination $badInstall -Recurse
+[IO.File]::WriteAllText((Join-Path $badWork "stage\$manifestName"), '{"manifest": "{}", "signature": "AAAA"}')
+$exit = Start-AndWait $applier "--stage `"$(Join-Path $badWork 'stage')`" --install `"$badInstall`""
+Check ($exit -eq 1) "the applier refuses it"
+Compare-Tree $badInstall $a "it changed nothing"
 
-try {
-    Step "Installing A with the test Setup"
-    & $iscc /Q "/DWinshotTest" "/DAppVersion=1.0.6-test.1" "/DNumericVersion=1.0.6" "/DPublishDir=$a" "/DOutputDir=$work" $iss
-    if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (test Setup)" }
-    $setup = Start-Process (Join-Path $work "Winshot-Setup-1.0.6-test.1.exe") -PassThru -Wait -ArgumentList `
-        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "`"/DIR=$install`"", "`"/LOG=$(Join-Path $work 'install-A.log')`""
-    Check ($setup.ExitCode -eq 0) "test Setup installed A"
-    Check ((Get-ItemProperty $testKey).DisplayVersion -eq "1.0.6-test.1") "Windows lists A's version"
+Write-Step "Compiling the test installer"
+$setup = Build-Setup $versionA $a $work -Test
+Check (Test-Path -LiteralPath $setup) "$([IO.Path]::GetFileName($setup)) was built"
 
-    Step "Damaging a runtime file in the install"
-    $coreclr = Join-Path $install "coreclr.dll"
-    $bytes = [IO.File]::ReadAllBytes($coreclr)
-    $bytes[4096] = $bytes[4096] -bxor 0xFF
-    [IO.File]::WriteAllBytes($coreclr, $bytes)
+if ($RunSetup) {
+    Write-Step "Installing A with the test installer"
+    if (Test-Path $testKey) { throw "An earlier test copy is still installed. Uninstall 'Winshot Rust (installer test)' first." }
+    $install = Join-Path $work "install"
+    $exit = Start-AndWait $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER `"/DIR=$install`" `"/LOG=$(Join-Path $work 'install.log')`""
+    try {
+        Check ($exit -eq 0) "the test installer finished"
+        Check ((Get-ItemProperty $testKey).DisplayVersion -eq $versionA) "Windows lists A's version"
+        Compare-Tree $install $a "every installed file matches A"
+    }
+    finally {
+        Write-Step "Uninstalling the test copy"
+        $uninstaller = Join-Path $install "unins000.exe"
+        if (Test-Path -LiteralPath $uninstaller) {
+            [void](Start-AndWait $uninstaller "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART")
+            # It runs on from %TEMP% and returns before it is done.
+            for ($i = 0; $i -lt 120 -and ((Test-Path $testKey) -or (Test-Path -LiteralPath $install)); $i++) { Start-Sleep -Milliseconds 500 }
+        }
+    }
+    Check (-not (Test-Path $testKey) -and -not (Test-Path -LiteralPath $install)) "the test copy is fully uninstalled"
 
-    Step "Running the app's update steps"
-    Invoke-Tool stage --manifest (Join-Path $work "release-B\winshot-update.json") --install $install --stage $stage `
-        --packages (Join-Path $work "release-A") --packages (Join-Path $work "release-B")
-    $staged = @(Get-ChildItem (Join-Path $stage "files") -Recurse -File | ForEach-Object { $_.FullName.Substring($stage.Length + 7) } | Sort-Object)
-    Check (($staged -join ",") -eq "coreclr.dll,NOTICE.md,Resources\Test\added-test.txt,update-files.json") "only the changed and damaged files are staged (got: $($staged -join ', '))"
-    Check ((Get-Content (Join-Path $stage "remove.txt")) -eq "Resources\obsolete-test.txt") "remove.txt lists the dropped file"
-
-    Step "Applying with Winshot-Apply.exe"
-    $apply = Start-Process (Join-Path $stage "Winshot-Apply.exe") -PassThru -Wait -ArgumentList `
-        "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "`"/LOG=$(Join-Path $work 'apply.log')`"", "`"/DIR=$install`"", "`"/VERSION=1.0.6-test.2`""
-    Check ($apply.ExitCode -eq 0) "Winshot-Apply.exe finished"
-
-    Step "Checking the result"
-    $expected = Get-Tree $b
-    $actual = Get-Tree $install
-    foreach ($name in @($actual.Keys)) { if ($name -like "unins000.*") { $actual.Remove($name) } }
-    $missing = @($expected.Keys | Where-Object { $actual[$_] -ne $expected[$_] })
-    $extra = @($actual.Keys | Where-Object { -not $expected.ContainsKey($_) })
-    Check ($missing.Count -eq 0) "every file matches B ($($missing.Count) differ: $($missing -join ', '))"
-    Check ($extra.Count -eq 0) "no leftover files ($($extra -join ', '))"
-    Check ((Get-ItemProperty $testKey).DisplayVersion -eq "1.0.6-test.2") "Windows lists B's version"
-
-    $selftest = Start-Process (Join-Path $install "Winshot.exe") -PassThru -Wait -ArgumentList "--selftest", "`"$(Join-Path $work 'selftest')`"", "intelligence.people"
-    Check ($selftest.ExitCode -eq 0) "the updated Winshot passes its person-detection self-test"
+    Write-Step "Installing into a folder with other files"
+    $other = Join-Path $work "other files"
+    New-EmptyFolder $other
+    [IO.File]::WriteAllText((Join-Path $other "keep.txt"), "not Winshot's")
+    $exit = Start-AndWait $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER `"/DIR=$other`""
+    Check ($exit -ne 0 -and (Get-Tree $other).Count -eq 1 -and -not (Test-Path $testKey)) "the installer refuses it"
 }
-finally {
-    Step "Uninstalling the test copy"
-    Remove-TestInstall
+
+if ($UseReleaseKey) {
+    Write-Step "Signing A and B with this PC's update key"
+    $releaseA = Join-Path $work "release-A"
+    $releaseB = Join-Path $work "release-B"
+    # Only their size and hash count here: an update bigger than the installer would download the installer.
+    $installers = foreach ($version in $versionA, $versionB) {
+        $path = Join-Path $work "WinshotRust-Setup-$version.exe"
+        Copy-Item -LiteralPath $setup -Destination $path
+        $path
+    }
+    Invoke-Native $signer @("release", "--publish", $a, "--version", $versionA, "--installer", $installers[0], "--out", $releaseA)
+    Invoke-Native $signer @("release", "--publish", $b, "--version", $versionB, "--installer", $installers[1], "--out", $releaseB,
+        "--previous", (Join-Path $releaseA $manifestName))
+    $packages = @(Get-ChildItem -LiteralPath $releaseB -Filter *.pkg | ForEach-Object { $_.Name })
+    Check (($packages -join ",") -eq "rust-app-$versionB.pkg") "B uploads only its changed part (got: $($packages -join ', '))"
+
+    Write-Step "Updating a damaged copy of A"
+    $install = Join-Path $work "updated"
+    Copy-Item -LiteralPath $a -Destination $install -Recurse
+    $damaged = Join-Path $install "onnxruntime.dll"
+    $bytes = [IO.File]::ReadAllBytes($damaged)
+    $bytes[1000] = $bytes[1000] -bxor 0xFF
+    [IO.File]::WriteAllBytes($damaged, $bytes)
+    $printed = @(Get-Native $signer @("stage", "--install", $install, "--work", (Join-Path $work "updates"), "--version", $versionB,
+            "--files", $releaseB, "--files", $releaseA) | ForEach-Object { "$_".Trim() })
+    Check ($printed[0] -eq "Components") "the update downloads parts, not the installer (got: $($printed[0]))"
+    $stage = $printed[[array]::IndexOf($printed, "--stage") + 1]
+    # Without the arguments that wait for the app and start it again.
+    $exit = Start-AndWait $printed[1] "--stage `"$stage`" --install `"$install`""
+    Check ($exit -eq 0) "the applier finished"
+    Compare-Tree $install $b "every file matches B"
 }
-Check (-not (Test-Path $install) -and -not (Test-Path $testKey)) "the test copy is fully uninstalled"
-Write-Host "PASS"
+Write-Host "PASS. The files are in $work"

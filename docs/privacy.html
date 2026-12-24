@@ -25,27 +25,36 @@
     <div class="wrap">
     <article class="prose">
       <h1>Winshot Privacy Policy</h1>
-      <p class="date">Last updated <time datetime="2026-12-02">December 2, 2026</time>.</p>
+      <p class="date">Last updated <time datetime="2026-12-24">December 24, 2026</time>.</p>
 
       <h2>Local processing and storage</h2>
       <p>Winshot is a free, open-source screenshot and screen recording tool for Windows.
         Winshot processes OCR, QR codes, background removal, and speech captions on your device.
         It sends no telemetry, analytics, or crash reports to the Winshot authors.</p>
       <p>Screenshots and recordings are saved to your chosen locations. Winshot stores settings
-        in <code>%APPDATA%\Winshot</code> and local history, projects, and logs in <code>%LOCALAPPDATA%\Winshot</code>.
+        in <code>%APPDATA%\Winshot</code> and local history, projects, and recordings in <code>%LOCALAPPDATA%\Winshot</code>.
         You can control or disable capture history in Settings.</p>
+      <p>Editable history and <code>.winshot</code> files can contain original pixels hidden by
+        redactions. Check the flattened export before sharing it. Deleting a history entry
+        leaves separately saved files in place.</p>
+      <p>Recording can include system sound, microphone audio, camera video, pointer positions and icons,
+        clicks and shortcut labels. Editable recordings can include separate pointer and camera
+        files. The Rust edition excludes ordinary typing from shortcut labels. Camera preview
+        starts when you request it in recording setup.</p>
 
       <h2>When Winshot uses the network</h2>
       <h3>Updates</h3>
       <p>Winshot checks the GitHub Releases API once a day while it is running if
         <strong>Check for updates automatically</strong> is enabled. You can also check manually.
         The check requests release metadata from <code>api.github.com/repos/neoyarus/Winshot/releases</code>
-        or its <code>/latest</code> endpoint. When you choose to download an update, the release
+        or its <code>/latest</code> endpoint. The Rust edition checks its own manifest.
+        When you choose to download an update, the release
         download comes from GitHub.</p>
 
       <h3>Translation</h3>
       <p>When you request a translation, Winshot sends the text to translate and the
-        target language to Google Translate. OCR itself runs locally.</p>
+        target language to Google Translate. OCR itself runs locally. Choosing a web search
+        opens the browser with the selected text as a search query.</p>
 
       <h3>Uploads</h3>
       <p>Winshot sends captures to a provider only when you request an upload.</p>
@@ -71,7 +80,9 @@
         (DPAPI) for your Windows user account. Google Drive files, account data, and
         credentials go directly between your device and Google. They are never sent
         to the Winshot authors or to any other service.</p>
-      <p>Signing out in Winshot deletes the locally stored credentials. You can also
+      <p>The Rust edition can import encrypted credentials from a previous installation and
+        saves its copy in <code>%APPDATA%\Winshot\credentials.json</code>. Signing out removes
+        its stored Drive credentials. The previous installation can retain its own copy. You can also
         revoke Winshot's access from your <a href="https://myaccount.google.com/permissions">Google Account permissions</a>.</p>
       <p>Winshot's use and transfer to any other app of information received from Google APIs will adhere to the Google API Services User Data Policy, including the Limited Use requirements.
         <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a></p>

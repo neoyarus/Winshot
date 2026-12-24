@@ -1,0 +1,31 @@
+[package]
+name = "winshot-studio"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Winshot Studio: the recording editor, preview renderer and exporter"
+
+[dependencies]
+winshot-resources = { path = "../resources" }
+anyhow = "1"
+base64 = "0.22"
+cosmic-text = "0.14"
+cpal = "0.16"
+egui = "0.33"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+memmap2 = "0.9"
+rayon = "1.11"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_Speech", "Win32_System_Com",
+  "Win32_System_Ole", "Win32_System_Variant",
+] }
+
+[lib]
+path = "src/lib.rs"

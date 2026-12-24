@@ -1,0 +1,407 @@
+//! Mouse clicks, shortcuts and pointer movement.
+//!
+//! The keyboard hook exists only when shortcuts are wanted. It turns a key into a label only while Ctrl, Alt or Win
+//! is held, and drops everything else at once.
+
+mod shapes;
+use crate::{clock, config::Region, sidecar::SidecarWriter};
+use anyhow::{Context, Result, anyhow};
+use std::{
+    cell::RefCell,
+    sync::mpsc::{self, RecvTimeoutError},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use windows::Win32::{
+    Foundation::{LPARAM, LRESULT, POINT, WPARAM},
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+use windows::core::PCWSTR;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    /// A button went down, in screen pixels. `ring` is false for buttons that get no highlight.
+    Click {
+        time: i64,
+        x: i32,
+        y: i32,
+        ring: bool,
+    },
+    Shortcut {
+        time: i64,
+        keys: Vec<String>,
+    },
+}
+
+/// Screen coordinates on this thread become physical pixels on every monitor.
+pub fn use_physical_pixels() {
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+pub fn pointer() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.ok()?;
+    Some((point.x, point.y))
+}
+
+struct Handler {
+    send: Box<dyn Fn(Input)>,
+    keys: Keys,
+}
+
+thread_local! {
+    static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
+}
+
+/// Low-level hooks on their own thread, removed when dropped.
+pub struct Hooks {
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Hooks {
+    pub fn start(
+        mouse: bool,
+        keyboard: bool,
+        send: impl Fn(Input) + Send + 'static,
+    ) -> Result<Self> {
+        let (ready, started) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("winshot input".into())
+            .spawn(move || {
+                use_physical_pixels();
+                HANDLER.set(Some(Handler {
+                    send: Box::new(send),
+                    keys: Keys::default(),
+                }));
+                let mut message = MSG::default();
+                // Creates the message queue before anyone posts to it.
+                let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
+                match install(mouse, keyboard) {
+                    Ok(hooks) => {
+                        let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+                        while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {}
+                        drop(hooks);
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
+                }
+                HANDLER.set(None);
+            })?;
+        let thread_id = started
+            .recv()
+            .map_err(|_| anyhow!("the input thread stopped"))??;
+        Ok(Self {
+            thread_id,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Hooks {
+    fn drop(&mut self) {
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Installed(HHOOK);
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        let _ = unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+fn install(mouse: bool, keyboard: bool) -> Result<Vec<Installed>> {
+    let module = unsafe { GetModuleHandleW(PCWSTR::null()) }?;
+    let mut hooks = Vec::new();
+    for (wanted, kind, callback) in [
+        (mouse, WH_MOUSE_LL, mouse_hook as HookFn),
+        (keyboard, WH_KEYBOARD_LL, keyboard_hook as HookFn),
+    ] {
+        if wanted {
+            let hook = unsafe { SetWindowsHookExW(kind, Some(callback), Some(module.into()), 0) }
+                .context("clicks and shortcuts cannot be followed")?;
+            hooks.push(Installed(hook));
+        }
+    }
+    Ok(hooks)
+}
+
+type HookFn = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
+
+fn with_handler(action: impl FnOnce(&mut Handler)) {
+    HANDLER.with(|handler| {
+        if let Ok(mut handler) = handler.try_borrow_mut()
+            && let Some(handler) = handler.as_mut()
+        {
+            action(handler);
+        }
+    });
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    let ring = match message.0 as u32 {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => Some(true),
+        WM_MBUTTONDOWN | WM_XBUTTONDOWN => Some(false),
+        _ => None,
+    };
+    if code >= 0
+        && let Some(ring) = ring
+    {
+        let point = unsafe { &*(data.0 as *const MSLLHOOKSTRUCT) }.pt;
+        with_handler(|handler| {
+            (handler.send)(Input::Click {
+                time: clock::now(),
+                x: point.x,
+                y: point.y,
+                ring,
+            })
+        });
+    }
+    unsafe { CallNextHookEx(None, code, message, data) }
+}
+
+unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let key = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
+        let down = matches!(message.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        with_handler(|handler| {
+            if let Some(keys) = handler.keys.press(key.vkCode, key.scanCode, down, key_name) {
+                (handler.send)(Input::Shortcut {
+                    time: clock::now(),
+                    keys,
+                });
+            }
+        });
+    }
+    unsafe { CallNextHookEx(None, code, message, data) }
+}
+
+/// Which modifiers are held. No other key is remembered, except the last one to ignore its repeats.
+#[derive(Default)]
+struct Keys {
+    ctrl: [bool; 2],
+    alt: [bool; 2],
+    shift: [bool; 2],
+    win: [bool; 2],
+    repeating: Option<u32>,
+}
+
+impl Keys {
+    /// Returns the keys of a shortcut when this key completes one.
+    fn press(
+        &mut self,
+        key: u32,
+        scan: u32,
+        down: bool,
+        name: impl Fn(u32, u32) -> Option<String>,
+    ) -> Option<Vec<String>> {
+        let modifier = match VIRTUAL_KEY(key as u16) {
+            VK_LSHIFT => Some(&mut self.shift[0]),
+            VK_RSHIFT => Some(&mut self.shift[1]),
+            VK_LCONTROL => Some(&mut self.ctrl[0]),
+            VK_RCONTROL => Some(&mut self.ctrl[1]),
+            VK_LMENU => Some(&mut self.alt[0]),
+            VK_RMENU => Some(&mut self.alt[1]),
+            VK_LWIN => Some(&mut self.win[0]),
+            VK_RWIN => Some(&mut self.win[1]),
+            _ => None,
+        };
+        if let Some(modifier) = modifier {
+            *modifier = down;
+            return None;
+        }
+        if !down {
+            self.repeating = None;
+            return None;
+        }
+        let held = |sides: [bool; 2]| sides[0] || sides[1];
+        let (ctrl, alt, win) = (held(self.ctrl), held(self.alt), held(self.win));
+        // AltGr arrives as Ctrl with the right Alt key, and types characters.
+        let typing = !(ctrl || alt || win) || (self.alt[1] && self.ctrl[0] && !win);
+        if typing || self.repeating == Some(key) {
+            return None;
+        }
+        self.repeating = Some(key);
+        let name = name(key, scan)?;
+        let mut keys: Vec<String> = [
+            (ctrl, "Ctrl"),
+            (alt, "Alt"),
+            (held(self.shift), "Shift"),
+            (win, "Win"),
+        ]
+        .iter()
+        .filter(|(held, _)| *held)
+        .map(|(_, name)| (*name).to_owned())
+        .collect();
+        keys.push(name);
+        Some(keys)
+    }
+}
+
+fn key_name(key: u32, scan: u32) -> Option<String> {
+    let special = match VIRTUAL_KEY(key as u16) {
+        VK_BACK => "Backspace",
+        VK_TAB => "Tab",
+        VK_RETURN => "Enter",
+        VK_ESCAPE => "Esc",
+        VK_SPACE => "Space",
+        VK_PRIOR => "Page Up",
+        VK_NEXT => "Page Down",
+        VK_END => "End",
+        VK_HOME => "Home",
+        VK_LEFT => "←",
+        VK_UP => "↑",
+        VK_RIGHT => "→",
+        VK_DOWN => "↓",
+        VK_INSERT => "Insert",
+        VK_DELETE => "Delete",
+        VK_SNAPSHOT => "Print Screen",
+        VK_PAUSE => "Pause",
+        VIRTUAL_KEY(code @ 0x70..=0x87) => return Some(format!("F{}", code - 0x6f)),
+        _ => "",
+    };
+    if !special.is_empty() {
+        return Some(special.into());
+    }
+    let mut text = [0; 8];
+    let count = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        // Flag 4 leaves the keyboard's own state alone, so accents typed next still work.
+        ToUnicodeEx(
+            key,
+            scan,
+            &[0; 256],
+            &mut text,
+            4,
+            Some(GetKeyboardLayout(thread)),
+        )
+    };
+    let text = String::from_utf16_lossy(&text[..count.unsigned_abs().min(8) as usize]);
+    let text = text.trim_matches(|c: char| c.is_control() || c == '\0');
+    (!text.trim().is_empty()).then(|| text.to_uppercase())
+}
+
+/// Samples the pointer every 8 ms and writes the sidecar on its own thread.
+pub struct Tracker {
+    send: Option<mpsc::Sender<Input>>,
+    thread: Option<JoinHandle<Result<SidecarWriter>>>,
+}
+
+impl Tracker {
+    /// `poll_buttons` finds clicks without a hook, when Windows refused one.
+    pub fn start(
+        mut sidecar: SidecarWriter,
+        poll_buttons: bool,
+        editable: Option<Region>,
+    ) -> Result<Self> {
+        let (send, inputs) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("winshot pointer".into())
+            .spawn(move || {
+                use_physical_pixels();
+                let mut held = true;
+                let mut images = editable.map(shapes::Sampler::new);
+                loop {
+                    match inputs.recv_timeout(Duration::from_millis(8)) {
+                        Ok(Input::Click { time, x, y, .. }) => sidecar.pointer(time, x, y, true)?,
+                        Ok(Input::Shortcut { time, keys }) => sidecar.key(time, keys.join("+")),
+                        Err(RecvTimeoutError::Timeout) => {
+                            let Some((x, y)) = pointer() else { continue };
+                            let down = poll_buttons
+                                && [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+                                    .iter()
+                                    .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0);
+                            let now = clock::now();
+                            sidecar.pointer(now, x, y, down && !held)?;
+                            if let Some(images) = images.as_mut() {
+                                images.poll(now, &mut sidecar);
+                            }
+                            held = down;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return Ok(sidecar),
+                    }
+                }
+            })?;
+        Ok(Self {
+            send: Some(send),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn sender(&self) -> Option<mpsc::Sender<Input>> {
+        self.send.clone()
+    }
+
+    /// Ends once every sender is gone, so drop the hooks first.
+    pub fn stop(mut self) -> Result<SidecarWriter> {
+        self.send = None;
+        let thread = self.thread.take().context("the pointer thread is gone")?;
+        thread
+            .join()
+            .map_err(|_| anyhow!("the pointer thread stopped unexpectedly"))?
+    }
+}
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        // Waits, so an abandoned sidecar is deleted before the caller goes on.
+        self.send = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LETTER: u32 = 0x43;
+
+    fn press(keys: &mut Keys, key: u32, down: bool) -> Option<Vec<String>> {
+        keys.press(key, 0, down, |key, _| {
+            Some(char::from_u32(key).unwrap().to_string())
+        })
+    }
+
+    #[test]
+    fn only_shortcuts_are_reported() {
+        let never = |_, _| -> Option<String> { panic!("typed keys must not be looked up") };
+        let mut keys = Keys::default();
+        assert_eq!(keys.press(LETTER, 0, true, never), None);
+        press(&mut keys, LETTER, false);
+        press(&mut keys, VK_LSHIFT.0.into(), true);
+        assert_eq!(keys.press(LETTER, 0, true, never), None);
+        press(&mut keys, LETTER, false);
+
+        press(&mut keys, VK_LCONTROL.0.into(), true);
+        assert_eq!(
+            press(&mut keys, LETTER, true).unwrap(),
+            ["Ctrl", "Shift", "C"]
+        );
+        assert_eq!(press(&mut keys, LETTER, true), None, "repeat");
+        press(&mut keys, LETTER, false);
+        assert!(press(&mut keys, LETTER, true).is_some());
+        press(&mut keys, LETTER, false);
+
+        // AltGr + key types a character on many layouts.
+        press(&mut keys, VK_RMENU.0.into(), true);
+        assert_eq!(keys.press(LETTER, 0, true, never), None);
+        press(&mut keys, VK_LCONTROL.0.into(), false);
+        press(&mut keys, VK_LSHIFT.0.into(), false);
+        assert_eq!(press(&mut keys, LETTER, true).unwrap(), ["Alt", "C"]);
+    }
+
+    #[test]
+    fn names_special_keys() {
+        assert_eq!(key_name(VK_F12.0.into(), 0).unwrap(), "F12");
+        assert_eq!(key_name(VK_RETURN.0.into(), 0).unwrap(), "Enter");
+    }
+}

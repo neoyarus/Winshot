@@ -1,0 +1,45 @@
+#![doc = include_str!("../README.md")]
+// Pixel loops read better with `chunks_exact`, and it is just as fast.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
+#[cfg(not(windows))]
+compile_error!("winshot-recording only supports Windows");
+
+mod audio;
+mod clock;
+mod config;
+mod effects;
+mod engine;
+mod gif;
+mod gpu;
+mod input;
+mod media;
+mod mf;
+mod pcm;
+mod pixels;
+mod policy;
+mod power;
+mod recorder;
+mod screen;
+mod sidecar;
+mod webcam;
+mod writer;
+
+#[cfg(test)]
+mod recorder_tests;
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod writer_tests;
+
+pub use audio::{Device, LevelMeter, microphones};
+pub use config::*;
+pub use media::{VideoInfo, convert_to_gif, mix_audio, video_info};
+pub use recorder::{Interrupted, Recorder};
+pub use sidecar::{
+    CameraPlacement, CursorChange, CursorImage, CursorSample, CursorShapes, KeyLabel, Sidecar,
+    SidecarInfo,
+};
+pub use webcam::cameras;
+pub use webcam::live::LiveCamera;
+pub use webcam::preview::{WebcamPreview, WebcamPreviewFrame};

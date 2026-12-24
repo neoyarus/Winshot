@@ -1,6 +1,6 @@
 # Winshot Privacy Policy
 
-Last updated December 2, 2026.
+Last updated December 24, 2026.
 
 ## Local processing and storage
 
@@ -9,8 +9,18 @@ Winshot processes OCR, QR codes, background removal, and speech captions on your
 It sends no telemetry, analytics, or crash reports to the Winshot authors.
 
 Screenshots and recordings are saved to your chosen locations. Winshot stores settings
-in `%APPDATA%\Winshot` and local history, projects, and logs in `%LOCALAPPDATA%\Winshot`.
+in `%APPDATA%\Winshot` and local history, projects, and recordings in `%LOCALAPPDATA%\Winshot`.
 You can control or disable capture history in Settings.
+
+Editable history and `.winshot` files can contain the original image, including
+pixels hidden by annotations or redactions. Check the flattened export before
+sharing it. Deleting a history entry leaves separately saved files in place.
+
+If enabled, recording can include system sound, microphone audio, camera
+video, pointer positions and icons, clicks and shortcut labels. Editable projects may
+store pointer data in a separate file and camera video in a separate MP4.
+The shortcut overlay records combinations such as Ctrl+C and excludes ordinary
+typing. Camera preview starts when you request it in recording setup.
 
 ## When Winshot uses the network
 
@@ -19,13 +29,14 @@ You can control or disable capture history in Settings.
 Winshot checks the GitHub Releases API once a day while it is running if
 **Check for updates automatically** is enabled. You can also check manually.
 The check requests release metadata from `api.github.com/repos/neoyarus/Winshot/releases`
-or its `/latest` endpoint. When you choose to download an update, the release
+and checks the Rust release manifest. When you choose to download an update, the release
 download comes from GitHub.
 
 ### Translation
 
 When you request a translation, Winshot sends the text to translate and the
-target language to Google Translate. OCR itself runs locally.
+target language to Google Translate. OCR itself runs locally. Choosing a web
+search opens the browser with the selected text as a search query.
 
 ### Uploads
 
@@ -53,7 +64,10 @@ Winshot stores tokens locally, encrypted with Windows Data Protection API
 credentials go directly between your device and Google. They are never sent
 to the Winshot authors or to any other service.
 
-Signing out in Winshot deletes the locally stored credentials. You can also
+The Rust edition can import credentials from an existing Winshot installation.
+It keeps its encrypted credentials in `%APPDATA%\Winshot\credentials.json`.
+Signing out removes the Rust edition's stored Drive credentials. Credentials
+in a previous installation can remain there. You can also
 revoke Winshot's access from your [Google Account permissions](https://myaccount.google.com/permissions).
 
 Winshot's use and transfer to any other app of information received from Google APIs will adhere to the Google API Services User Data Policy, including the Limited Use requirements.

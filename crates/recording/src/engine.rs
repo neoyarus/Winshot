@@ -1,0 +1,529 @@
+//! The recording thread. It alone touches the encoder, so nothing here needs a lock around it.
+
+use crate::{
+    audio::{AudioCapture, Source},
+    clock::{self, Pacer, SECOND, Timeline, lock},
+    config::{AudioTracks, Config, Region, WebcamOutput},
+    effects::Effects,
+    input::{Hooks, Input, Tracker},
+    pcm::{Pcm, Preroll},
+    power,
+    screen::{Canvas, FrameSource, Notify},
+    sidecar::{SidecarInfo, SidecarWriter},
+    webcam::{self, Camera},
+    writer::{Mp4Writer, Options, Track},
+};
+use anyhow::{Context, Result, anyhow, bail};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    },
+    time::Duration,
+};
+
+/// About five seconds of sound from two sources. More is dropped rather than kept in memory.
+pub const QUEUE: usize = 1024;
+const HEARTBEAT: i64 = SECOND / 4;
+const STARTUP_LIMIT: i64 = 10 * SECOND;
+const MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
+
+pub enum Message {
+    Wake,
+    Audio(Track, Pcm),
+    /// Ends the recording and keeps the file.
+    Stop,
+    /// Ends the recording without finishing the file.
+    Cancel,
+}
+
+/// State that the recorder, the engine and the capture threads share.
+#[derive(Clone)]
+pub struct Shared {
+    pub timeline: Arc<Mutex<Timeline>>,
+    pub warnings: Arc<Mutex<Vec<String>>>,
+    pub sender: SyncSender<Message>,
+    /// A wake-up or a frame is already waiting, so another message is not needed.
+    awake: Arc<AtomicBool>,
+    frame: Arc<AtomicBool>,
+    /// Why the recording has to end, set by the first thread that finds out.
+    failure: Arc<Mutex<Option<String>>>,
+}
+
+impl Shared {
+    pub fn new(sender: SyncSender<Message>) -> Self {
+        Self {
+            timeline: Default::default(),
+            warnings: Default::default(),
+            sender,
+            awake: Default::default(),
+            frame: Default::default(),
+            failure: Default::default(),
+        }
+    }
+
+    pub fn wake(&self) {
+        if !self.awake.swap(true, Ordering::SeqCst) {
+            // A full queue wakes the engine as well.
+            let _ = self.sender.try_send(Message::Wake);
+        }
+    }
+
+    pub fn warn(&self, text: String) {
+        lock(&self.warnings).push(text);
+    }
+
+    pub fn fail(&self, text: &str) {
+        lock(&self.failure).get_or_insert_with(|| text.into());
+        self.wake();
+    }
+}
+
+impl Notify for Shared {
+    fn frame(&self) {
+        self.frame.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    fn lost(&self) {
+        self.fail("the recorded screen was disconnected");
+    }
+}
+
+pub struct Job {
+    pub config: Config,
+    /// The MP4 being written.
+    pub video: PathBuf,
+    pub region: Region,
+    pub scale: f32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Saved { audio_tracks: usize },
+    Cancelled,
+}
+
+/// Everything that produces data. Dropping it stops every capture thread.
+struct Inputs {
+    audio: Vec<AudioCapture>,
+    // The hooks hold senders to the tracker, so they are dropped first.
+    hooks: Option<Hooks>,
+    tracker: Option<Tracker>,
+    camera: Option<Camera>,
+}
+
+pub struct Engine {
+    job: Job,
+    shared: Shared,
+    messages: Receiver<Message>,
+    source: Box<dyn FrameSource>,
+    canvas: Canvas,
+    writer: Mp4Writer,
+    effects: Arc<Mutex<Effects>>,
+    inputs: Inputs,
+    tracks: Vec<Track>,
+    preroll: [Preroll; 2],
+    pacer: Pacer,
+    /// When the picture in the canvas appeared, if it was not written yet.
+    fresh: Option<i64>,
+    signature: u64,
+    started: i64,
+    checked_disk: i64,
+    _power: power::Awake,
+    _suspend: Option<power::SuspendWatch>,
+}
+
+impl Engine {
+    pub fn live_camera(&self) -> Option<crate::LiveCamera> {
+        self.inputs
+            .camera
+            .as_ref()
+            .map(|camera| camera.live.clone())
+    }
+
+    /// Opens the file and starts every capture. Fails if anything the user asked for cannot start, except the camera
+    /// and the pointer data, which only cause a warning.
+    pub fn start(
+        job: Job,
+        shared: Shared,
+        messages: Receiver<Message>,
+        mut source: Box<dyn FrameSource>,
+    ) -> Result<Self> {
+        let config = &job.config;
+        let folder = job.video.parent().context("the file has no folder")?;
+        power::check_disk(folder, MIN_FREE_BYTES)?;
+        let (width, height) = (job.region.width, job.region.height);
+        let options = Options {
+            width,
+            height,
+            fps: config.fps,
+            bitrate: config
+                .bitrate
+                .unwrap_or_else(|| config.quality.bitrate(width, height, config.fps)),
+            hardware: config.hardware_encoder,
+            microphone: config.microphone,
+            system: config.system_audio,
+        };
+        let writer = Mp4Writer::new(&job.video, &options, source.gpu())?;
+        let canvas = Canvas::new(source.gpu(), width as usize, height as usize)?;
+        let effects = Arc::new(Mutex::new(Effects::new(
+            width as usize,
+            height as usize,
+            job.scale,
+        )));
+        let inputs = start_inputs(&job, &shared, &effects);
+
+        let mut audio = Vec::new();
+        let mut tracks = Vec::new();
+        for (wanted, track, from) in [
+            (
+                config.microphone,
+                Track::Microphone,
+                Source::Microphone(config.microphone_device.clone()),
+            ),
+            (config.system_audio, Track::System, Source::System),
+        ] {
+            if wanted {
+                let (sink, warn) = (shared.clone(), shared.clone());
+                audio.push(AudioCapture::start(
+                    from,
+                    move |pcm| {
+                        let _ = sink.sender.try_send(Message::Audio(track, pcm));
+                    },
+                    move |text| warn.warn(text),
+                )?);
+                tracks.push(track);
+            }
+        }
+
+        let started = clock::now();
+        source.start(Arc::new(shared.clone()))?;
+        Ok(Self {
+            pacer: Pacer::new(config.fps),
+            _suspend: power::SuspendWatch::new(shared.clone()),
+            _power: power::Awake::new(),
+            inputs: Inputs { audio, ..inputs },
+            job,
+            shared,
+            messages,
+            source,
+            canvas,
+            writer,
+            effects,
+            tracks,
+            preroll: Default::default(),
+            fresh: None,
+            signature: 0,
+            started,
+            checked_disk: started,
+        })
+    }
+
+    /// Records until stopped. After a failure the file is still completed with what was recorded.
+    pub fn run(mut self) -> (Result<Outcome>, Option<anyhow::Error>) {
+        let failure = match self.record() {
+            Ok(Message::Cancel) => return (Ok(Outcome::Cancelled), None),
+            Ok(_) => None,
+            Err(error) => Some(error),
+        };
+        lock(&self.shared.timeline).stop(clock::now());
+        (self.finish(), failure)
+    }
+
+    fn record(&mut self) -> Result<Message> {
+        loop {
+            let wait = Duration::from_nanos(self.wait(clock::now()) as u64 * 100);
+            let mut message = match self.messages.recv_timeout(wait) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return Ok(Message::Stop),
+            };
+            while let Some(next) = message {
+                match next {
+                    Message::Wake => {}
+                    Message::Audio(track, pcm) => self.sound(track, pcm)?,
+                    end @ (Message::Stop | Message::Cancel) => return Ok(end),
+                }
+                message = self.messages.try_recv().ok();
+            }
+            // Cleared before the flags below are read, so a later change always wakes the loop again.
+            self.shared.awake.store(false, Ordering::SeqCst);
+            if let Some(text) = lock(&self.shared.failure).take() {
+                bail!(text);
+            }
+            if self.shared.frame.swap(false, Ordering::SeqCst)
+                && let Some(time) = self.source.latest(&mut self.canvas)?
+            {
+                self.fresh = Some(time.max(self.started));
+            }
+            self.step(clock::now())?;
+        }
+    }
+
+    /// Ticks until something has to happen without a message.
+    fn wait(&self, now: i64) -> i64 {
+        let moving = lock(&self.effects).is_moving(now);
+        if (moving || self.fresh.is_some()) && lock(&self.shared.timeline).is_running() {
+            // A late frame is written a little after its slot, so a newer one can still take it.
+            let grace = if moving { 0 } else { self.grace() };
+            (self.pacer.wait(now) + grace).clamp(SECOND / 1000, HEARTBEAT)
+        } else {
+            HEARTBEAT
+        }
+    }
+
+    fn grace(&self) -> i64 {
+        SECOND / i64::from(self.job.config.fps) / 4
+    }
+
+    fn step(&mut self, now: i64) -> Result<()> {
+        if now - self.checked_disk > 2 * SECOND {
+            self.checked_disk = now;
+            if let Some(folder) = self.job.video.parent() {
+                power::check_disk(folder, MIN_FREE_BYTES)?;
+            }
+        }
+        let timeline = lock(&self.shared.timeline).clone();
+        if !timeline.is_running() {
+            return Ok(());
+        }
+        if timeline.origin().is_none() {
+            let Some(time) = self.fresh else {
+                if now - self.started > STARTUP_LIMIT {
+                    bail!("the screen sent no picture");
+                }
+                return Ok(());
+            };
+            lock(&self.shared.timeline).begin(time);
+            for (track, queue) in [Track::Microphone, Track::System].into_iter().zip(0..) {
+                for pcm in self.preroll[queue].take() {
+                    self.sound(track, pcm)?;
+                }
+            }
+        }
+
+        let from = lock(&self.shared.timeline).window().0;
+        let signature = lock(&self.effects).signature(now);
+        let time = match self.fresh {
+            Some(time) => {
+                // A picture from before or during a pause is shown from its end.
+                let time = time.max(from.min(now));
+                if self.pacer.is_due(time) {
+                    Some(time)
+                } else {
+                    self.pacer.is_due(now - self.grace()).then_some(now)
+                }
+            }
+            None => (signature != self.signature && self.pacer.is_due(now)).then_some(now),
+        };
+        if let Some(time) = time {
+            self.pacer.mark(time);
+            // Skipping a frame here bounds memory. The newest picture is written as soon as the encoder catches up.
+            if !self.writer.is_behind() {
+                let patches = lock(&self.effects).patches(now);
+                let media = lock(&self.shared.timeline).unchecked(time);
+                self.canvas.write(&patches, &mut self.writer, media)?;
+                self.fresh = None;
+                self.signature = signature;
+            }
+        }
+        let media = lock(&self.shared.timeline).duration(now);
+        self.writer.hold(media)?;
+        self.writer.fill_audio(media, SECOND / 2)
+    }
+
+    fn sound(&mut self, track: Track, pcm: Pcm) -> Result<()> {
+        let timeline = lock(&self.shared.timeline).clone();
+        if timeline.origin().is_none() {
+            if timeline.is_running() {
+                self.preroll[track as usize].push(pcm);
+            }
+            return Ok(());
+        }
+        let (from, to) = timeline.window();
+        match pcm.clip(from, to) {
+            Some(mut pcm) => {
+                pcm.start = timeline.unchecked(pcm.start);
+                self.writer.push_audio(track, pcm)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn finish(mut self) -> Result<Outcome> {
+        let live = self.live_camera();
+        let Inputs {
+            audio,
+            hooks,
+            tracker,
+            camera,
+        } = std::mem::replace(
+            &mut self.inputs,
+            Inputs {
+                audio: Vec::new(),
+                hooks: None,
+                tracker: None,
+                camera: None,
+            },
+        );
+        drop((audio, hooks));
+        let camera = camera.map(Camera::finish);
+        // What the captures sent before they ended.
+        while let Ok(message) = self.messages.try_recv() {
+            if let Message::Audio(track, pcm) = message {
+                self.sound(track, pcm)?;
+            }
+        }
+        let duration = lock(&self.shared.timeline).duration(clock::now());
+        let info = self.info(duration, live.filter(|_| matches!(camera, Some(Ok(true)))));
+        self.writer.finish(duration)?;
+        if let Some(tracker) = tracker {
+            let saved = tracker.stop().and_then(|sidecar| sidecar.finish(&info));
+            if let Err(error) = saved {
+                self.shared
+                    .warn(format!("The pointer data was not saved: {error:#}"));
+            }
+        }
+        Ok(Outcome::Saved {
+            audio_tracks: self.tracks.len(),
+        })
+    }
+
+    fn info(&self, duration: i64, live: Option<crate::LiveCamera>) -> SidecarInfo {
+        let config = &self.job.config;
+        let region = self.job.region;
+        let camera = config.webcam.as_ref().filter(|_| live.is_some());
+        let (camera_frame, camera_placement) = live.map_or_else(Default::default, |live| {
+            let (initial, placement) = live.take_placement();
+            (Some(initial), placement)
+        });
+        let audio = if self.tracks.len() > 1 && config.audio_tracks == AudioTracks::Mixed {
+            vec!["mixed".into()]
+        } else {
+            self.tracks
+                .iter()
+                .map(|track| match track {
+                    Track::Microphone => "microphone".into(),
+                    Track::System => "system".into(),
+                })
+                .collect()
+        };
+        SidecarInfo {
+            version: 1,
+            width: region.width,
+            height: region.height,
+            fps: config.fps,
+            scale: self.job.scale,
+            duration_ms: (duration / (SECOND / 1000)) as u64,
+            cursor_in_video: config.show_cursor,
+            clicks_in_video: config.highlight_clicks,
+            shortcuts_in_video: config.show_shortcuts,
+            audio,
+            camera: camera
+                .and_then(|camera| webcam::separate_file(camera, &self.job.video))
+                .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned())),
+            camera_frame,
+            camera_shape: camera.map(|camera| camera.shape),
+            camera_placement,
+        }
+    }
+}
+
+fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> Inputs {
+    let config = &job.config;
+    let region = job.region;
+    let mouse = config.write_sidecar || config.highlight_clicks;
+    let keyboard = config.show_shortcuts || (config.write_sidecar && config.record_shortcuts);
+
+    let sidecar = config
+        .write_sidecar
+        .then(|| SidecarWriter::new(&job.video, shared.timeline.clone(), (region.x, region.y)));
+    // The tracker must exist before the hooks that feed it, but it polls buttons only when they fail.
+    let probe = (mouse || keyboard).then(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Input>();
+        let hooks = Hooks::start(mouse, keyboard, move |input| {
+            let _ = send.send(input);
+        });
+        (hooks, receive)
+    });
+    let (hooks, receive) = match probe {
+        Some((Ok(hooks), receive)) => (Some(hooks), Some(receive)),
+        Some((Err(error), _)) => {
+            shared.warn(format!("Clicks and shortcuts are incomplete: {error:#}"));
+            (None, None)
+        }
+        None => (None, None),
+    };
+    let tracker = sidecar.and_then(|sidecar| {
+        sidecar
+            .and_then(|sidecar| {
+                Tracker::start(
+                    sidecar,
+                    hooks.is_none(),
+                    (!config.show_cursor).then_some(region),
+                )
+            })
+            .inspect_err(|error| {
+                shared.warn(format!("The pointer data was not saved: {error:#}"));
+            })
+            .ok()
+    });
+    if let Some(receive) = receive {
+        let to_tracker = tracker.as_ref().and_then(Tracker::sender);
+        let (config, effects, shared) = (config.clone(), effects.clone(), shared.clone());
+        // Ends when the hooks are dropped.
+        let _ = std::thread::Builder::new()
+            .name("winshot effects".into())
+            .spawn(move || {
+                for input in receive {
+                    let drawn = match &input {
+                        Input::Click { time, x, y, ring } if config.highlight_clicks && *ring => {
+                            lock(&effects).click(*time, x - region.x, y - region.y);
+                            true
+                        }
+                        Input::Shortcut { time, keys } if config.show_shortcuts => {
+                            lock(&effects).shortcut(*time, &keys.join(" "));
+                            true
+                        }
+                        _ => false,
+                    };
+                    if drawn {
+                        shared.wake();
+                    }
+                    let wanted =
+                        !matches!(input, Input::Shortcut { .. }) || config.record_shortcuts;
+                    if let Some(tracker) = to_tracker.as_ref().filter(|_| wanted) {
+                        let _ = tracker.send(input);
+                    }
+                }
+            });
+    }
+
+    let camera = config.webcam.clone().and_then(|camera| {
+        let output = match camera.output {
+            WebcamOutput::Baked => webcam::Output::Effects(effects.clone()),
+            WebcamOutput::SeparateFile => {
+                webcam::Output::File(webcam::separate_file(&camera, &job.video)?)
+            }
+        };
+        Camera::start(camera, output, region, shared.clone())
+            .inspect_err(|error| shared.warn(format!("The camera was not recorded: {error:#}")))
+            .ok()
+    });
+    Inputs {
+        audio: Vec::new(),
+        hooks,
+        tracker,
+        camera,
+    }
+}
+
+/// Turns a panic in the recording thread into an error.
+pub fn join<T>(thread: std::thread::JoinHandle<T>) -> Result<T> {
+    thread
+        .join()
+        .map_err(|_| anyhow!("the recording stopped unexpectedly"))
+}

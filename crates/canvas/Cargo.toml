@@ -1,0 +1,27 @@
+[package]
+name = "winshot-canvas"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Editable annotation canvas, renderer and annotation toolbar for Winshot"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+egui = "0.33"
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = "0.11"
+windows = { version = "0.62", features = [
+  "Foundation_Numerics", "Win32_Foundation", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Imaging", "Win32_System_Com",
+  "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"
+] }
+windows-core = "0.62"
+windows-numerics = "0.3"
+
+[lib]
+path = "src/lib.rs"
