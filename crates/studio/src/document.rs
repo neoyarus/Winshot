@@ -867,6 +867,33 @@ mod tests {
     }
 
     #[test]
+    fn a_wpf_audio_mix_reopens_its_own_project_and_the_recorded_camera() {
+        use crate::media::Media;
+        let fixture = Fixture::recorded_camera();
+        let mix = fixture
+            .root
+            .join(format!("Screen_mixed_{}.mp4", Id::new_v4()));
+        std::fs::copy(&fixture.video.0, &mix).unwrap();
+        std::fs::write(
+            mix.with_extension("project.json"),
+            br#"{"sourceDuration":2,"muted":true}"#,
+        )
+        .unwrap();
+        let open = || Document::open(&mix, Media::open(&mix).unwrap(), &fixture.root);
+        let doc = open();
+        assert!(doc.recording && doc.opened_project && doc.project.muted);
+        assert_eq!(
+            doc.source.telemetry.camera.as_ref().unwrap().path,
+            fixture.root.join("camera.mp4")
+        );
+        assert!(!fixture.open().project.muted);
+        std::fs::remove_file(&fixture.video.0).unwrap();
+        let doc = open();
+        assert!(!doc.recording && !doc.opened_project);
+        assert!(doc.source.telemetry.camera.is_none());
+    }
+
+    #[test]
     fn recording_sidecars_must_belong_to_the_movie_being_edited() {
         let fixture = Fixture::recorded_camera();
         let project = fixture.video.0.with_extension("project.json");

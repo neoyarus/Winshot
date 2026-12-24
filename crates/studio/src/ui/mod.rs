@@ -191,6 +191,7 @@ pub struct Studio {
     last_export: Option<(PathBuf, FileStamp, Project, Settings)>,
     status: Option<Status>,
     save_at: Option<Instant>,
+    _fonts: crate::text::CacheLease,
 }
 
 fn to_color_image(image: &Image) -> egui::ColorImage {
@@ -309,6 +310,7 @@ impl Studio {
             last_export: None,
             status: None,
             save_at: None,
+            _fonts: crate::text::CacheLease::new(),
         }
     }
 
@@ -908,7 +910,7 @@ impl Studio {
 
     /// The Windows host supplies a recording folder or asks where to save.
     /// Standalone uses of the widget retain the original Rust fallback.
-    fn default_destination(&self) -> Option<PathBuf> {
+    fn default_destination(&self) -> Option<(PathBuf, Publication)> {
         let (folder, name) = if self.save_hint.is_some() {
             let folder = self
                 .recording_folder
@@ -935,20 +937,44 @@ impl Studio {
                     format!("{name} {n}.{extension}")
                 })
             })
-            .find(|path| !path.exists())
+            .find_map(|path| match FileStamp::read(&path) {
+                Ok(None) => Some((path, Publication::New)),
+                Ok(Some(stamp))
+                    if self
+                        .last_export
+                        .as_ref()
+                        .is_some_and(|(saved, expected, ..)| {
+                            path.as_os_str().eq_ignore_ascii_case(saved.as_os_str())
+                                && stamp == *expected
+                        }) =>
+                {
+                    Some((path, Publication::SaveAs(Some(stamp))))
+                }
+                Err(_) if !path.exists() => {
+                    // Let the export report an inaccessible destination.
+                    Some((path, Publication::New))
+                }
+                _ => None,
+            })
     }
 
     fn save(&mut self, ctx: &egui::Context) {
-        match self.current_export() {
-            Some(path) => {
-                self.say(saved_to(&path));
-                self.exported = Some(path);
-                self.export_panel = false;
+        if self.export.is_some() || self.dialog.is_some() {
+            return;
+        }
+        if self.save_hint.is_none()
+            && let Some(path) = self.current_export()
+        {
+            self.say(saved_to(&path));
+            self.exported = Some(path);
+            self.export_panel = false;
+            return;
+        }
+        match self.default_destination() {
+            Some((path, publication)) => {
+                self.start_export(ctx, path, None, publication);
             }
-            None => match self.default_destination() {
-                Some(path) => self.start_export(ctx, path, None, Publication::New),
-                None => self.open_dialog(Dialog::Export),
-            },
+            None => self.open_dialog(Dialog::Export),
         }
     }
 
@@ -1377,7 +1403,7 @@ impl Studio {
                                 .show(ui)
                                 .clicked()
                             {
-                                self.deliver(ui.ctx(), StudioAction::Upload);
+                                self.request_upload();
                             }
                             if let Some(path) = &current
                                 && Pill::new("Show in Finder")

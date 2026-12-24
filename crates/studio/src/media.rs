@@ -55,6 +55,36 @@ pub fn ffmpeg() -> Command {
     command
 }
 
+pub(crate) fn probe(path: &Path) -> Result<serde_json::Value> {
+    let output = command("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-of",
+            "json",
+            "-show_streams",
+            "-show_format",
+            "-i",
+        ])
+        .arg(file_arg(path))
+        .stdout(Stdio::piped())
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow!(
+                "FFmpeg was not found. Install FFmpeg and make sure ffprobe is on the PATH."
+            ),
+            _ => anyhow!("Could not start ffprobe: {e}"),
+        })?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "This file is not a video FFmpeg can read. {}",
+            message.trim().lines().last().unwrap_or("")
+        );
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
 /// A file as an FFmpeg argument. The protocol keeps a name like `concat:` from meaning anything.
 pub fn file_arg(path: &Path) -> OsString {
     let mut arg = OsString::from("file:");
@@ -344,33 +374,7 @@ impl Media {
         let bytes = std::fs::metadata(path)
             .with_context(|| format!("Could not open {}", path.display()))?
             .len();
-        let mut probe = command("ffprobe");
-        probe
-            .args([
-                "-v",
-                "error",
-                "-of",
-                "json",
-                "-show_streams",
-                "-show_format",
-                "-i",
-            ])
-            .arg(file_arg(path))
-            .stdout(Stdio::piped());
-        let output = probe.output().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => anyhow!(
-                "FFmpeg was not found. Install FFmpeg and make sure ffprobe is on the PATH."
-            ),
-            _ => anyhow!("Could not start ffprobe: {e}"),
-        })?;
-        if !output.status.success() {
-            let message = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "This file is not a video FFmpeg can read. {}",
-                message.trim().lines().last().unwrap_or("")
-            );
-        }
-        Self::from_probe(path, bytes, &serde_json::from_slice(&output.stdout)?)
+        Self::from_probe(path, bytes, &probe(path)?)
     }
 
     fn from_probe(path: &Path, bytes: u64, json: &serde_json::Value) -> Result<Self> {

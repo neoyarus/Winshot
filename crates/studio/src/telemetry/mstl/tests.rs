@@ -273,6 +273,17 @@ fn only_the_manifest_video_imports_the_camera_and_cursor() {
     .unwrap();
     let result = load(&movie);
     assert_eq!(result.clicks.len(), 1);
+    let mix = root.join(format!("Screen 1.2_mixed_{}.mp4", uuid::Uuid::new_v4()));
+    fs::write(&mix, []).unwrap();
+    assert_eq!(load(&mix), result);
+    let link = mix.with_extension("mix.json");
+    fs::write(&link, r#"{"source":"Screen 1.2.mp4"}"#).unwrap();
+    assert_eq!(load(&mix), result);
+    fs::write(&link, r#"{"source":"Different.mp4"}"#).unwrap();
+    assert_eq!(load(&mix), Telemetry::default());
+    let fake = root.join("Screen 1.2_mixed_unrelated.mp4");
+    fs::write(&fake, []).unwrap();
+    assert_eq!(load(&fake), Telemetry::default());
     let camera = result.camera.unwrap();
     assert_eq!(camera.path, lens);
     assert_eq!(camera.frame, Some(Rect::new(0.6875, 0.125, 0.125, 0.25)));

@@ -5,38 +5,60 @@ use crate::raster::{Image, over, premultiplied, scaled, store};
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight,
 };
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, Weak};
 
 struct Engine {
     fonts: FontSystem,
     glyphs: SwashCache,
 }
 
-/// Loading the system's fonts takes a moment, so everything shares one set.
-static ENGINE: LazyLock<Mutex<Engine>> = LazyLock::new(|| {
-    Mutex::new(Engine {
+type EngineSlot = Mutex<Option<Engine>>;
+static ENGINE: Mutex<Weak<EngineSlot>> = Mutex::new(Weak::new());
+
+/// Keep the shared fonts and glyphs alive while Studio or a renderer needs them.
+pub(crate) struct CacheLease {
+    _engine: Arc<EngineSlot>,
+}
+
+impl CacheLease {
+    pub(crate) fn new() -> Self {
+        Self {
+            _engine: engine(&ENGINE),
+        }
+    }
+}
+
+fn engine(shared: &Mutex<Weak<EngineSlot>>) -> Arc<EngineSlot> {
+    let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+    shared.upgrade().unwrap_or_else(|| {
+        let open = Arc::new(Mutex::new(None));
+        *shared = Arc::downgrade(&open);
+        open
+    })
+}
+
+fn with_engine<T>(use_engine: impl FnOnce(&mut Engine) -> T) -> T {
+    let engine = engine(&ENGINE);
+    let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+    use_engine(engine.get_or_insert_with(|| Engine {
         fonts: FontSystem::new(),
         glyphs: SwashCache::new(),
-    })
-});
-
-fn engine() -> MutexGuard<'static, Engine> {
-    ENGINE.lock().unwrap_or_else(|e| e.into_inner())
+    }))
 }
 
 pub const SYSTEM_FONT: &str = "System";
 
 /// The installed font families, sorted, with the system font first.
 pub fn families() -> Vec<String> {
-    let engine = engine();
-    let mut names: Vec<String> = engine
-        .fonts
-        .db()
-        .faces()
-        .filter_map(|face| face.families.first().map(|f| f.0.clone()))
-        .filter(|name| !name.starts_with('@'))
-        .collect();
-    drop(engine);
+    let mut names: Vec<String> = with_engine(|engine| {
+        engine
+            .fonts
+            .db()
+            .faces()
+            .filter_map(|face| face.families.first().map(|f| f.0.clone()))
+            .filter(|name| !name.starts_with('@'))
+            .collect()
+    });
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup();
     names.insert(0, SYSTEM_FONT.into());
@@ -238,7 +260,10 @@ pub struct Label<'a> {
 }
 
 pub fn label(spec: &Label) -> Image {
-    let mut engine = engine();
+    with_engine(|engine| render_label(engine, spec))
+}
+
+fn render_label(engine: &mut Engine, spec: &Label) -> Image {
     let font = Font {
         family: SYSTEM_FONT,
         weight: 600,
@@ -246,7 +271,7 @@ pub fn label(spec: &Label) -> Image {
         size: spec.size,
     };
     let wide = lay_out(
-        &mut engine,
+        engine,
         spec.text,
         &font,
         spec.max_width,
@@ -254,7 +279,7 @@ pub fn label(spec: &Label) -> Image {
     );
     // Centres the lines of a wrapped label within the widest one.
     let laid = lay_out(
-        &mut engine,
+        engine,
         spec.text,
         &font,
         wide.width as f64 + 1.0,
@@ -275,15 +300,7 @@ pub fn label(spec: &Label) -> Image {
         );
     }
     let (x, y) = (spec.padding.0 as f32, spec.padding.1 as f32);
-    draw(
-        &mut engine,
-        &laid,
-        &mut image,
-        x,
-        y,
-        spec.color,
-        spec.outline,
-    );
+    draw(engine, &laid, &mut image, x, y, spec.color, spec.outline);
     image
 }
 
@@ -306,31 +323,48 @@ pub fn text_box(spec: &TextBox) -> Image {
     if let Some((color, radius)) = spec.background {
         image.fill_round(area, radius, premultiplied(color, 1.0));
     }
-    let mut engine = engine();
     let pad = spec.font.size * 0.18;
-    let laid = lay_out(
-        &mut engine,
-        spec.text,
-        &spec.font,
-        area.w - 2.0 * pad,
-        spec.align,
-    );
-    let y = (spec.height as f32 - laid.height) / 2.0;
-    draw(
-        &mut engine,
-        &laid,
-        &mut image,
-        pad as f32,
-        y,
-        spec.color,
-        spec.outline,
-    );
+    with_engine(|engine| {
+        let laid = lay_out(
+            engine,
+            spec.text,
+            &spec.font,
+            area.w - 2.0 * pad,
+            spec.align,
+        );
+        let y = (spec.height as f32 - laid.height) / 2.0;
+        draw(
+            engine,
+            &laid,
+            &mut image,
+            pad as f32,
+            y,
+            spec.color,
+            spec.outline,
+        );
+    });
     image
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cache_is_released_after_the_last_lease() {
+        let shared = Mutex::new(Weak::new());
+        let editor = engine(&shared);
+        let export = engine(&shared);
+        assert!(Arc::ptr_eq(&editor, &export));
+        drop(editor);
+        let old = Arc::downgrade(&export);
+        assert!(old.upgrade().is_some());
+        drop(export);
+        assert!(old.upgrade().is_none());
+        let reopened = engine(&shared);
+        assert!(!old.ptr_eq(&Arc::downgrade(&reopened)));
+        assert!(reopened.lock().unwrap().is_none());
+    }
 
     fn ink(image: &Image) -> usize {
         image.px.chunks(4).filter(|p| p[3] > 0).count()

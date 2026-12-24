@@ -4,6 +4,7 @@ use super::*;
 /// Explorer integration and consumes each action once, on its window thread.
 pub enum StudioAction {
     Copy(StudioFile),
+    RequestUpload,
     Upload(StudioFile),
     Reveal(PathBuf),
     Share(PathBuf),
@@ -69,6 +70,21 @@ impl Studio {
 
     pub fn copied(&mut self) {
         self.say(tr("Copied to clipboard!"));
+    }
+
+    pub(super) fn request_upload(&mut self) {
+        if !self.is_busy() && self.action.is_none() {
+            self.export_panel = false;
+            self.action = Some(StudioAction::RequestUpload);
+        }
+    }
+
+    /// The host checks the selected upload provider before Studio renders a file.
+    pub fn prepare_upload(&mut self, ctx: &egui::Context, ready: Result<(), String>) {
+        match ready {
+            Ok(()) => self.deliver(ctx, StudioAction::Upload),
+            Err(message) => self.complain(message),
+        }
     }
 
     pub(super) fn current_export(&self) -> Option<PathBuf> {

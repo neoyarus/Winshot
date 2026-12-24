@@ -5,8 +5,8 @@ use super::icons::{self, Icon, hatch};
 use super::style::*;
 use crate::document::{Document, Edge, Selection};
 use egui::{
-    Align2, Color32, CursorIcon, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui,
-    Vec2, pos2, vec2,
+    Align2, Color32, CursorIcon, Event, MouseWheelUnit, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
 };
 use winshot_resources::tr;
 
@@ -361,10 +361,43 @@ impl Timeline {
             );
         }
         if response.hovered() {
-            let (wheel, pinch) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
-            if pinch != 1.0 {
+            // Interpret the wheel before egui turns Alt into vertical scrolling.
+            let (wheel, factor) = ui.input(|input| {
+                let mut scroll = Vec2::ZERO;
+                let mut zoom = 1.0;
+                for event in &input.events {
+                    match event {
+                        Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                        } => {
+                            let points = *delta
+                                * match unit {
+                                    MouseWheelUnit::Point => 1.0,
+                                    MouseWheelUnit::Line => 40.0,
+                                    MouseWheelUnit::Page => lanes.height(),
+                                };
+                            if modifiers.alt || modifiers.ctrl || modifiers.command {
+                                zoom *= 1.1_f32.powf((points.x + points.y) / 40.0);
+                            } else if modifiers.shift {
+                                scroll.x += points.x + points.y;
+                            } else {
+                                scroll += points;
+                            }
+                        }
+                        Event::Zoom(factor) => zoom *= factor,
+                        _ => {}
+                    }
+                }
+                (
+                    scroll,
+                    zoom * input.multi_touch().map_or(1.0, |touch| touch.zoom_delta),
+                )
+            });
+            if factor != 1.0 {
                 let anchor = response.hover_pos().map_or(lanes.center().x, |p| p.x);
-                self.zoom_around(pinch, anchor, &view, fit);
+                self.zoom_around(factor, anchor, &view, fit);
             }
             self.scroll -= wheel;
         }

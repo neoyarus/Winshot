@@ -21,5 +21,5 @@ mod timing;
 mod ui;
 
 pub use media::FileStamp;
-pub use telemetry::Telemetry;
+pub use telemetry::{Telemetry, is_recording_take};
 pub use ui::{PreparedVideo, Studio, StudioAction, StudioFile, WindowCommand};

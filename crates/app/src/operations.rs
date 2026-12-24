@@ -14,7 +14,6 @@ use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use image::RgbaImage;
 use std::{
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -25,7 +24,7 @@ use update_prompt::UpdatePrompt;
 use winshot_resources::tr;
 use winshot_storage::{Export, encode_image, format_filename};
 use winshot_update::{self as updates, Channel, CheckOrigin, Release, Updater};
-use winshot_upload::{CancelToken, Provider, Upload, UploadSettings};
+use winshot_upload::{CancelToken, Provider, Upload, UploadSettings, Uploader};
 
 /// The updater returns a delay of at least one minute. Compute the deadline
 /// once. Asking for another delay on every tick would defer checks forever.
@@ -237,6 +236,15 @@ fn upload_question(provider: Provider) -> String {
     })
 }
 
+fn check_studio_upload(uploader: &Uploader, settings: &UploadSettings) -> Result<(), String> {
+    let unavailable = match settings.provider {
+        Provider::Imgbb => return Err(tr("Video upload requires Google Drive or S3")),
+        Provider::GoogleDrive => "Sign in to Google Drive in Settings",
+        Provider::S3 => "Configure S3 in Settings",
+    };
+    uploader.check_ready(settings).map_err(|_| tr(unavailable))
+}
+
 impl Host {
     pub(crate) fn schedule_updates(&mut self) {
         if !self.update_busy
@@ -257,19 +265,29 @@ impl Host {
     ) -> Result<bool> {
         ensure!(!self.isolated, "Uploads are disabled in isolated mode");
         ensure!(!self.is_quitting(), "Winshot is closing");
-        let uploader = self.uploader.clone();
         let settings = self.upload_settings();
         ensure!(
             self.prefs.text("uploadProvider", "imgbb") == settings.provider.id(),
             "Select a valid upload destination in Settings."
         );
-        uploader.check_ready(&settings)?;
+        self.uploader.check_ready(&settings)?;
         if confirm
             && self.prefs.flag("uploadConfirmEnabled", false)
             && !platform::confirm_upload(self.current_hwnd, &upload_question(settings.provider))
         {
             return Ok(false);
         }
+        self.start_upload(settings, make, lease);
+        Ok(true)
+    }
+
+    fn start_upload(
+        &mut self,
+        settings: UploadSettings,
+        make: impl FnOnce() -> Result<Upload> + Send + 'static,
+        lease: impl Send + 'static,
+    ) {
+        let uploader = self.uploader.clone();
         upload_toast::start(self, move |cancel, progress| {
             // Studio may have rendered the file just for this upload.
             // Retain it through retries and remove it on every exit path.
@@ -277,7 +295,6 @@ impl Host {
             let file = make()?;
             Ok(uploader.upload(&settings, file, cancel, progress)?)
         });
-        Ok(true)
     }
     pub fn try_upload_image(&mut self, image: &RgbaImage, confirm: bool) -> Result<bool> {
         let image = image.clone();
@@ -300,19 +317,22 @@ impl Host {
             confirm,
         )
     }
-    pub fn upload_media_with_lease(
+    pub fn check_studio_upload(&self, settings: &UploadSettings) -> Result<(), String> {
+        check_studio_upload(&self.uploader, settings)
+    }
+
+    pub fn upload_studio_file(
         &mut self,
-        path: PathBuf,
-        lease: impl Send + 'static,
-    ) -> Result<bool> {
-        ensure!(
-            self.upload_settings().provider.supports_video()
-                || path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gif")),
-            "Choose Google Drive or S3 in Settings to upload a video."
-        );
-        self.upload(move || Ok(Upload::file(path)), lease, false)
+        settings: UploadSettings,
+        file: winshot_studio::StudioFile,
+    ) -> Result<()> {
+        ensure!(!self.isolated, "Uploads are disabled in isolated mode");
+        ensure!(!self.is_quitting(), "Winshot is closing");
+        self.check_studio_upload(&settings)
+            .map_err(anyhow::Error::msg)?;
+        let path = file.path().to_owned();
+        self.start_upload(settings, move || Ok(Upload::file(path)), file);
+        Ok(())
     }
     pub fn drive_sign_in(&mut self) {
         if self.isolated || self.is_quitting() {
@@ -516,6 +536,38 @@ mod tests {
         assert!(timer.due(&prefs, now + Duration::from_secs(60)));
         prefs.set("rustUpdateCheckTime", 1);
         assert!(!Schedule::default().due(&prefs, now));
+    }
+
+    #[test]
+    fn studio_upload_requires_a_ready_drive_or_s3_account() {
+        use std::sync::Arc;
+        use winshot_upload::{Credential, MemorySecretStore};
+
+        let uploader = Uploader::new(Arc::new(MemorySecretStore::default()));
+        let mut settings = UploadSettings::default();
+        assert_eq!(
+            check_studio_upload(&uploader, &settings),
+            Err(tr("Video upload requires Google Drive or S3"))
+        );
+        settings.provider = Provider::GoogleDrive;
+        assert_eq!(
+            check_studio_upload(&uploader, &settings),
+            Err(tr("Sign in to Google Drive in Settings"))
+        );
+        settings.provider = Provider::S3;
+        assert_eq!(
+            check_studio_upload(&uploader, &settings),
+            Err(tr("Configure S3 in Settings"))
+        );
+        settings.s3_endpoint = "https://example.invalid".into();
+        settings.s3_bucket = "demo".into();
+        uploader
+            .set_credential(Credential::S3AccessKeyId, "id")
+            .unwrap();
+        uploader
+            .set_credential(Credential::S3SecretAccessKey, "secret")
+            .unwrap();
+        assert!(check_studio_upload(&uploader, &settings).is_ok());
     }
 
     #[test]
