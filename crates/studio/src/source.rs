@@ -2,7 +2,7 @@
 
 use crate::media::{Frames, Media};
 use crate::model::{BackgroundKind, Project};
-use crate::raster::Image;
+use crate::raster::{Channels, Image};
 use crate::render::{Cache, Options, Scene};
 use crate::scene::even;
 use crate::telemetry::{Telemetry, session_directory, valid_file_name};
@@ -47,6 +47,10 @@ pub struct Renderer {
     camera: Option<(PathBuf, Option<Frames>)>,
     options: Options,
     quality: Quality,
+    #[cfg(windows)]
+    gpu: Option<crate::gpu::Gpu>,
+    #[cfg(windows)]
+    tried_gpu: bool,
     _fonts: crate::text::CacheLease,
 }
 
@@ -115,6 +119,10 @@ impl Renderer {
             camera: None,
             options,
             quality,
+            #[cfg(windows)]
+            gpu: None,
+            #[cfg(windows)]
+            tried_gpu: false,
             _fonts: crate::text::CacheLease::new(),
         }
     }
@@ -152,15 +160,132 @@ impl Renderer {
         self.frames.prepare(time);
     }
 
+    pub fn seek(&mut self, time: f64) {
+        self.frames.seek(time);
+        if let Some((_, Some(camera))) = &mut self.camera {
+            camera.seek((time - self.project.camera_offset).max(0.0));
+        }
+    }
+
     /// Draws the finished picture for a moment of the recording.
     pub fn render(&mut self, time: f64) -> Result<Image> {
+        let frame = self.decode(time)?;
+        let target = (0, Channels::Rgba);
+        let submitted = self.submit(&frame, target);
+        let px = self.finish(frame, target, submitted);
+        Ok(Image {
+            w: self.scene.layout.width as usize,
+            h: self.scene.layout.height as usize,
+            px,
+        })
+    }
+
+    /// Keep work for two frames in flight while preserving the decoder and encoder order.
+    pub fn render_sequence(
+        &mut self,
+        times: impl Iterator<Item = f64>,
+        channels: Channels,
+    ) -> impl Iterator<Item = Result<Vec<u8>>> {
+        let mut times = times;
+        let mut pending = None;
+        let mut slot = 0;
+        std::iter::from_fn(move || {
+            let work = pending
+                .take()
+                .or_else(|| times.next().map(|time| self.queue(time, (slot, channels))))?;
+            Some(work.map(|(frame, submitted)| {
+                let previous = slot;
+                if submitted {
+                    slot = 1 - slot;
+                    pending = times.next().map(|time| self.queue(time, (slot, channels)));
+                }
+                self.finish(frame, (previous, channels), submitted)
+            }))
+        })
+    }
+
+    fn queue(&mut self, time: f64, target: (usize, Channels)) -> Result<(Frame, bool)> {
+        self.decode(time).map(|frame| {
+            let submitted = self.submit(&frame, target);
+            (frame, submitted)
+        })
+    }
+
+    fn decode(&mut self, time: f64) -> Result<Frame> {
         // The end of the recording is after its last frame.
         let time = time.clamp(0.0, (self.source.media.duration - 1e-4).max(0.0));
+        #[cfg(windows)]
+        self.prepare_gpu(time);
         let content = self.frames.at(time)?;
         let webcam = self.webcam(time);
-        Ok(self
-            .scene
-            .render(&mut self.cache, &content, webcam.as_deref(), time))
+        Ok(Frame {
+            content,
+            webcam,
+            time,
+        })
+    }
+
+    #[cfg(windows)]
+    fn prepare_gpu(&mut self, time: f64) {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        if self.tried_gpu {
+            return;
+        }
+        self.tried_gpu = true;
+        if std::env::var_os("WINSHOT_SOFTWARE").is_some() {
+            return;
+        }
+        self.frames.prepare(time);
+        self.gpu = crate::gpu::Gpu::new(D3D_DRIVER_TYPE_HARDWARE).ok();
+    }
+
+    fn submit(&mut self, frame: &Frame, target: (usize, Channels)) -> bool {
+        #[cfg(windows)]
+        {
+            if let Some(gpu) = &mut self.gpu {
+                if gpu
+                    .submit(
+                        &self.scene,
+                        &mut self.cache,
+                        &frame.content,
+                        frame.webcam.as_deref(),
+                        frame.time,
+                        target,
+                    )
+                    .is_ok()
+                {
+                    return true;
+                }
+                self.gpu = None;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (frame, target);
+        false
+    }
+
+    fn finish(
+        &mut self,
+        frame: Frame,
+        (slot, channels): (usize, Channels),
+        submitted: bool,
+    ) -> Vec<u8> {
+        #[cfg(windows)]
+        if submitted && let Some(gpu) = &self.gpu {
+            let stride = self.scene.layout.width as usize * channels.width();
+            if let Ok(bytes) = gpu.read_bytes(slot, stride) {
+                return bytes;
+            }
+            self.gpu = None;
+        }
+        #[cfg(not(windows))]
+        let _ = (slot, submitted);
+        channels.bytes(self.scene.render(
+            &mut self.cache,
+            &frame.content,
+            frame.webcam.as_deref(),
+            frame.time,
+        ))
     }
 
     fn webcam(&mut self, time: f64) -> Option<Arc<Image>> {
@@ -196,4 +321,65 @@ impl Renderer {
         // A camera that cannot be read is left out rather than failing the whole video.
         frames.as_mut().filter(|_| time >= 0.0)?.at(time).ok()
     }
+}
+
+struct Frame {
+    content: Arc<Image>,
+    webcam: Option<Arc<Image>>,
+    time: f64,
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn losing_readback_replays_the_submitted_frames_on_cpu() {
+    use crate::media::testing;
+    use crate::model::{Censor, CensorStyle, Look, Rect};
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+
+    let gpu = match crate::gpu::Gpu::new(D3D_DRIVER_TYPE_WARP) {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            eprintln!("Skipping simulated readback loss: WARP is unavailable ({error:#})");
+            return;
+        }
+    };
+    let file = testing::video(1);
+    let media = Media::open(&file.0).unwrap();
+    let mut project = Project::new(media.duration, Look::default());
+    project.censors.push(Censor {
+        start_time: 0.1,
+        end_time: 0.5,
+        rect: Rect::UNIT,
+        style: CensorStyle::Solid,
+        ..Default::default()
+    });
+    let source = Arc::new(Source {
+        media,
+        telemetry: Telemetry::default(),
+        directory: PathBuf::new(),
+    });
+    let mut renderer = Renderer::new(
+        source,
+        Arc::new(project),
+        Options::export(1.0),
+        Quality::Export,
+    );
+    renderer.tried_gpu = true;
+    renderer.gpu = Some(gpu);
+    let (first, submitted) = renderer.queue(0.1, (0, Channels::Rgb)).unwrap();
+    assert!(submitted);
+    let (second, submitted) = renderer.queue(0.2, (0, Channels::Rgb)).unwrap();
+    assert!(submitted);
+    // An unavailable staging slot exercises the same readback failure path as a device reset.
+    let first = renderer.finish(first, (1, Channels::Rgb), true);
+    assert!(renderer.gpu.is_none());
+    let second = renderer.finish(second, (0, Channels::Rgb), true);
+    for image in [first, second] {
+        assert_eq!(
+            image.len(),
+            renderer.scene.layout.width as usize * renderer.scene.layout.height as usize * 3
+        );
+        assert!(image.iter().all(|&v| v == 0));
+    }
+    assert!(testing::number(&renderer.render(0.5).unwrap()) > 0);
 }

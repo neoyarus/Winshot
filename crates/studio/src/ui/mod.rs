@@ -600,6 +600,9 @@ impl Studio {
         if let Some(player) = &self.player {
             if let Some(image) = player.take_picture() {
                 match &mut self.picture {
+                    Some(texture) if texture.size() == image.size => {
+                        texture.set_partial([0, 0], image, Default::default())
+                    }
                     Some(texture) => texture.set(image, Default::default()),
                     None => {
                         self.picture =

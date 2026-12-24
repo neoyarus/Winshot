@@ -7,6 +7,8 @@ mod audio;
 mod captions;
 mod document;
 mod export;
+#[cfg(windows)]
+mod gpu;
 mod gradients;
 mod media;
 mod model;

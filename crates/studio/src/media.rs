@@ -738,6 +738,20 @@ impl Frames {
         }
     }
 
+    /// A scrub far ahead should seek in the file instead of reading every intervening frame.
+    pub fn seek(&mut self, time: f64) {
+        let index = self.media.rate.frame(time);
+        let nearby = self.media.rate.fps() * 0.4;
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|stream| (index - stream.next) as f64 > nearby)
+            && self.cached(index).is_none()
+        {
+            self.stream = None;
+        }
+    }
+
     /// The frame shown at `time`. Past the end, the last frame stays.
     pub fn at(&mut self, time: f64) -> Result<Arc<Image>> {
         let wanted = self.media.rate.frame(time);
