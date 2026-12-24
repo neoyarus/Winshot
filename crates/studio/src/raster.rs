@@ -16,32 +16,6 @@ pub struct Image {
 
 pub type Pixel = [f32; 4];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Channels {
-    Rgba,
-    Rgb,
-}
-
-impl Channels {
-    pub fn width(self) -> usize {
-        match self {
-            Self::Rgba => 4,
-            Self::Rgb => 3,
-        }
-    }
-
-    pub fn bytes(self, mut image: Image) -> Vec<u8> {
-        if self == Self::Rgb {
-            let count = image.w * image.h;
-            for i in 1..count {
-                image.px.copy_within(4 * i..4 * i + 3, 3 * i);
-            }
-            image.px.truncate(count * self.width());
-        }
-        image.px
-    }
-}
-
 pub fn premultiplied(c: Rgba, opacity: f64) -> Pixel {
     let a = (c.a * opacity).clamp(0.0, 1.0) as f32;
     [
@@ -133,6 +107,15 @@ impl Image {
         image
     }
 
+    /// The colors without the alpha.
+    pub fn to_rgb(&self) -> Vec<u8> {
+        let mut rgb = vec![0; self.w * self.h * 3];
+        for (to, from) in rgb.chunks_exact_mut(3).zip(self.px.chunks_exact(4)) {
+            to.copy_from_slice(&from[..3]);
+        }
+        rgb
+    }
+
     pub fn sample(&self, x: f32, y: f32) -> Pixel {
         bilinear(self.w, self.h, x, y, |i| load(&self.px[i * 4..i * 4 + 4]))
     }
@@ -203,6 +186,14 @@ impl Image {
         Rect::new(0.0, 0.0, self.w as f64, self.h as f64)
     }
 
+    #[cfg(test)]
+    pub fn from_rgb(w: usize, h: usize, rgb: &[u8]) -> Self {
+        assert_eq!(rgb.len(), w * h * 3);
+        let px = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]);
+        let px = px.collect();
+        Self { w, h, px }
+    }
+
     /// For opaque images, since PNG files do not store premultiplied alpha.
     #[cfg(test)]
     pub fn save(&self, path: &std::path::Path) {
@@ -229,22 +220,19 @@ pub fn aspect_fill(w: f64, h: f64, to: Rect) -> Rect {
 }
 
 pub fn round_rect(r: Rect, radius: f64) -> impl Fn(f32, f32) -> f32 + Sync + Copy {
-    let (cx, cy, hw, hh, radius) = round_box(r, radius);
+    let ([cx, cy, hw, hh], radius) = round_box(r, radius);
     move |x, y| {
         let (qx, qy) = ((x - cx).abs() - hw + radius, (y - cy).abs() - hh + radius);
-        if qx > 0.0 && qy > 0.0 {
-            qx.hypot(qy) - radius
-        } else {
-            qx.max(qy) - radius
-        }
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
     }
 }
 
-pub(crate) fn round_box(r: Rect, radius: f64) -> (f32, f32, f32, f32, f32) {
+/// The centre, half the size and the radius of a rounded rectangle.
+pub fn round_box(r: Rect, radius: f64) -> ([f32; 4], f32) {
     let (hw, hh) = ((r.w / 2.0) as f32, (r.h / 2.0) as f32);
     let (cx, cy) = (r.x as f32 + hw, r.y as f32 + hh);
     let radius = (radius as f32).clamp(0.0, hw.min(hh).max(0.0));
-    (cx, cy, hw, hh, radius)
+    ([cx, cy, hw, hh], radius)
 }
 
 /// The signed distance to a closed polygon.
@@ -316,11 +304,12 @@ impl Blurred {
     }
 }
 
-/// Three box blurs that together approximate a Gaussian.
+/// How much smaller the copy is.
 pub(crate) fn blur_factor(sigma: f64) -> usize {
     ((sigma / 2.0) as usize).clamp(1, 8)
 }
 
+/// Three box blurs that together approximate a Gaussian.
 pub(crate) fn box_radii(sigma: f64) -> [usize; 3] {
     let ideal = (4.0 * sigma * sigma + 1.0).sqrt();
     let mut low = ideal.floor() as i64;

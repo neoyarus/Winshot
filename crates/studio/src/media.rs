@@ -497,23 +497,12 @@ impl Media {
     }
     fn read(&self, time: f64, key_frames: bool) -> Command {
         let mut command = ffmpeg();
+        // Every thread can hold on to a full-size frame.
         if key_frames {
-            command.args([
-                "-threads",
-                "2",
-                "-filter_threads",
-                "1",
-                "-skip_frame",
-                "nokey",
-                "-noaccurate_seek",
-            ]);
+            command.args(["-threads", "2", "-filter_threads", "1"]);
+            command.args(["-skip_frame", "nokey", "-noaccurate_seek"]);
         } else {
-            // Every decoder frame thread can retain a full-size source frame.
-            let threads = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(4)
-                .to_string();
-            command.args(["-threads", &threads, "-filter_threads", &threads]);
+            command.args(["-threads", "4", "-filter_threads", "4"]);
         }
         if time > 0.0 {
             command.args(["-ss", &format!("{time:.6}")]);
@@ -546,15 +535,8 @@ impl Media {
                     sink: &dyn Fn(usize, Image)|
          -> Result<()> {
             command
-                .args([
-                    "-frames:v",
-                    &limit.to_string(),
-                    "-threads",
-                    "1",
-                    "-f",
-                    "rawvideo",
-                    "pipe:1",
-                ])
+                .args(["-frames:v", &limit.to_string()])
+                .args(["-threads", "1", "-f", "rawvideo", "pipe:1"])
                 .stdout(Stdio::piped());
             let mut process = Process::spawn(command)?;
             let mut pipe = process.child.stdout.take().context("no output pipe")?;
@@ -795,18 +777,11 @@ impl Frames {
         }
     }
 
-    /// A scrub far ahead should seek in the file instead of reading every intervening frame.
+    /// After a jump ahead, starting over is quicker than reading more than a few frames.
     pub fn seek(&mut self, time: f64) {
-        let index = self.media.rate.frame(time);
-        let nearby = self.media.rate.fps() * 0.4;
-        if self
-            .stream
-            .as_ref()
-            .is_some_and(|stream| (index - stream.next) as f64 > nearby)
-            && self.cached(index).is_none()
-        {
-            self.stream = None;
-        }
+        let (index, rate) = (self.media.rate.frame(time), self.media.rate.fps());
+        self.stream
+            .take_if(|stream| (index - stream.next) as f64 > rate * 0.4);
     }
 
     /// The frame shown at `time`. Past the end, the last frame stays.

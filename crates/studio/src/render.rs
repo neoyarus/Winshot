@@ -401,28 +401,22 @@ impl Scene {
     ) -> Image {
         let art = self.artwork(cache);
         let content = self.censored(content, time);
-        let camera = self.camera(time);
-        let mut out = self.compose(&art, &content, camera, time);
-        self.overlays(cache, webcam, camera, time, &mut |overlay| {
+        let mut out = self.compose(&art, &content, time);
+        for overlay in self.overlays(cache, webcam, time) {
             overlay.paint(&mut out);
-            Ok::<_, std::convert::Infallible>(())
-        })
-        .unwrap();
+        }
         out
     }
 
-    pub(crate) fn camera(&self, time: f64) -> Camera {
-        self.camera.state(time)
-    }
-
-    pub(crate) fn overlays<E>(
-        &self,
+    /// Everything drawn over the recording, from the bottom up.
+    pub(crate) fn overlays<'a>(
+        &'a self,
         cache: &mut Cache,
-        webcam: Option<&Image>,
-        camera: Camera,
+        webcam: Option<&'a Image>,
         time: f64,
-        draw: &mut impl FnMut(Overlay<'_>) -> Result<(), E>,
-    ) -> Result<(), E> {
+    ) -> Vec<Overlay<'a>> {
+        let mut out = vec![];
+        let camera = self.camera.state(time);
         let zoom = camera.transform(&self.layout);
         for text in &self.texts {
             let opacity = fade_opacity(
@@ -434,24 +428,22 @@ impl Scene {
             );
             if opacity > 0.001 {
                 let image = self.text_image(cache, text);
-                draw(Overlay::Image {
+                out.push(Overlay::Image {
                     from: image.bounds(),
                     picture: Picture::Cached(image),
                     to: zoom.rect(self.layout.canvas_rect(text.rect)),
                     opacity,
                     mirror: false,
                     radius: 0.0,
-                })?;
+                });
             }
         }
         if let Some(pointer) = &self.pointer {
-            self.draw_click(pointer, camera, time, draw)?;
-            if let Some(cursor) = self.cursor(pointer, camera, time) {
-                draw(Overlay::Cursor(cursor))?;
-            }
+            self.draw_click(&mut out, pointer, camera, time);
+            out.extend(self.cursor(pointer, camera, time).map(Overlay::Cursor));
         }
         if let Some(webcam) = webcam.filter(|_| self.webcam.show && time >= self.camera_offset) {
-            self.draw_webcam(webcam, camera.zoom, time - self.camera_offset, draw)?;
+            self.draw_webcam(&mut out, webcam, camera.zoom, time - self.camera_offset);
         }
         let mut taken = 0.0;
         if let Some(caption) = self
@@ -466,13 +458,13 @@ impl Scene {
             if self.caption_style.position == self.keystroke_style.position {
                 taken = image.h as f64 + self.layout.short_side() * 0.015;
             }
-            draw(self.label(image, self.caption_style.position, opacity, 0.0))?;
+            out.push(self.label(image, self.caption_style.position, opacity, 0.0));
         }
         if let Some((label, opacity)) = active_label(time, &self.keystrokes) {
             let image = self.label_image(cache, &label.text, false);
-            draw(self.label(image, self.keystroke_style.position, opacity, taken))?;
+            out.push(self.label(image, self.keystroke_style.position, opacity, taken));
         }
-        Ok(())
+        out
     }
 
     /// The background with the recording's shadow on it.
@@ -641,11 +633,10 @@ impl Scene {
     }
 
     /// The transforms to average for a frame, one unless the camera moves fast enough to blur.
-    fn blur_transforms(&self, camera: Camera, time: f64) -> Vec<Transform> {
-        let now = camera.transform(&self.layout);
+    fn blur_transforms(&self, time: f64) -> Vec<Transform> {
         let shutter = SHUTTER * self.camera_blur;
         let at = |t: f64| self.camera.state(t).transform(&self.layout);
-        let before = at(time - shutter);
+        let (now, before) = (at(time), at(time - shutter));
         let moved = |x: f64, y: f64| {
             let (a, b) = (now.point(Point::new(x, y)), before.point(Point::new(x, y)));
             (a.x - b.x).hypot(a.y - b.y)
@@ -660,9 +651,9 @@ impl Scene {
             .collect()
     }
 
-    pub(crate) fn composition(&self, [w, h]: [usize; 2], camera: Camera, time: f64) -> Composition {
+    pub(crate) fn composition(&self, [w, h]: [usize; 2], time: f64) -> Composition {
         let l = &self.layout;
-        let transforms = self.blur_transforms(camera, time);
+        let transforms = self.blur_transforms(time);
         let passthrough = l.crop == Rect::UNIT
             && !l.background
             && (w, h) == (l.width as usize, l.height as usize)
@@ -697,7 +688,7 @@ impl Scene {
         }
     }
 
-    fn compose(&self, art: &Image, content: &Image, camera: Camera, time: f64) -> Image {
+    fn compose(&self, art: &Image, content: &Image, time: f64) -> Image {
         let l = &self.layout;
         let (w, h) = (l.width as usize, l.height as usize);
         let Composition {
@@ -707,7 +698,7 @@ impl Scene {
             line,
             steps,
             passthrough,
-        } = self.composition([content.w, content.h], camera, time);
+        } = self.composition([content.w, content.h], time);
         if passthrough {
             return content.clone();
         }
@@ -826,19 +817,13 @@ impl Scene {
         })
     }
 
-    fn draw_click<E>(
-        &self,
-        pointer: &Pointer,
-        camera: Camera,
-        time: f64,
-        draw: &mut impl FnMut(Overlay<'_>) -> Result<(), E>,
-    ) -> Result<(), E> {
+    fn draw_click(&self, out: &mut Vec<Overlay>, pointer: &Pointer, camera: Camera, time: f64) {
         let style = &pointer.style;
         let Some((click, progress)) = active_click(time, &pointer.clicks) else {
-            return Ok(());
+            return;
         };
         let Some(position) = pointer.position(click.time) else {
-            return Ok(());
+            return;
         };
         let o = self.output_point(position, camera);
         let scale = self.pointer_scale(pointer, camera);
@@ -846,7 +831,7 @@ impl Scene {
         let mut ellipse = |radius: f64, line: Option<f64>, opacity: f64| {
             let reach = radius + line.unwrap_or(0.0);
             let area = grown(Rect::new(o.x, o.y, 0.0, 0.0), reach);
-            draw(Overlay::Ellipse {
+            out.push(Overlay::Ellipse {
                 area,
                 center: o,
                 radius: radius as f32,
@@ -861,45 +846,38 @@ impl Scene {
                 let opacity = (1.0 - progress).powf(1.6) * 0.85;
                 let thickness = diameter * 10.0 / 256.0;
                 let radius = diameter / 2.0 - thickness;
-                ellipse(radius, None, opacity * 0.32)?;
-                ellipse(radius, Some(thickness), opacity * 0.95)?;
+                ellipse(radius, None, opacity * 0.32);
+                ellipse(radius, Some(thickness), opacity * 0.95);
             }
             ClickEffect::Ring => {
                 let diameter = (52.0 - 30.0 * eased) * scale;
                 let thickness = diameter * 16.0 / 256.0;
                 let opacity = (progress * std::f64::consts::PI).sin() * 0.95;
-                ellipse(diameter / 2.0 - thickness, Some(thickness), opacity)?;
+                ellipse(diameter / 2.0 - thickness, Some(thickness), opacity);
             }
             ClickEffect::Spotlight => {
                 let strength =
                     ((progress * 1.3).min(1.0) * std::f64::consts::PI).sin() as f32 * 0.42;
                 let (inner, outer) = ((60.0 * scale) as f32, (114.0 * scale) as f32);
                 if strength > 0.005 {
-                    draw(Overlay::Spotlight {
+                    out.push(Overlay::Spotlight {
                         center: o,
                         inner,
                         outer,
                         strength,
-                    })?;
+                    });
                 }
             }
         }
-        Ok(())
     }
 
-    fn draw_webcam<E>(
-        &self,
-        image: &Image,
-        zoom: f64,
-        time: f64,
-        draw: &mut impl FnMut(Overlay<'_>) -> Result<(), E>,
-    ) -> Result<(), E> {
+    fn draw_webcam<'a>(&self, out: &mut Vec<Overlay<'a>>, image: &'a Image, zoom: f64, time: f64) {
         let style = &self.webcam;
         let r = self
             .layout
             .camera_rect(style, zoom, self.placement.as_ref(), time);
         if r.w <= 1.0 || r.h <= 1.0 {
-            return Ok(());
+            return;
         }
         let short = self.layout.short_side();
         let radius = r.w.min(r.h)
@@ -913,28 +891,28 @@ impl Scene {
             for i in (1..=6).rev() {
                 let grow = spread * i as f64 / 6.0;
                 let shadow = Rect { y: r.y + drop, ..r };
-                draw(Overlay::Round(
+                out.push(Overlay::Round(
                     grown(shadow, grow),
                     radius + grow,
                     premultiplied(Rgba::BLACK, 0.09),
-                ))?;
+                ));
             }
         }
         let rim = (short * 0.002).max(1.0);
-        draw(Overlay::Round(
+        out.push(Overlay::Round(
             grown(r, rim),
             radius + rim,
             premultiplied(Rgba::WHITE, 0.35),
-        ))?;
+        ));
         let from = aspect_fill(image.w as f64, image.h as f64, r);
-        draw(Overlay::Image {
+        out.push(Overlay::Image {
             picture: Picture::Webcam(image),
             from,
             to: r,
             opacity: 1.0,
             mirror: style.mirror,
             radius,
-        })
+        });
     }
 
     fn text_image(&self, cache: &mut Cache, t: &Text) -> Arc<Image> {
@@ -1155,12 +1133,9 @@ mod tests {
                 }
             }
             let mut image = flat(320, 180, [0; 3]);
-            scene(project, telemetry)
-                .draw_webcam(&camera, 1., 0., &mut |overlay| {
-                    overlay.paint(&mut image);
-                    Ok::<_, std::convert::Infallible>(())
-                })
-                .unwrap();
+            let mut overlays = vec![];
+            scene(project, telemetry).draw_webcam(&mut overlays, &camera, 1., 0.);
+            overlays.into_iter().for_each(|o| o.paint(&mut image));
             [at(&image, 140, 90), at(&image, 180, 90)]
         };
         for mirror in [true, false] {
@@ -1271,14 +1246,11 @@ mod tests {
             );
             rgb[2] > 180 && rgb[0] < 60
         };
-        assert!(
-            !blue(&preview.render(0.05).unwrap(), 0),
-            "before the camera starts"
-        );
+        assert!(!blue(&preview.picture(0.05), 0), "before the camera starts");
         // Trimming and cutting advance the recording clock by 0.5 s.
         // The freeze holds it at 1 s for 0.4 s, halfway through the move.
         for (out_time, recording_time, selected) in [(0., 0.25, 0), (0.7, 1., 1), (1.1, 1.2, 2)] {
-            let live = preview.render(recording_time).unwrap();
+            let live = preview.picture(recording_time);
             let saved = output.at(out_time).unwrap();
             for index in 0..3 {
                 assert_eq!(
@@ -1297,7 +1269,7 @@ mod tests {
         // to the recorded camera restores its movement.
         doc.project.camera_path = Some(fixture.root.join("camera.mp4"));
         preview.update(Arc::new(doc.project.clone()), Options::export(0.5));
-        assert!(!blue(&preview.render(1.2).unwrap(), 2));
+        assert!(!blue(&preview.picture(1.2), 2));
         doc.project.camera_path = None;
         preview.update(
             Arc::new(doc.project.clone()),
@@ -1306,9 +1278,9 @@ mod tests {
                 ..Options::export(0.5)
             },
         );
-        assert!(!blue(&preview.render(1.2).unwrap(), 2));
+        assert!(!blue(&preview.picture(1.2), 2));
         preview.update(Arc::new(doc.project.clone()), Options::export(0.5));
-        assert!(blue(&preview.render(1.2).unwrap(), 2));
+        assert!(blue(&preview.picture(1.2), 2));
     }
 
     #[test]

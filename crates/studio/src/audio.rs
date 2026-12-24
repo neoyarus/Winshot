@@ -4,14 +4,13 @@ use crate::media::{Media, Temp};
 use crate::timing::TimeMap;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const RATE: usize = 48_000;
-const WAVEFORM_WINDOW: usize = 1024 * 1024;
 
 /// Decoded sound, kept in a temporary file so an hour of it does not fill the memory.
 pub struct Track {
@@ -98,41 +97,19 @@ impl Track {
     }
 
     /// The loudest sample in each of `count` equal parts of `duration` seconds, from 0 to 1.
-    pub fn peaks(&self, count: usize, duration: f64, cancel: &AtomicBool) -> Result<Vec<f32>> {
-        // Scanning the playback mapping would leave the whole recording resident.
-        let file = std::fs::File::open(&self.file.0)?;
-        let mut window = None;
+    pub fn peaks(&self, count: usize, duration: f64) -> Result<Vec<f32>> {
+        // Going through the mapping would leave the whole recording in memory.
+        let mut file = std::fs::File::open(&self.file.0)?;
         let part = (duration * RATE as f64 / count as f64).max(1.0);
+        let start = |i: usize| ((i as f64 * part) as usize).min(self.len());
+        let mut samples = vec![];
         let mut peaks = Vec::with_capacity(count);
         for i in 0..count {
-            let mut next = (i as f64 * part) as usize;
-            let end = (((i + 1) as f64 * part) as usize).min(self.len());
-            let mut peak = 0;
-            while next < end {
-                let first = next / WAVEFORM_WINDOW * WAVEFORM_WINDOW;
-                if window.as_ref().is_none_or(|(start, _)| *start != first) {
-                    crate::media::check(cancel)?;
-                    // SAFETY: the private PCM file is the same one held by the playback mapping.
-                    let mapped = unsafe {
-                        memmap2::MmapOptions::new()
-                            .offset(first as u64 * 4)
-                            .len((self.len() - first).min(WAVEFORM_WINDOW) * 4)
-                            .map(&file)?
-                    };
-                    window = Some((first, mapped));
-                }
-                let samples = &window.as_ref().unwrap().1;
-                let stop = end.min(first + WAVEFORM_WINDOW);
-                for frame in samples[(next - first) * 4..(stop - first) * 4]
-                    .chunks_exact(4)
-                    .step_by(3)
-                {
-                    let left = i16::from_le_bytes([frame[0], frame[1]]).unsigned_abs();
-                    let right = i16::from_le_bytes([frame[2], frame[3]]).unsigned_abs();
-                    peak = peak.max(left).max(right);
-                }
-                next += (stop - next).div_ceil(3) * 3;
-            }
+            samples.resize((start(i + 1) - start(i)) * 4, 0);
+            file.read_exact(&mut samples)?;
+            let level = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]).unsigned_abs();
+            let frames = samples.chunks_exact(4).step_by(3);
+            let peak = frames.fold(0, |peak, f| peak.max(level(f)).max(level(&f[2..])));
             peaks.push(f32::from(peak) / 32_768.0);
         }
         let loudest = peaks.iter().fold(0.05f32, |a, b| a.max(*b));
@@ -339,38 +316,6 @@ mod tests {
     use super::*;
     use crate::media::testing::{NEVER, video};
     use crate::model::{Cut, Look, Project, Speed};
-    use std::io::{Seek, SeekFrom};
-
-    #[test]
-    fn waveform_keeps_its_sampling_phase_across_a_mapping_boundary() {
-        let file = Temp::new("peaks.pcm").unwrap();
-        let mut handle = std::fs::File::create_new(&file.0).unwrap();
-        let length = WAVEFORM_WINDOW + 8;
-        handle.set_len(length as u64 * 4).unwrap();
-        for (frame, value) in [
-            (0, 8192i16),
-            (WAVEFORM_WINDOW - 1, 8192i16),
-            (WAVEFORM_WINDOW, i16::MIN),
-            (WAVEFORM_WINDOW + 2, -16384),
-        ] {
-            handle.seek(SeekFrom::Start(frame as u64 * 4 + 2)).unwrap();
-            handle.write_all(&value.to_le_bytes()).unwrap();
-        }
-        drop(handle);
-        let handle = std::fs::File::open(&file.0).unwrap();
-        // SAFETY: fixture writing has ended and the file is private.
-        let samples = unsafe { memmap2::Mmap::map(&handle).unwrap() };
-        let track = Track { samples, file };
-        let duration = (length as f64 + 6.25) / RATE as f64;
-        assert_eq!(
-            track.peaks(2, duration, &NEVER).unwrap(),
-            [0.5f32.sqrt(), 1.0]
-        );
-        let cancel = AtomicBool::new(true);
-        assert!(crate::export::was_cancelled(
-            &track.peaks(2, duration, &cancel).unwrap_err()
-        ));
-    }
 
     #[test]
     fn sound_follows_the_edits() {
@@ -378,7 +323,7 @@ mod tests {
         let media = Media::open(&file.0).unwrap();
         let track = Arc::new(Track::load(&media, &NEVER).unwrap());
         assert!((track.len() as f64 / RATE as f64 - 4.0).abs() < 0.1);
-        let peaks = track.peaks(4, 4.0, &NEVER).unwrap();
+        let peaks = track.peaks(4, 4.0).unwrap();
         assert!(
             peaks[1] > 0.9 && peaks[0] < 0.2 && peaks[3] < 0.2,
             "{peaks:?}"
