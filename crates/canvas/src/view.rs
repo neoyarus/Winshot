@@ -157,12 +157,19 @@ impl View {
         }
     }
 
-    pub fn paint_committed(&mut self, painter: &Painter, map: Mapping, request: Request) {
-        self.committed.paint(painter, map, request, 1.0);
+    pub fn paint_committed(&mut self, painter: &Painter, map: Mapping, selected: egui::Rect, request: Request) {
+        self.committed.paint(painter, map, selected, request, 1.0);
     }
 
-    pub fn paint_live(&mut self, painter: &Painter, map: Mapping, request: Request, opacity: f32) {
-        self.live.paint(painter, map, request, opacity);
+    pub fn paint_live(
+        &mut self,
+        painter: &Painter,
+        map: Mapping,
+        selected: egui::Rect,
+        request: Request,
+        opacity: f32,
+    ) {
+        self.live.paint(painter, map, selected, request, opacity);
     }
 }
 
@@ -179,7 +186,7 @@ fn cut(pixels: PixmapRef<'_>, x: u32, y: u32, w: u32, h: u32) -> ColorImage {
 }
 
 impl Layer {
-    fn paint(&mut self, painter: &Painter, map: Mapping, request: Request, opacity: f32) {
+    fn paint(&mut self, painter: &Painter, map: Mapping, selected: egui::Rect, request: Request, opacity: f32) {
         if request.annotations.is_empty() && request.spotlights.is_empty() {
             self.drawn = None;
             return;
@@ -195,7 +202,7 @@ impl Layer {
 
         // Only what is on screen and has something on it.
         let everything = !request.spotlights.is_empty();
-        let mut content = map.rect_to_canvas(map.rect);
+        let mut content = map.rect_to_canvas(selected);
         if !everything {
             let bounds = request.annotations.iter().map(|a| a.visual_bounds()).reduce(Rect::union).unwrap_or_default();
             content = content.intersect(bounds).unwrap_or_default();

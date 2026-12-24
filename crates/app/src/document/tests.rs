@@ -63,6 +63,35 @@ fn document_copy_and_paste_require_control_without_shift_or_alt() -> Result<()> 
 }
 
 #[test]
+fn escape_during_ocr_closes_the_capture_but_only_stops_ocr_in_the_editor() -> Result<()> {
+    let prefs = Prefs::default();
+    let mut doc = marked_document()?;
+    doc.pending = Some(Pending {
+        key: doc.canvas.base_id(),
+        message: RECOGNIZING_TEXT,
+        task: Task::start(|| anyhow::bail!("OCR input is simulated")),
+    });
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        assert_eq!(doc.keys(ctx, true, &prefs), Some(Edit::Close));
+        assert!(doc.recognizing_text());
+        assert_eq!(doc.keys(ctx, false, &prefs), None);
+        assert!(!doc.busy());
+    });
+    Ok(())
+}
+
+#[test]
 fn copy_guard_uses_a_tracked_primary_release_in_event_order() {
     let mut guard = CopyGuard::default();
     let p = egui::Pos2::ZERO;

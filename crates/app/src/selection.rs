@@ -3,7 +3,7 @@
 //! when the desktop crosses a monitor with a different scale factor.
 use crate::{
     platform::{
-        desktop::{self, Region, SnapWindow},
+        desktop::{Region, SnapWindow},
         elements::Elements,
     },
     style,
@@ -184,6 +184,8 @@ struct Drag {
     /// A right click can set the first corner without holding the button.
     anchored: bool,
     original: Region,
+    screen: Region,
+    scale: f32,
     anchor: (i32, i32),
     last: (i32, i32),
     moved: bool,
@@ -218,6 +220,13 @@ pub enum Change {
     Dragging,
     Committed,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adjustment {
+    Adjusted,
+    Aligned,
+    NoEdges,
+}
+
 #[derive(Default)]
 pub struct Selection {
     pub rect: Option<Region>,
@@ -226,11 +235,10 @@ pub struct Selection {
     pub allow_detach: bool,
     pub mode: Mode,
     pub moving: bool,
-    pub snapped_window: bool,
+    pub snapped_window: Option<SnapWindow>,
     pub preset: Preset,
     pub hover: Option<Region>,
     pub adjust_requested: bool,
-    pub adjust_found_edges: bool,
     pub is_crop: bool,
     pub pixel_scale: f32,
     move_key: Option<Key>,
@@ -238,12 +246,15 @@ pub struct Selection {
     options: Presets,
     saved: Presets,
     drag: Option<Drag>,
+    hover_window: Option<SnapWindow>,
     elements: Option<Elements>,
 }
 
 pub struct Surface<'a> {
     pub bounds: Rect,
     pub desktop: Region,
+    pub monitor: Region,
+    pub cursor: Option<(i32, i32)>,
     pub windows: &'a [SnapWindow],
     pub edges: Option<&'a BoundarySnapIndex>,
     pub crop: bool,
@@ -266,6 +277,18 @@ impl Surface<'_> {
             p.y.round().clamp(0., self.desktop.h as f32) as i32,
         )
     }
+    pub fn pointer_pixel(&self, p: Pos2) -> (i32, i32) {
+        // egui's pointer can still be in the previous scale on the first pass after a zoom change.
+        self.cursor.map_or_else(
+            || self.point(p),
+            |(x, y)| {
+                (
+                    (x - self.desktop.x).clamp(0, self.desktop.w as i32),
+                    (y - self.desktop.y).clamp(0, self.desktop.h as i32),
+                )
+            },
+        )
+    }
     pub fn map(&self, r: Region) -> Rect {
         let transform = emath::RectTransform::from_to(
             Rect::from_min_size(
@@ -279,19 +302,39 @@ impl Surface<'_> {
             pos2(r.right() as f32, r.bottom() as f32),
         ))
     }
-    fn fullscreen(&self, (x, y): (i32, i32)) -> Region {
-        if self.crop {
-            return self.local();
-        }
-        desktop::monitor((x + self.desktop.x, y + self.desktop.y))
-            .bounds
+    fn fullscreen(&self) -> Region {
+        self.monitor
             .clip(self.desktop)
-            .map(|d| d.local(self.desktop))
+            .map(|r| r.local(self.desktop))
             .unwrap_or_else(|| self.local())
     }
 }
 
 fn handle(rect: Rect, p: Pos2) -> Option<(i8, i8)> {
+    for (point, grip) in [
+        (rect.left_top(), (-1, -1)),
+        (rect.right_top(), (1, -1)),
+        (rect.left_bottom(), (-1, 1)),
+        (rect.right_bottom(), (1, 1)),
+    ] {
+        let by = (p - point).abs();
+        if by.x <= 7. && by.y <= 7. {
+            return Some(grip);
+        }
+    }
+    let x = rect.x_range().contains(p.x);
+    let y = rect.y_range().contains(p.y);
+    [
+        (x, p.y - rect.top(), (0, -1)),
+        (x, p.y - rect.bottom(), (0, 1)),
+        (y, p.x - rect.left(), (-1, 0)),
+        (y, p.x - rect.right(), (1, 0)),
+    ]
+    .into_iter()
+    .find_map(|(on_edge, distance, grip)| (on_edge && distance.abs() <= 3.).then_some(grip))
+}
+
+fn crop_handle(rect: Rect, p: Pos2) -> Option<(i8, i8)> {
     let tol = 6.;
     if !rect.expand(tol).contains(p) {
         return None;
@@ -523,14 +566,13 @@ impl Selection {
 
     /// Search each side independently over the central 70% of its span, so
     /// rounded corners and nearby toolbars don't dominate the measurement.
-    pub fn auto_adjust(&mut self, index: &BoundarySnapIndex, bounds: Region) -> bool {
+    pub fn auto_adjust(&mut self, index: &BoundarySnapIndex, bounds: Region) -> Option<Adjustment> {
         self.adjust_requested = false;
-        self.adjust_found_edges = false;
-        let Some(rect) = self.rect else { return false };
+        let rect = self.rect?;
         let scale = self.scale();
         let minimum = (4. * scale).ceil() as i32;
         if self.is_crop || self.dragging() || rect.w < minimum as u32 || rect.h < minimum as u32 {
-            return false;
+            return None;
         }
         let (w, h) = (rect.w as f32, rect.h as f32);
         let radius = |size: f32| (size * 0.30).clamp(48. * scale, 160. * scale);
@@ -550,10 +592,11 @@ impl Selection {
                 radius(h),
             )
         };
+        let mut found_edges = false;
         let mut adjust =
             |start: i32, end: i32, lo: i32, hi: i32, find: &dyn Fn(i32) -> Option<u32>| {
                 let (a, b) = (find(start), find(end));
-                self.adjust_found_edges |= a.is_some() || b.is_some();
+                found_edges |= a.is_some() || b.is_some();
                 let a = a.map_or(start, |v| v as i32).max(lo);
                 let b = b.map_or(end, |v| v as i32).min(hi);
                 if b - a < minimum {
@@ -572,13 +615,17 @@ impl Selection {
         );
         let next = Region::new(left, top, left.abs_diff(right), top.abs_diff(bottom));
         if next == rect {
-            return false;
+            return Some(if found_edges {
+                Adjustment::Aligned
+            } else {
+                Adjustment::NoEdges
+            });
         }
         self.rect = Some(next);
         self.hover = None;
-        self.snapped_window = false;
+        self.snapped_window = None;
         self.preset = Preset::Free;
-        true
+        Some(Adjustment::Adjusted)
     }
 
     pub fn new(mode: i32, moving: bool) -> Self {
@@ -601,25 +648,62 @@ impl Selection {
     pub fn anchored(&self) -> bool {
         self.drag.is_some_and(|drag| drag.anchored)
     }
+    pub fn drawing(&self) -> bool {
+        self.drag.is_some_and(|d| d.kind == Kind::Draw)
+    }
+
+    fn begin_drag(&mut self, kind: Kind, anchored: bool, xy: (i32, i32), screen: Region) {
+        self.allow_detach = false;
+        self.drag = Some(Drag {
+            kind,
+            anchored,
+            original: self.rect.unwrap_or_default(),
+            screen,
+            scale: self.scale(),
+            anchor: xy,
+            last: xy,
+            moved: false,
+            guides: [None; 2],
+        });
+    }
+
+    pub fn begin_move(&mut self, xy: (i32, i32)) {
+        if self.rect.is_some() && !self.dragging() {
+            self.begin_drag(Kind::Move, false, xy, Region::default());
+        }
+    }
+
     fn candidate(&mut self, ui: &Ui, s: &Surface, pixel: (i32, i32)) -> Option<Region> {
+        self.hover_window = None;
         if self.mode == Mode::Off || s.crop {
             return None;
         }
         let p = (pixel.0 + s.desktop.x, pixel.1 + s.desktop.y);
-        let window = s.windows.iter().find(|w| w.bounds.contains(p.0, p.1))?;
+        let window = *s.windows.iter().find(|w| w.bounds.contains(p.0, p.1))?;
+        let screen = s.fullscreen().global(s.desktop);
+        let frame = window.bounds.clip(screen)?;
         let rect = if self.mode == Mode::Element && window.allow_elements {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(60));
             self.elements
                 .get_or_insert_with(Elements::start)
-                .at(*window, p)
+                .at(window, p)
+                .clip(frame)
+                .unwrap_or(frame)
         } else {
-            window.bounds
+            frame
         };
-        rect.clip(s.desktop).map(|r| r.local(s.desktop))
+        self.hover_window = (self.mode == Mode::Window).then_some(window);
+        Some(rect.local(s.desktop))
     }
 
-    pub fn interact(&mut self, ui: &mut Ui, s: &Surface, blocked: bool) -> Change {
+    pub fn interact(
+        &mut self,
+        ui: &mut Ui,
+        s: &Surface,
+        blocked: bool,
+        mark_control: impl FnOnce(Pos2) -> bool,
+    ) -> Change {
         self.is_crop = s.crop;
         let ctx = ui.ctx();
         let (pos, press, release, mods, space, tab, full, move_pressed, move_held) =
@@ -649,8 +733,9 @@ impl Selection {
                 self.mode = self.mode.next();
             }
             if full {
-                self.rect = Some(s.fullscreen(s.point(pos.unwrap_or(s.bounds.center()))));
+                self.rect = Some(s.fullscreen());
                 self.hover = None;
+                self.snapped_window = None;
                 self.preset = Preset::Free;
                 return Change::Committed;
             }
@@ -663,7 +748,7 @@ impl Selection {
                     self.hover = None;
                     self.rect = None;
                     self.preset = self.options.initial();
-                    self.snapped_window = false;
+                    self.snapped_window = None;
                     return Change::Committed;
                 }
                 press || secondary
@@ -680,9 +765,22 @@ impl Selection {
             }
             return Change::Idle;
         };
-        let xy = s.point(p);
+        let xy = s.pointer_pixel(p);
+        let p = if s.cursor.is_some() {
+            s.map(Region::new(xy.0, xy.1, 0, 0)).min
+        } else {
+            p
+        };
         let local_rect = self.rect.map(|r| s.map(r));
-        let grips = local_rect.and_then(|r| handle(r, p));
+        let grips = local_rect
+            .and_then(|r| {
+                if s.crop {
+                    crop_handle(r, p)
+                } else {
+                    handle(r, p)
+                }
+            })
+            .filter(|_| !mark_control(p));
         let inside = local_rect.is_some_and(|r| r.contains(p));
         let can_start = !blocked
             && ctx.layer_id_at(p).is_none_or(|id| id == ui.layer_id())
@@ -693,7 +791,8 @@ impl Selection {
             }
             if self.rect.is_none() {
                 self.hover = if let Preset::Exact(w, h) = self.preset {
-                    Some(centered(bounds, xy, w.into(), h.into()))
+                    self.hover_window = None;
+                    Some(centered(s.fullscreen(), xy, w.into(), h.into()))
                 } else {
                     self.candidate(ui, s, xy)
                 };
@@ -716,16 +815,7 @@ impl Selection {
             if !press && !anchored && kind != Kind::KeyboardMove {
                 return Change::Idle;
             }
-            self.allow_detach = false;
-            self.drag = Some(Drag {
-                kind,
-                anchored,
-                original: self.rect.unwrap_or_default(),
-                anchor: xy,
-                last: xy,
-                moved: false,
-                guides: [None; 2],
-            });
+            self.begin_drag(kind, anchored, xy, s.fullscreen());
         }
         let mut snap = EdgeSnap::new(
             if mods.alt || s.crop { None } else { s.edges },
@@ -736,9 +826,11 @@ impl Selection {
         let preset = self.preset;
         let ratio = preset.ratio().or_else(|| mods.shift.then_some(1.));
         let moved = d.moved;
-        d.moved |= (d.kind == Kind::KeyboardMove && delta != (0, 0))
-            || delta.0.abs() >= 3
-            || delta.1.abs() >= 3;
+        d.moved |= if s.crop {
+            delta.0.abs() >= 3 || delta.1.abs() >= 3
+        } else {
+            delta != (0, 0)
+        };
         if matches!(d.kind, Kind::Draw | Kind::Resize(..))
             && space
             && moved
@@ -762,8 +854,8 @@ impl Selection {
                 d.anchor = xy;
             }
             self.rect = Some(next);
-        } else if d.moved {
-            self.snapped_window = false;
+        } else if d.moved || !s.crop && d.kind == Kind::Draw {
+            self.snapped_window = None;
             self.rect = Some(match d.kind {
                 Kind::Move | Kind::KeyboardMove => {
                     ctx.set_cursor_icon(CursorIcon::Grabbing);
@@ -780,7 +872,7 @@ impl Selection {
                 Kind::Resize(x, y) => resized(d.original, delta, (x, y), bounds, ratio, &mut snap),
                 Kind::Draw => {
                     if let Preset::Exact(w, h) = preset {
-                        centered(bounds, xy, w.into(), h.into())
+                        centered(d.screen, xy, w.into(), h.into())
                     } else {
                         if let Some(q) = ratio {
                             let w = (delta.0.abs() as f32).min(delta.1.abs() as f32 * q);
@@ -805,12 +897,19 @@ impl Selection {
                                 snap.guides[1] = Some(edge);
                             }
                         }
-                        constrained(
+                        let mut rect = constrained(
                             d.anchor,
                             (d.anchor.0 + delta.0, d.anchor.1 + delta.1),
                             bounds,
                             None,
-                        )
+                        );
+                        if !s.crop {
+                            let min = d.scale.ceil().max(1.) as u32;
+                            rect.w = rect.w.max(min);
+                            rect.h = rect.h.max(min);
+                            rect = rect.inside(bounds);
+                        }
+                        rect
                     }
                 }
             });
@@ -823,23 +922,28 @@ impl Selection {
         let d = self.drag.take().unwrap();
         if d.kind == Kind::Draw {
             self.allow_detach = !d.anchored && !s.crop;
-            if !d.moved {
-                if let Preset::Exact(w, h) = preset {
-                    self.snapped_window = false;
-                    self.rect = Some(centered(bounds, xy, w.into(), h.into()));
-                } else {
-                    self.snapped_window = self.mode == Mode::Window && self.hover.is_some();
-                    self.rect = Some(self.hover.unwrap_or_else(|| s.fullscreen(xy)));
-                }
+            let threshold = 5. * d.scale;
+            let drawn = if s.crop {
+                d.moved
+            } else {
+                matches!(preset, Preset::Exact(..))
+                    || self
+                        .rect
+                        .is_some_and(|r| r.w as f32 > threshold || r.h as f32 > threshold)
+            };
+            if !drawn {
+                self.snapped_window = self.hover_window.take();
+                self.rect = Some(self.hover.unwrap_or(d.screen));
             }
-            self.preset = if d.moved && preset.ratio().is_some() {
+            self.preset = if drawn && preset.ratio().is_some() {
                 preset
             } else {
                 Preset::Free
             };
         }
         self.hover = None;
-        self.rect = self.rect.filter(|r| r.w >= 2 && r.h >= 2);
+        let minimum = if s.crop { 2 } else { 1 };
+        self.rect = self.rect.filter(|r| r.w >= minimum && r.h >= minimum);
         if self.rect.is_none() && !s.crop {
             self.preset = self.options.initial();
         }
@@ -865,7 +969,7 @@ impl Selection {
                     p.hline(rect.x_range(), y, line);
                 }
             }
-            if self.drag.is_none() {
+            if self.drag.is_none() || !s.crop && !self.drawing() {
                 for pos in [
                     rect.left_top(),
                     rect.center_top(),
@@ -879,7 +983,7 @@ impl Selection {
                     p.circle_filled(pos, 5., accent);
                 }
             }
-            if self.drag.is_some() || s.crop {
+            if self.drawing() || s.crop {
                 style::size_label(p, rect, s.bounds, format!("{} × {}", region.w, region.h));
             }
             if let Some(drag) = self.drag {
@@ -917,7 +1021,7 @@ impl Selection {
             self.hover = None;
             return;
         };
-        self.snapped_window = false;
+        self.snapped_window = None;
         if let Preset::Exact(w, h) = preset {
             self.preset = Preset::Free;
             self.rect = Some(centered(bounds, rect.center(), w.into(), h.into()));
@@ -959,7 +1063,7 @@ impl Selection {
             width = rect.w.into();
         }
         self.rect = Some(centered(bounds, rect.center(), width, height));
-        self.snapped_window = false;
+        self.snapped_window = None;
     }
 
     pub fn preset_menu(&mut self, ui: &mut Ui, bounds: Region) {
@@ -1111,9 +1215,11 @@ mod tests {
     }
     #[test]
     fn scaled_edge_round_trip() {
-        let s = Surface {
+        let mut s = Surface {
             bounds: Rect::from_min_size(pos2(50., 22.), vec2(2560., 1440.)),
             desktop: Region::new(-1280, -90, 3840, 2160),
+            monitor: Region::new(-1280, -90, 3840, 2160),
+            cursor: None,
             windows: &[],
             edges: None,
             crop: true,
@@ -1122,6 +1228,8 @@ mod tests {
         let area = s.map(r);
         assert_eq!(s.point(area.min), (r.x, r.y));
         assert_eq!(s.point(area.max), (r.right(), r.bottom()));
+        s.cursor = Some((s.desktop.x + r.x, s.desktop.y + r.y));
+        assert_eq!(s.pointer_pixel(area.max), (r.x, r.y));
     }
 
     const BOUNDS: Region = Region::new(0, 0, 320, 240);
@@ -1142,15 +1250,13 @@ mod tests {
         s.options.before = Some(Preset::Ratio(4, 3));
         s.preset = Preset::Ratio(4, 3);
         s.adjust_requested = true;
-        s.snapped_window = true;
-        assert!(s.auto_adjust(&index, BOUNDS));
+        s.snapped_window = Some(window(BOUNDS));
+        assert_eq!(s.auto_adjust(&index, BOUNDS), Some(Adjustment::Adjusted));
         assert_eq!(s.rect, Some(Region::new(68, 60, 184, 120)));
-        assert!(s.adjust_found_edges);
-        assert!(!s.adjust_requested && !s.snapped_window);
+        assert!(!s.adjust_requested && s.snapped_window.is_none());
         assert_eq!(s.preset, Preset::Free);
         assert_eq!(s.options.initial(), Preset::Ratio(4, 3));
-        assert!(!s.auto_adjust(&index, BOUNDS));
-        assert!(s.adjust_found_edges, "all four edges were already aligned");
+        assert_eq!(s.auto_adjust(&index, BOUNDS), Some(Adjustment::Aligned));
     }
 
     #[test]
@@ -1159,19 +1265,19 @@ mod tests {
         let rect = Region::new(140, 60, 35, 100);
         s.rect = Some(rect);
         s.preset = Preset::Ratio(3, 4);
-        assert!(!s.auto_adjust(&boundaries(|_, _| false), BOUNDS));
-        assert!(!s.adjust_found_edges);
+        assert_eq!(
+            s.auto_adjust(&boundaries(|_, _| false), BOUNDS),
+            Some(Adjustment::NoEdges)
+        );
         let index = boundaries(|x, _| x >= 160);
-        assert!(!s.auto_adjust(&index, BOUNDS));
-        assert!(s.adjust_found_edges, "both sides found the same edge");
+        assert_eq!(s.auto_adjust(&index, BOUNDS), Some(Adjustment::Aligned));
         assert_eq!(s.rect, Some(rect));
         assert_eq!(s.preset, Preset::Ratio(3, 4));
         s.is_crop = true;
         s.rect = Some(Region::new(152, 80, 123, 80));
-        assert!(!s.auto_adjust(&index, BOUNDS));
-        assert!(!s.adjust_found_edges);
+        assert_eq!(s.auto_adjust(&index, BOUNDS), None);
         s.is_crop = false;
-        assert!(s.auto_adjust(&index, BOUNDS));
+        assert_eq!(s.auto_adjust(&index, BOUNDS), Some(Adjustment::Adjusted));
         assert_eq!(s.rect, Some(Region::new(160, 80, 115, 80)));
     }
 
@@ -1291,28 +1397,51 @@ mod tests {
     }
 
     fn input(ctx: &Context, s: &mut Selection, crop: bool, events: Vec<Event>) -> Change {
-        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(320., 240.));
+        simulate(
+            ctx,
+            s,
+            Surface {
+                bounds: Rect::from_min_size(Pos2::ZERO, vec2(320., 240.)),
+                desktop: BOUNDS,
+                monitor: BOUNDS,
+                cursor: None,
+                windows: &[],
+                edges: None,
+                crop,
+            },
+            events,
+        )
+    }
+
+    fn simulate(
+        ctx: &Context,
+        s: &mut Selection,
+        surface: Surface<'_>,
+        events: Vec<Event>,
+    ) -> Change {
         let mut change = Change::Idle;
         let _ = ctx.run(
             RawInput {
-                screen_rect: Some(bounds),
+                screen_rect: Some(surface.bounds),
                 events,
                 ..Default::default()
             },
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    let surface = Surface {
-                        bounds,
-                        desktop: BOUNDS,
-                        windows: &[],
-                        edges: None,
-                        crop,
-                    };
-                    change = s.interact(ui, &surface, false);
+                    change = s.interact(ui, &surface, false, |_| false);
                 });
             },
         );
         change
+    }
+
+    fn window(bounds: Region) -> SnapWindow {
+        SnapWindow {
+            bounds,
+            id: 42,
+            process_id: 21,
+            allow_elements: false,
+        }
     }
     fn mouse(pos: Pos2, pressed: bool) -> Event {
         Event::PointerButton {
@@ -1486,8 +1615,105 @@ mod tests {
             Change::Committed
         );
         assert_eq!(s.rect, Some(Region::new(200, 60, 120, 80)));
-        assert!(!s.snapped_window);
+        assert!(s.snapped_window.is_none());
         assert_eq!(s.preset, Preset::Free);
+    }
+
+    #[test]
+    fn snap_click_uses_the_press_monitor_and_five_logical_points() {
+        let desktop = Region::new(-160, 0, 320, 240);
+        let left = Region::new(-160, 0, 160, 240);
+        let target = window(Region::new(-100, 30, 200, 130));
+        for (scale, by, clicks) in [
+            (1., 5, true),
+            (1., 6, false),
+            (2., 10, true),
+            (2., 11, false),
+        ] {
+            let ctx = Context::default();
+            let mut selection = Selection::new(0, false);
+            selection.pixel_scale = scale;
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(320., 240.) / scale);
+            let start = pos2(120., 90.) / scale;
+            let end = start + vec2(by as f32 / scale, 0.);
+            let mut frame = |events| {
+                simulate(
+                    &ctx,
+                    &mut selection,
+                    Surface {
+                        bounds,
+                        desktop,
+                        monitor: left,
+                        cursor: None,
+                        windows: &[target],
+                        edges: None,
+                        crop: false,
+                    },
+                    events,
+                )
+            };
+            frame(vec![Event::PointerMoved(start)]);
+            frame(vec![mouse(start, true)]);
+            frame(vec![Event::PointerMoved(end)]);
+            assert_eq!(frame(vec![mouse(end, false)]), Change::Committed);
+            if clicks {
+                assert_eq!(selection.rect, Some(Region::new(60, 30, 100, 130)));
+                assert_eq!(selection.snapped_window.unwrap().id, target.id);
+            } else {
+                assert_eq!(selection.rect, Some(Region::new(120, 90, by, scale as u32)));
+                assert!(selection.snapped_window.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_selection_fits_one_monitor_even_when_dragged_off_it() {
+        let ctx = Context::default();
+        let left = Region::new(0, 0, 160, 240);
+        let right = Region::new(160, 0, 160, 240);
+        let mut selection = Selection::new(0, false);
+        selection.choose_preset(Preset::Exact(180, 90), left);
+        let mut frame = |monitor, events| {
+            simulate(
+                &ctx,
+                &mut selection,
+                Surface {
+                    bounds: Rect::from_min_size(Pos2::ZERO, vec2(320., 240.)),
+                    desktop: BOUNDS,
+                    monitor,
+                    cursor: None,
+                    windows: &[],
+                    edges: None,
+                    crop: false,
+                },
+                events,
+            )
+        };
+        let start = pos2(152., 80.);
+        let end = pos2(220., 150.);
+        frame(left, vec![Event::PointerMoved(start)]);
+        frame(left, vec![mouse(start, true)]);
+        frame(right, vec![Event::PointerMoved(end)]);
+        frame(right, vec![mouse(end, false)]);
+        assert_eq!(selection.rect, Some(Region::new(0, 110, 160, 80)));
+
+        selection.choose_preset(Preset::Exact(250, 200), left);
+        assert!(
+            selection
+                .rect
+                .is_some_and(|rect| rect.clip(left) == Some(rect))
+        );
+    }
+
+    #[test]
+    fn capture_grips_have_distinct_edge_and_corner_reach() {
+        let rect = Rect::from_min_max(pos2(40., 50.), pos2(150., 170.));
+        assert_eq!(handle(rect, pos2(90., 53.)), Some((0, -1)));
+        assert_eq!(handle(rect, pos2(90., 54.)), None);
+        assert_eq!(handle(rect, pos2(43., 43.)), Some((-1, -1)));
+        assert_eq!(handle(rect, pos2(43., 42.)), None);
+        assert_eq!(handle(rect, pos2(47., 57.)), Some((-1, -1)));
+        assert_eq!(handle(rect, pos2(48., 57.)), None);
     }
 
     #[test]

@@ -181,10 +181,28 @@ fn browser_window(class: &str, process: &str) -> bool {
         || process.to_ascii_lowercase().contains("firefox")
 }
 
+fn ignored_snap_window(class: &str, own_process: bool) -> bool {
+    own_process
+        || matches!(
+            class,
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "XamlExplorerHostIslandWindow"
+                | "tooltips_class32"
+                | "SysShadow"
+        )
+}
+
 pub fn windows(snap_browsers: bool) -> Vec<SnapWindow> {
     struct Snapshot {
         regions: Vec<SnapWindow>,
         snap_browsers: bool,
+        own_pid: u32,
         processes: std::collections::HashMap<u32, String>,
     }
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> i32 {
@@ -202,13 +220,13 @@ pub fn windows(snap_browsers: bool) -> Vec<SnapWindow> {
             if cloaked != 0 || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0 {
                 return 1;
             }
+            let snapshot = &mut *(param as *mut Snapshot);
+            let mut process_id = 0;
+            GetWindowThreadProcessId(hwnd, &mut process_id);
             let mut name = [0u16; 64];
             let n = GetClassNameW(hwnd, name.as_mut_ptr(), 64);
             let class = String::from_utf16_lossy(&name[..n.max(0) as usize]);
-            if matches!(
-                class.as_str(),
-                "Progman" | "WorkerW" | "tooltips_class32" | "SysShadow"
-            ) {
+            if ignored_snap_window(&class, process_id == snapshot.own_pid) {
                 return 1;
             }
             let mut r = RECT::default();
@@ -224,9 +242,6 @@ pub fn windows(snap_browsers: bool) -> Vec<SnapWindow> {
             }
             let region = Region::from_rect(r);
             if region.w >= 4 && region.h >= 4 {
-                let mut process_id = 0;
-                GetWindowThreadProcessId(hwnd, &mut process_id);
-                let snapshot = &mut *(param as *mut Snapshot);
                 // Avoid querying other processes at all on the default capture path.
                 let allow_elements = snapshot.snap_browsers
                     || !browser_window(
@@ -249,6 +264,7 @@ pub fn windows(snap_browsers: bool) -> Vec<SnapWindow> {
     let mut snapshot = Snapshot {
         regions: vec![],
         snap_browsers,
+        own_pid: std::process::id(),
         processes: Default::default(),
     };
     unsafe {
@@ -274,6 +290,25 @@ fn browser_exclusion_uses_the_same_classes_and_processes_as_window_snap() {
     assert!(browser_window("mozillaWindowClass", ""));
     assert!(browser_window("Custom", "FirefoxPortable"));
     assert!(!browser_window("ChromeDialog", "notepad"));
+}
+
+#[test]
+fn window_snap_excludes_shell_chrome_and_winshot_windows() {
+    for class in [
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "XamlExplorerHostIslandWindow",
+        "Progman",
+        "WorkerW",
+    ] {
+        assert!(ignored_snap_window(class, false), "{class}");
+    }
+    assert!(ignored_snap_window("Winshot", true));
+    assert!(!ignored_snap_window("CabinetWClass", false));
+    assert!(!ignored_snap_window("Chrome_WidgetWin_1", false));
 }
 
 struct Surface {
