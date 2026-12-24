@@ -2,13 +2,45 @@ use super::*;
 use image::Rgba;
 
 #[test]
+fn doubled_yunet_tiles_match_bilinear_sampling_with_padding_and_alpha() {
+    let image = RgbaImage::from_fn(9, 7, |x, y| {
+        Rgba([
+            (x * 23 + y * 7) as u8,
+            (x * 11) as u8,
+            (y * 41) as u8,
+            (255 - x * 20 - y * 11) as u8,
+        ])
+    });
+    let padded = (24, 18);
+    for tile in [
+        Rect::new(0, 0, 9, 7),
+        Rect::new(2, 3, 7, 4),
+        Rect::new(1, 1, 4, 3),
+    ] {
+        let mut expected = vec![0.; 3 * padded.0 * padded.1];
+        sample(
+            &image,
+            (tile.x as f32, tile.y as f32),
+            2.,
+            (tile.width as usize * 2, tile.height as usize * 2),
+            padded,
+            [0.; 3],
+            &mut expected,
+        );
+        assert_eq!(double_tile(&image, tile, padded), expected);
+    }
+}
+
+#[test]
 #[ignore = "requires RetinaFace, YuNet, YOLOX and ONNX Runtime"]
 fn local_face_and_person_networks() -> Result<()> {
     let image = RgbaImage::from_pixel(305, 192, Rgba([255; 4]));
     // Bypass the optional Windows fallback here. Verify the actual tensor
     // names, shapes and preprocessing of every bundled detector.
-    let proposals = with_model(Model::SmallFaces, |s| propose(&image, s))?;
-    let found = with_model(Model::Faces, |s| find(&image, s, &proposals))?;
+    let found = with_models(Model::Faces, |sessions, gpu| {
+        let proposals = propose(&image, sessions.small_faces.as_mut().unwrap(), gpu)?;
+        find(&image, &mut sessions.main, &proposals, gpu)
+    })?;
     assert!(found.is_empty());
     let synthetic = Candidate {
         cx: 88.,
@@ -18,10 +50,11 @@ fn local_face_and_person_networks() -> Result<()> {
         score: 0.96,
     };
     assert!(
-        with_model(Model::Faces, |s| confirm(
+        with_model(Model::Faces, |s, gpu| confirm(
             &image,
             s,
-            &[synthetic, synthetic]
+            &[synthetic, synthetic],
+            gpu
         ))?
         .is_empty()
     );

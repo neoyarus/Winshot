@@ -1,7 +1,8 @@
 //! The optional native ONNX runtime is loaded on the first model request.
-//! The last session stays for a minute, then its memory goes back to the OS.
+mod devices;
 use crate::{Rect, check_image, on_white, resize_visible};
 use anyhow::{Context, Result, ensure};
+pub use devices::{DeviceTiming, device_timing_worker};
 use image::{
     GrayImage, RgbaImage,
     imageops::{self, FilterType},
@@ -15,6 +16,7 @@ use ort::{
     value::Tensor,
 };
 use std::{
+    ffi::CStr,
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
@@ -41,6 +43,22 @@ impl Model {
             Self::People => "yolox_s.onnx",
             Self::Text => "ppocr_v5_mobile_det.onnx",
         }
+    }
+
+    fn varying_sizes(self) -> bool {
+        matches!(self, Self::Text | Self::Faces | Self::SmallFaces)
+    }
+}
+
+pub(super) const GPU_LARGE: (u32, u32) = (1920, 1088);
+pub(super) const GPU_SMALL: (u32, u32) = (960, 544);
+pub(super) const BACKGROUND_SIDE: usize = 1024;
+
+pub(super) fn gpu_size(width: u32, height: u32) -> (u32, u32) {
+    if width <= GPU_SMALL.0 && height <= GPU_SMALL.1 {
+        GPU_SMALL
+    } else {
+        GPU_LARGE
     }
 }
 
@@ -80,15 +98,17 @@ pub fn model_available(model: Model) -> bool {
     locate(model.filename(), true).is_some() && locate("onnxruntime.dll", false).is_some()
 }
 
-/// The last model stays loaded for a while, because loading it can take longer than using it.
-/// ISNet alone can need over a gigabyte, so there is never more than one.
-static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
+static LOADED: Mutex<[Option<Loaded>; 5]> = Mutex::new([const { None }; 5]);
 const KEEP: Duration = Duration::from_secs(60);
 struct Loaded {
-    model: Model,
-    gpu: bool,
-    session: Session,
+    gpu: Option<&'static devices::Gpu>,
+    sessions: Sessions,
     used: Instant,
+}
+
+pub(super) struct Sessions {
+    pub main: Session,
+    pub small_faces: Option<Session>,
 }
 
 fn release_when_idle() {
@@ -99,11 +119,18 @@ fn release_when_idle() {
     std::thread::spawn(|| {
         loop {
             let mut loaded = LOADED.lock().unwrap_or_else(|error| error.into_inner());
+            for slot in loaded.iter_mut() {
+                if slot.as_ref().is_some_and(|l| l.used.elapsed() >= KEEP) {
+                    *slot = None;
+                }
+            }
             let left = loaded
-                .as_ref()
-                .and_then(|l| KEEP.checked_sub(l.used.elapsed()));
+                .iter()
+                .flatten()
+                .map(|l| KEEP.saturating_sub(l.used.elapsed()))
+                .min();
             let Some(left) = left else {
-                *loaded = None;
+                log::info!(target: "winshot_diagnostics", "Unloaded the models after 60 s unused");
                 WATCHING.store(false, Ordering::Release);
                 return;
             };
@@ -114,17 +141,17 @@ fn release_when_idle() {
 }
 static GPU_FAILED: AtomicBool = AtomicBool::new(false);
 
-fn initialize(file: &Path) -> Result<()> {
-    static INITIALIZED: OnceLock<()> = OnceLock::new();
-    if INITIALIZED.get().is_some() {
-        return Ok(());
+fn initialize(file: &Path) -> Result<&'static str> {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    if let Some(version) = VERSION.get() {
+        return Ok(version);
     }
 
     // Preflight before calling ort: a missing transitive DLL or older API
     // must produce a recoverable error, rather than a dynamic-loader panic.
     // SAFETY: file is an absolute application-owned ONNX Runtime path. We
     // use ONNX's C ABI and keep the library live until ort takes a reference.
-    let _loaded = unsafe {
+    let (_loaded, version) = unsafe {
         let library = Library::load_with_flags(
             file,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -138,17 +165,21 @@ fn initialize(file: &Path) -> Result<()> {
             !(base.GetApi)(ort::sys::ORT_API_VERSION).is_null(),
             "ONNX Runtime 1.24 or later is required."
         );
-        library
+        let version = (base.GetVersionString)();
+        ensure!(
+            !version.is_null(),
+            "ONNX Runtime did not report its version."
+        );
+        (library, CStr::from_ptr(version).to_str()?.to_owned())
     };
     ort::init_from(file)?
         .with_name("Winshot")
         .with_telemetry(false)
         .commit();
-    let _ = INITIALIZED.set(());
-    Ok(())
+    Ok(VERSION.get_or_init(|| version))
 }
 
-fn open(path: &Path, gpu: bool) -> ort::Result<Session> {
+fn open(path: &Path, model: Model, adapter: Option<i32>) -> ort::Result<Session> {
     let threads = std::thread::available_parallelism()
         .map_or(2, usize::from)
         .min(8);
@@ -156,73 +187,100 @@ fn open(path: &Path, gpu: bool) -> ort::Result<Session> {
         .with_intra_threads(threads)?
         .with_intra_op_spinning(false)?
         .with_parallel_execution(false)?;
-    if gpu {
+    if let Some(index) = adapter {
         builder = builder
             .with_memory_pattern(false)?
             .with_execution_providers([ep::DirectML::default()
-                .with_device_id(0)
+                .with_device_id(index)
                 .build()
                 .error_on_failure()])?;
+    } else if model.varying_sizes() || model == Model::Background {
+        builder = builder.with_execution_providers([ep::CPU::default()
+            .with_arena_allocator(false)
+            .build()
+            .error_on_failure()])?;
     }
     builder.commit_from_file(path)
 }
 
-pub(crate) fn with_model<T>(model: Model, job: impl Fn(&mut Session) -> Result<T>) -> Result<T> {
+fn open_models(model: Model, adapter: Option<i32>) -> Result<Sessions> {
     let path = locate(model.filename(), true).with_context(|| {
         format!(
             "Install {} in Resources/Models to use this tool.",
             model.filename()
         )
     })?;
+    let main = open(&path, model, adapter)
+        .with_context(|| format!("Could not load {}.", model.filename()))?;
+    let small_faces = if model == Model::Faces
+        && let Some(path) = locate(Model::SmallFaces.filename(), true)
+    {
+        match open(&path, Model::SmallFaces, adapter) {
+            Ok(session) => Some(session),
+            Err(error) if adapter.is_some() => return Err(error.into()),
+            Err(error) => {
+                log::debug!(target: "winshot_diagnostics", "Could not load the small-face model: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Sessions { main, small_faces })
+}
+
+pub(crate) fn with_model<T>(
+    model: Model,
+    job: impl Fn(&mut Session, bool) -> Result<T>,
+) -> Result<T> {
+    with_models(model, |sessions, gpu| job(&mut sessions.main, gpu))
+}
+
+pub(super) fn with_models<T>(
+    model: Model,
+    job: impl Fn(&mut Sessions, bool) -> Result<T>,
+) -> Result<T> {
     let runtime = locate("onnxruntime.dll", false)
         .context("Install ONNX Runtime next to Winshot.exe to use this tool.")?;
     let mut loaded = LOADED.lock().unwrap_or_else(|error| error.into_inner());
     initialize(&runtime).context("Could not load the local ONNX Runtime.")?;
-
-    // For variable shape models recompiling a GPU graph per tile costs more
-    // than CPU inference. Fixed-size networks can use DirectML directly.
-    let device = std::env::var("WINSHOT_VISION_DEVICE")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let use_gpu = match device.as_str() {
-        "cpu" => false,
-        "directml" => true,
-        _ => matches!(model, Model::Background | Model::People),
-    };
-    let use_gpu = use_gpu
-        && !GPU_FAILED.load(Ordering::Relaxed)
-        && runtime.with_file_name("DirectML.dll").is_file();
-    for gpu in [true, false] {
-        if gpu && !use_gpu {
-            continue;
-        }
+    let target = (!GPU_FAILED.load(Ordering::Relaxed))
+        .then(|| devices::preferred(model))
+        .flatten();
+    for gpu in target.into_iter().map(Some).chain([None]) {
         // Take it out, so a failed or panicking job does not leave it for the next one.
-        let ready = loaded.take().filter(|l| l.model == model && l.gpu == gpu);
-        let session = match ready {
-            Some(ready) => Ok(ready.session),
-            None => {
-                open(&path, gpu).with_context(|| format!("Could not load {}.", model.filename()))
-            }
+        let slot = &mut loaded[model as usize];
+        let ready = slot
+            .take()
+            .filter(|l| l.gpu == gpu && l.used.elapsed() < KEEP);
+        let sessions = match ready {
+            Some(ready) => Ok(ready.sessions),
+            None => devices::adapter_index(gpu).and_then(|index| open_models(model, index)),
         };
-        let result = session.and_then(|mut session| Ok((job(&mut session)?, session)));
+        let result = sessions.and_then(|mut s| Ok((job(&mut s, gpu.is_some())?, s)));
         match result {
-            Ok((value, session)) => {
-                // Text loads quickly, and would hold on to 600 MB.
-                if model == Model::Text {
-                    return Ok(value);
-                }
-                *loaded = Some(Loaded {
-                    model,
+            Ok((value, sessions)) => {
+                *slot = Some(Loaded {
                     gpu,
-                    session,
+                    sessions,
                     used: Instant::now(),
                 });
                 drop(loaded);
                 release_when_idle();
                 return Ok(value);
             }
-            Err(_) if gpu => GPU_FAILED.store(true, Ordering::Relaxed),
-            Err(error) => return Err(error),
+            Err(error) => {
+                let Some(gpu) = gpu else {
+                    return Err(error);
+                };
+                GPU_FAILED.store(true, Ordering::Relaxed);
+                log::warn!(target: "winshot_diagnostics", "{} failed ({error:#}); models run on the CPU until Winshot restarts", gpu.name);
+                for slot in loaded.iter_mut() {
+                    if slot.as_ref().is_some_and(|l| l.gpu.is_some()) {
+                        *slot = None;
+                    }
+                }
+            }
         }
     }
     unreachable!("the last attempt always returns")
@@ -305,10 +363,10 @@ fn apply_mask(image: &RgbaImage, mask: &GrayImage) -> Result<RgbaImage> {
 /// Segment the foreground using ISNet. Keep RGB and multiply the existing
 /// alpha by the prediction, so previous transparency is never lost.
 pub fn remove_background(image: &RgbaImage) -> Result<RgbaImage> {
-    const SIDE: usize = 1024;
+    const SIDE: usize = BACKGROUND_SIDE;
     const AREA: usize = SIDE * SIDE;
     check_image(image)?;
-    let mask = with_model(Model::Background, |session| {
+    let mask = with_model(Model::Background, |session, _| {
         let resized = resize_visible(image, SIDE as u32, SIDE as u32);
         let peak = resized
             .pixels()
@@ -336,6 +394,14 @@ pub fn remove_background(image: &RgbaImage) -> Result<RgbaImage> {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn gpu_tiles_use_the_smallest_supported_input() {
+        assert_eq!(gpu_size(200, 400), (960, 544));
+        assert_eq!(gpu_size(960, 544), (960, 544));
+        assert_eq!(gpu_size(961, 50), (1920, 1088));
+        assert_eq!(gpu_size(50, 545), (1920, 1088));
+    }
 
     #[test]
     fn normalized_masks_preserve_prior_transparency() {

@@ -3,8 +3,11 @@
 //! until the final projection onto the source image.
 use crate::{
     Rect,
-    geometry::tiles,
-    inference::{Model, bgr_tile, model_available, run, with_model},
+    geometry::rectangular_tiles,
+    inference::{
+        GPU_LARGE, Model, Sessions, bgr_tile, gpu_size, model_available, run, with_model,
+        with_models,
+    },
     ocr, on_white, resize_visible,
 };
 use anyhow::{Context, Result, ensure};
@@ -15,6 +18,7 @@ const FACE_MEAN: [f32; 3] = [104., 117., 123.];
 const CROP_SIZE: usize = 144;
 const SMALL_FACE: f32 = 32.;
 const SMALL_CONFIDENCE: f32 = 0.9;
+pub(crate) const PEOPLE_SIDE: usize = 640;
 
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
@@ -226,21 +230,75 @@ fn sample(
     }
 }
 
-fn propose(image: &RgbaImage, session: &mut Session) -> Result<Vec<Candidate>> {
+fn double_tile(image: &RgbaImage, tile: Rect, (width, height): (usize, usize)) -> Vec<f32> {
+    let mut input = vec![0.; 3 * width * height];
+    let (b, rest) = input.split_at_mut(width * height);
+    let (g, r) = rest.split_at_mut(width * height);
+    let source_width = image.width() as usize;
+    let pixels = image.as_raw().as_chunks::<4>().0;
+    let mut rows: [_; 3] = std::array::from_fn(|_| vec![[0_u16; 3]; tile.width as usize * 2]);
+
+    // At 2× the taps are always 1/4 and 3/4. Reuse the horizontal interpolation
+    // for both vertical taps and divide by 16 only when writing the tensor.
+    let horizontal = |y: u32, row: &mut [[u16; 3]]| {
+        if y >= image.height() {
+            row.fill([0; 3]);
+            return;
+        }
+        let start = y as usize * source_width;
+        let pixels = &pixels[start..start + source_width];
+        let read = |x: usize| {
+            pixels
+                .get(x)
+                .map_or([0; 3], |&p| on_white(p).map(u16::from))
+        };
+        let start = tile.x as usize;
+        let (mut left, mut center) = (read(start.wrapping_sub(1)), read(start));
+        for (x, pair) in (start + 1..).zip(row.as_chunks_mut::<2>().0) {
+            let right = read(x);
+            for c in 0..3 {
+                pair[0][c] = left[c] + 3 * center[c];
+                pair[1][c] = right[c] + 3 * center[c];
+            }
+            (left, center) = (center, right);
+        }
+    };
+    horizontal(tile.y.wrapping_sub(1), &mut rows[0]);
+    horizontal(tile.y, &mut rows[1]);
+    for y in 0..tile.height as usize {
+        horizontal(tile.y + y as u32 + 1, &mut rows[2]);
+        for (offset, neighbor) in [(0, &rows[0]), (1, &rows[2])] {
+            let start = (2 * y + offset) * width;
+            let span = start..start + neighbor.len();
+            let output = b[span.clone()]
+                .iter_mut()
+                .zip(&mut g[span.clone()])
+                .zip(&mut r[span]);
+            for (((b, g), r), (&[rr, gg, bb], &[rn, gn, bn])) in
+                output.zip(rows[1].iter().zip(neighbor))
+            {
+                *b = f32::from(3 * bb + bn) * (1. / 16.);
+                *g = f32::from(3 * gg + gn) * (1. / 16.);
+                *r = f32::from(3 * rr + rn) * (1. / 16.);
+            }
+        }
+        rows.rotate_left(1);
+    }
+    input
+}
+
+fn propose(image: &RgbaImage, session: &mut Session, gpu: bool) -> Result<Vec<Candidate>> {
     let mut proposals = Vec::new();
-    for tile in tiles(image.width(), image.height(), 960, 64) {
+    let size = if gpu { GPU_LARGE } else { (960, 960) };
+    for tile in rectangular_tiles(image.width(), image.height(), size, 64) {
         let output = (tile.width as usize * 2, tile.height as usize * 2);
-        let (w, h) = (output.0.next_multiple_of(32), output.1.next_multiple_of(32));
-        let mut input = vec![0.; 3 * w * h];
-        sample(
-            image,
-            (tile.x as f32, tile.y as f32),
-            2.,
-            output,
-            (w, h),
-            [0.; 3],
-            &mut input,
-        );
+        let (w, h) = if gpu {
+            let (w, h) = gpu_size(tile.width, tile.height);
+            (w as usize * 2, h as usize * 2)
+        } else {
+            (output.0.next_multiple_of(32), output.1.next_multiple_of(32))
+        };
+        let input = double_tile(image, tile, (w, h));
         let output = run(session, input, 1, w, h)?;
         for stride in [8, 16, 32] {
             let candidates = yunet_output(
@@ -252,7 +310,9 @@ fn propose(image: &RgbaImage, session: &mut Session) -> Result<Vec<Candidate>> {
                 data(&output, &format!("bbox_{stride}"))?,
             )?;
             for face in candidates {
-                if face.w.max(face.h) < SMALL_FACE * 2. {
+                if face.w.max(face.h) < SMALL_FACE * 2.
+                    && (!gpu || face.rect((tile.width * 2, tile.height * 2)).valid())
+                {
                     proposals.push(face.map(tile.x as f32, tile.y as f32, 0.5));
                 }
             }
@@ -267,11 +327,13 @@ fn confirm(
     image: &RgbaImage,
     session: &mut Session,
     chosen: &[Candidate],
+    gpu: bool,
 ) -> Result<Vec<Candidate>> {
     const INPUT: usize = 3 * CROP_SIZE * CROP_SIZE;
     let mut confirmed = Vec::new();
-    for batch in chosen.chunks(64) {
-        let mut inputs = vec![0.0; batch.len() * INPUT];
+    for batch in chosen.chunks(if gpu { 16 } else { 64 }) {
+        let count = if gpu { 16 } else { batch.len() };
+        let mut inputs = vec![0.0; count * INPUT];
         let mut frames = Vec::new();
         for (&face, tensor) in batch.iter().zip(inputs.as_chunks_mut::<INPUT>().0) {
             let side = 3.0 * face.w.max(face.h).max(4.);
@@ -281,9 +343,9 @@ fn confirm(
             sample(image, (x, y), scale, dims, dims, FACE_MEAN, tensor);
             frames.push((x, y, scale));
         }
-        let output = run(session, inputs, batch.len(), CROP_SIZE, CROP_SIZE)?;
+        let output = run(session, inputs, count, CROP_SIZE, CROP_SIZE)?;
         let (offsets, scores) = (data(&output, "loc")?, data(&output, "conf")?);
-        let (m, n) = (offsets.len() / batch.len(), scores.len() / batch.len());
+        let (m, n) = (offsets.len() / count, scores.len() / count);
         for (i, (&proposal, (x, y, scale))) in batch.iter().zip(frames).enumerate() {
             let found = retina_output(
                 CROP_SIZE,
@@ -306,7 +368,12 @@ fn confirm(
     Ok(confirmed)
 }
 
-fn find(image: &RgbaImage, session: &mut Session, candidates: &[Candidate]) -> Result<Vec<Rect>> {
+fn find(
+    image: &RgbaImage,
+    session: &mut Session,
+    candidates: &[Candidate],
+    gpu: bool,
+) -> Result<Vec<Rect>> {
     let mut results = Vec::new();
     let mut ratio = 1_f32;
     loop {
@@ -319,8 +386,14 @@ fn find(image: &RgbaImage, session: &mut Session, candidates: &[Candidate]) -> R
             resized = resize_visible(image, w, h);
             &resized
         };
-        for tile in tiles(w, h, 1920, 400) {
-            let (width, height) = (tile.width.max(32) as usize, tile.height.max(32) as usize);
+        let size = if gpu { GPU_LARGE } else { (1920, 1920) };
+        for tile in rectangular_tiles(w, h, size, 400) {
+            let (width, height) = if gpu {
+                gpu_size(tile.width, tile.height)
+            } else {
+                (tile.width.max(32), tile.height.max(32))
+            };
+            let (width, height) = (width as usize, height as usize);
             let input = bgr_tile(level, tile, (width, height), FACE_MEAN, 1.);
             let output = run(session, input, 1, width, height)?;
             let faces = retina_output(
@@ -333,6 +406,7 @@ fn find(image: &RgbaImage, session: &mut Session, candidates: &[Candidate]) -> R
             results.extend(
                 faces
                     .into_iter()
+                    .filter(|b| !gpu || b.rect((tile.width, tile.height)).valid())
                     .map(|b| b.map(tile.x as f32 * ratio, tile.y as f32 * ratio, ratio))
                     .filter(|b| b.w.max(b.h) >= SMALL_FACE || b.score >= SMALL_CONFIDENCE),
             );
@@ -342,7 +416,7 @@ fn find(image: &RgbaImage, session: &mut Session, candidates: &[Candidate]) -> R
         }
         ratio *= 2.;
     }
-    results.extend(confirm(image, session, candidates)?);
+    results.extend(confirm(image, session, candidates, gpu)?);
     Ok(boxes(results, image.dimensions(), true))
 }
 
@@ -350,9 +424,21 @@ pub(crate) fn detect(image: &RgbaImage) -> Result<Vec<Rect>> {
     if !model_available(Model::Faces) {
         return ocr::windows_faces(image);
     }
-    let small = with_model(Model::SmallFaces, |s| propose(image, s)).unwrap_or_default();
-    with_model(Model::Faces, |s| find(image, s, &small))
+    with_models(Model::Faces, |sessions, gpu| search(image, sessions, gpu))
         .or_else(|error| ocr::windows_faces(image).context(error))
+}
+
+pub(crate) fn search(image: &RgbaImage, sessions: &mut Sessions, gpu: bool) -> Result<Vec<Rect>> {
+    let small = match sessions
+        .small_faces
+        .as_mut()
+        .map(|s| propose(image, s, gpu))
+    {
+        Some(Ok(proposals)) => proposals,
+        Some(Err(error)) if gpu => return Err(error),
+        _ => Vec::new(),
+    };
+    find(image, &mut sessions.main, &small, gpu)
 }
 
 fn person_boxes(prediction: &[f32], scale: f32, dims: (u32, u32)) -> Result<Vec<Rect>> {
@@ -405,8 +491,8 @@ fn add_faces(people: &mut Vec<Rect>, faces: Vec<Rect>, dims: (u32, u32)) {
 }
 
 pub(crate) fn people(image: &RgbaImage) -> Result<Vec<Rect>> {
-    const SIDE: usize = 640;
-    let mut people = with_model(Model::People, |session| {
+    const SIDE: usize = PEOPLE_SIDE;
+    let mut people = with_model(Model::People, |session, _| {
         let scale = SIDE as f32 / image.width().max(image.height()) as f32;
         let dim = |v| ((v as f32 * scale) as u32).clamp(1, SIDE as u32);
         let (width, height) = (dim(image.width()), dim(image.height()));

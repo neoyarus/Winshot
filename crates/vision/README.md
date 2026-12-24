@@ -48,11 +48,15 @@ The library never downloads missing files.
 | `yolox_s.onnx` | Detect people | Return an installation error |
 | `isnet-general-use.onnx` | Remove backgrounds | Return an installation error |
 
-By default the two fixed-size networks try DirectML, while variable-size
-networks use CPU inference. The environment variable `WINSHOT_VISION_DEVICE`
-can select `cpu` or `directml` for diagnostics. After a DirectML failure the
-library retries on the CPU. Each operation releases its model session when
-it finishes.
+Inference starts on the CPU. After startup, Winshot reads
+`%LOCALAPPDATA%\Winshot\inference-device.json` or times each feature on the CPU
+and any available hardware GPUs. A GPU must beat the CPU by more than 10%.
+The cache uses the same format as Winshot 1.0.14.
+
+The environment variable `WINSHOT_VISION_DEVICE` accepts `cpu` or `directml`
+for diagnostics. After a DirectML failure, Winshot retries on the CPU and
+uses it until the next restart. Model sessions expire after 60 seconds of
+inactivity.
 
 ## Verification
 
