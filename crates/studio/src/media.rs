@@ -497,23 +497,12 @@ impl Media {
     }
     fn read(&self, time: f64, key_frames: bool) -> Command {
         let mut command = ffmpeg();
+        // Every thread can hold on to a full-size frame.
         if key_frames {
-            command.args([
-                "-threads",
-                "2",
-                "-filter_threads",
-                "1",
-                "-skip_frame",
-                "nokey",
-                "-noaccurate_seek",
-            ]);
+            command.args(["-threads", "2", "-filter_threads", "1"]);
+            command.args(["-skip_frame", "nokey", "-noaccurate_seek"]);
         } else {
-            // Every decoder frame thread can retain a full-size source frame.
-            let threads = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(4)
-                .to_string();
-            command.args(["-threads", &threads, "-filter_threads", &threads]);
+            command.args(["-threads", "4", "-filter_threads", "4"]);
         }
         if time > 0.0 {
             command.args(["-ss", &format!("{time:.6}")]);
@@ -546,15 +535,8 @@ impl Media {
                     sink: &dyn Fn(usize, Image)|
          -> Result<()> {
             command
-                .args([
-                    "-frames:v",
-                    &limit.to_string(),
-                    "-threads",
-                    "1",
-                    "-f",
-                    "rawvideo",
-                    "pipe:1",
-                ])
+                .args(["-frames:v", &limit.to_string()])
+                .args(["-threads", "1", "-f", "rawvideo", "pipe:1"])
                 .stdout(Stdio::piped());
             let mut process = Process::spawn(command)?;
             let mut pipe = process.child.stdout.take().context("no output pipe")?;
