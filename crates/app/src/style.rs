@@ -43,14 +43,13 @@ pub use fonts::ensure_script_fonts;
 
 pub fn apply(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
-    let dir = fonts::directory();
     let lang = winshot_resources::language();
     let regional = match lang.as_str() {
         "ja" => "YuGothM.ttc",
         "zh-Hans" => "msyh.ttc",
         "zh-Hant" => "msjh.ttc",
         "ko" => "malgun.ttf",
-        "hi" | "bn" | "ta" if dir.join("Nirmala.ttc").is_file() => "Nirmala.ttc",
+        "hi" | "bn" | "ta" if fonts::directory().join("Nirmala.ttc").is_file() => "Nirmala.ttc",
         "hi" | "bn" | "ta" => "Nirmala.ttf",
         "th" => "LeelawUI.ttf",
         _ => "",
@@ -65,10 +64,8 @@ pub fn apply(ctx: &Context) {
         if name.is_empty() {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(dir.join(name)) {
-            fonts
-                .font_data
-                .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+        if let Some(data) = fonts::system_font(name) {
+            fonts.font_data.insert(name.into(), Arc::new(data));
             let entries = fonts.families.entry(family).or_default();
             if priority {
                 entries.insert(0, name.to_owned());
