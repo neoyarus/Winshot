@@ -49,6 +49,31 @@ impl Drop for Handle {
     }
 }
 
+/// Give arguments to an instance that already owns the mutex. The tray still
+/// claims the mutex when a window is unavailable or a restart needs to wait.
+pub(super) fn forward_existing(mutex: &str, title: &str, args: &[String]) -> Result<bool> {
+    if args.iter().any(|arg| arg == RELAUNCH) {
+        return Ok(false);
+    }
+    let handle = Handle(unsafe { OpenMutexW(MUTEX_ALL_ACCESS, 0, wide(mutex).as_ptr()) });
+    if handle.0.is_null() {
+        // An elevated Winshot can still receive WM_COPYDATA.
+        if Error::last_os_error().raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+            return Ok(false);
+        }
+    } else {
+        match unsafe { WaitForSingleObject(handle.0, 0) } {
+            WAIT_TIMEOUT => {}
+            WAIT_OBJECT_0 | WAIT_ABANDONED => {
+                unsafe { ReleaseMutex(handle.0) };
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        }
+    }
+    send(title, &encode(forward_arguments(args.to_vec()))?)
+}
+
 /// Becomes the running instance, or returns `None` once the running one accepted `args`.
 pub fn claim(mutex: &str, title: &str, args: &[String]) -> Result<Option<Instance>> {
     let handle = Handle(unsafe { CreateMutexW(std::ptr::null(), 0, wide(mutex).as_ptr()) });

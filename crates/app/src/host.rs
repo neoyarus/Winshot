@@ -816,6 +816,9 @@ impl Drop for InstallerMutex {
 
 pub fn launch(args: Vec<String>) -> Result<()> {
     let paths = Paths::for_user()?;
+    if Tray::forward_existing(&args).inspect_err(|_| crate::diagnostics::init(&paths.data))? {
+        return Ok(());
+    }
     let loaded = Prefs::load(&paths.settings);
     let prefs = loaded.as_ref().cloned().unwrap_or_default();
     let (tx, inbox) = unbounded();

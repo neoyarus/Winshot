@@ -62,6 +62,10 @@ pub struct Tray {
 }
 
 impl Tray {
+    pub(crate) fn forward_existing(args: &[String]) -> Result<bool> {
+        instance::forward_existing(instance::MUTEX, instance::TITLE, args)
+    }
+
     /// Starts the tray, or returns `None` if Winshot already runs and was given `args`.
     ///
     /// `on_event` is called on the tray's thread and should only pass the request on. It gets
@@ -750,6 +754,24 @@ mod tests {
         let (next, events) = start("forward", &[]);
         assert!(next.unwrap().is_some());
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn early_forwarding_only_sends_to_a_running_instance() -> Result<()> {
+        let name = names("early-forward");
+        let forward = |args: &[String]| instance::forward_existing(&name.mutex, &name.title, args);
+        let command = ["--history".to_owned()];
+        assert!(!forward(&command)?);
+        let (tray, received) = start("early-forward", &[]);
+        let tray = tray?.unwrap();
+        assert!(!forward(&[instance::RELAUNCH.to_owned()])?);
+        assert!(forward(&command)?);
+        assert_eq!(received.recv_timeout(WAIT), Ok(args(&["--history"])));
+        assert!(forward(&[])?);
+        assert_eq!(received.recv_timeout(WAIT), Ok(args(&["--reopen"])));
+        drop(tray);
+        assert!(!forward(&command)?);
+        Ok(())
     }
 
     #[test]
