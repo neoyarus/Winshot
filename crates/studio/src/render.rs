@@ -516,19 +516,17 @@ impl Scene {
         let steps: Vec<_> = transforms
             .iter()
             .map(|t| {
-                (
-                    t.scale as f32,
-                    t.dx as f32,
-                    t.dy as f32,
-                    if kx.max(ky) / t.scale as f32 > 1.25 {
-                        2
-                    } else {
-                        1
-                    },
-                )
+                let scale = t.scale as f32;
+                let offset = if kx.max(ky) / scale > 1.25 {
+                    0.25 / scale
+                } else {
+                    0.0
+                };
+                (scale, t.dx as f32, t.dy as f32, offset)
             })
             .collect();
-        let shade = |x: f32, y: f32, scale: f32, taps: usize| -> Pixel {
+        let sample = |x: f32, y: f32| content.sample(cx + (x - vx) * kx, cy + (y - vy) * ky);
+        let shade = |x: f32, y: f32, scale: f32, offset: f32| -> Pixel {
             let d = if l.background {
                 inside(x, y) * scale
             } else {
@@ -537,14 +535,16 @@ impl Scene {
             let c = coverage(d);
             let mut video = [0f32; 4];
             if c > 0.0 {
-                // Several taps when the recording is shown smaller than it is, or it would shimmer.
-                for i in 0..taps * taps {
-                    let offset = |i: usize| ((i as f32 + 0.5) / taps as f32 - 0.5) / scale;
-                    let (x, y) = (x + offset(i % taps), y + offset(i / taps));
-                    let p = content.sample(cx + (x - vx) * kx, cy + (y - vy) * ky);
-                    (0..4).for_each(|k| video[k] += p[k]);
-                }
-                video = scaled(video, 1.0 / (taps * taps) as f32);
+                // Four taps when shrinking the recording keeps fine detail from shimmering.
+                video = if offset > 0.0 {
+                    let a = sample(x - offset, y - offset);
+                    let b = sample(x + offset, y - offset);
+                    let c = sample(x - offset, y + offset);
+                    let d = sample(x + offset, y + offset);
+                    std::array::from_fn(|i| (a[i] + b[i] + c[i] + d[i]) * 0.25)
+                } else {
+                    sample(x, y)
+                };
                 if border {
                     let edge = coverage((d + line * scale / 2.0).abs() - line * scale / 2.0);
                     video = mix(video, [255.0; 4], edge * 0.22);
@@ -566,8 +566,8 @@ impl Scene {
                 for (column, px) in line.chunks_exact_mut(4).enumerate() {
                     let x = column as f32 + 0.5;
                     let mut sum = [0f32; 4];
-                    for &(scale, dx, dy, taps) in &steps {
-                        let p = shade((x - dx) / scale, (y - dy) / scale, scale, taps);
+                    for &(scale, dx, dy, offset) in &steps {
+                        let p = shade((x - dx) / scale, (y - dy) / scale, scale, offset);
                         (0..4).for_each(|k| sum[k] += p[k] * share);
                     }
                     sum[3] = 255.0;
@@ -921,6 +921,24 @@ mod tests {
 
     fn render(project: &Project, telemetry: &Telemetry, content: &Image, time: f64) -> Image {
         scene(project, telemetry).render(&mut Cache::default(), content, None, time)
+    }
+
+    #[test]
+    fn halving_the_canvas_averages_all_four_source_pixels() {
+        let mut input = flat(32, 24, [0; 3]);
+        for (i, pixel) in input.px.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % 2) as u8, (i / 32 % 2) as u8);
+            pixel[..3].copy_from_slice(&[64 * x, 128 * y, 64 * x * y]);
+        }
+        let scene = Scene::new(
+            &Project::new(1.0, Look::default()),
+            &Telemetry::default(),
+            (32.0, 24.0),
+            Options::export(0.5),
+            Path::new(""),
+        );
+        let output = scene.render(&mut Cache::default(), &input, None, 0.0);
+        assert_eq!(output, flat(16, 12, [32, 64, 16]));
     }
 
     #[test]
