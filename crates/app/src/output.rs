@@ -60,7 +60,7 @@ impl Source {
     pub fn names<'a>(&'a self, prefs: &'a Prefs, video: bool) -> NameContext<'a> {
         NameContext {
             app: &self.app,
-            window: &self.title,
+            window: if video { "" } else { &self.title },
             fallback: if video {
                 storage::DEFAULT_RECORDING_TEMPLATE
             } else {

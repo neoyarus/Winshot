@@ -1,6 +1,7 @@
 //! Frames from Windows Graphics Capture, cropped to the region.
 
 use crate::{
+    StartCancellation,
     clock::SECOND,
     config::Region,
     gpu::{self, Gpu, Readback, box_of},
@@ -14,6 +15,7 @@ use windows::{
         Capture::*,
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
+    Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus,
     Win32::{
         Foundation::RECT,
         Graphics::{Direct3D11::*, Dxgi::Common::*, Dxgi::IDXGIDevice, Gdi::*},
@@ -35,7 +37,11 @@ pub trait Notify: Send + Sync + 'static {
 /// Where frames come from. Tests use a synthetic one.
 pub trait FrameSource {
     fn gpu(&self) -> Option<&Gpu>;
-    fn start(&mut self, notify: std::sync::Arc<dyn Notify>) -> Result<()>;
+    fn start(
+        &mut self,
+        notify: std::sync::Arc<dyn Notify>,
+        cancel: &StartCancellation,
+    ) -> Result<()>;
     /// If separate pointer recording fails the captured picture must include it.
     fn restore_cursor(&mut self) -> Result<()>;
     /// Copies the newest frame into the canvas and returns when it was shown, if there is one.
@@ -225,6 +231,7 @@ pub struct ScreenSource {
     target: Target,
     fps: u32,
     show_cursor: bool,
+    borderless: bool,
     capture: Option<Capture>,
 }
 
@@ -237,7 +244,45 @@ struct Capture {
 }
 
 impl ScreenSource {
-    pub fn new(target: Target, fps: u32, show_cursor: bool) -> Result<Self> {
+    pub fn request_borderless(cancel: &StartCancellation) -> Result<bool> {
+        cancel.check()?;
+        let request = match GraphicsCaptureAccess::RequestAccessAsync(
+            GraphicsCaptureAccessKind::Borderless,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                let code = error.code();
+                log::debug!(target: "winshot_diagnostics", "Borderless screen capture unavailable: {code:?}");
+                return Ok(false);
+            }
+        };
+        let (send, completed) = std::sync::mpsc::channel();
+        if request
+            .when(move |result| {
+                let _ = send.send(result);
+            })
+            .is_err()
+        {
+            return Ok(false);
+        }
+        loop {
+            if cancel.is_cancelled() {
+                let _ = request.Cancel();
+                cancel.check()?;
+            }
+            match completed.recv_timeout(std::time::Duration::from_millis(15)) {
+                Ok(result) => {
+                    return Ok(
+                        result.is_ok_and(|status| status == AppCapabilityAccessStatus::Allowed)
+                    );
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+            }
+        }
+    }
+
+    pub fn new(target: Target, fps: u32, show_cursor: bool, borderless: bool) -> Result<Self> {
         ensure!(
             GraphicsCaptureSession::IsSupported().unwrap_or(false),
             "screen recording needs Windows 10 version 1903 or later and a signed-in desktop"
@@ -247,17 +292,13 @@ impl ScreenSource {
             target,
             fps,
             show_cursor,
+            borderless,
             capture: None,
         })
     }
 
     /// Sets everything up without capturing anything yet.
     fn prepare(&self, notify: std::sync::Arc<dyn Notify>) -> Result<Capture> {
-        // Without this permission Windows draws a yellow border around the screen, which is harmless.
-        let borderless =
-            GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
-                .and_then(|request| request.join())
-                .is_ok();
         unsafe {
             let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
             let item: GraphicsCaptureItem = interop
@@ -274,7 +315,7 @@ impl ScreenSource {
             )?;
             let session = pool.CreateCaptureSession(&item)?;
             session.SetIsCursorCaptureEnabled(self.show_cursor)?;
-            if borderless {
+            if self.borderless {
                 let _ = session.SetIsBorderRequired(false);
             }
             // Only Windows 11 24H2 has this. The engine limits the rate everywhere else.
@@ -314,8 +355,13 @@ impl FrameSource for ScreenSource {
         Ok(())
     }
 
-    fn start(&mut self, notify: std::sync::Arc<dyn Notify>) -> Result<()> {
+    fn start(
+        &mut self,
+        notify: std::sync::Arc<dyn Notify>,
+        cancel: &StartCancellation,
+    ) -> Result<()> {
         let capture = self.prepare(notify)?;
+        cancel.check()?;
         self.capture
             .insert(capture)
             .session
@@ -393,7 +439,7 @@ mod tests {
             return;
         };
         assert_eq!((target.region.width, target.region.height), (100, 100));
-        if let Ok(source) = ScreenSource::new(target, 30, true) {
+        if let Ok(source) = ScreenSource::new(target, 30, true, false) {
             source.prepare(std::sync::Arc::new(Quiet)).unwrap();
         }
     }

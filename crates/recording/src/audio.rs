@@ -97,6 +97,7 @@ impl AudioCapture {
     /// keeps trying to reopen it.
     pub fn start(
         source: Source,
+        cancel: crate::StartCancellation,
         mut sink: impl FnMut(Pcm) + Send + 'static,
         warn: impl Fn(String) + Send + 'static,
     ) -> Result<Self> {
@@ -107,7 +108,7 @@ impl AudioCapture {
             .name(format!("winshot {}", source.name()))
             .spawn(move || {
                 let _com = Com::new();
-                let mut stream = match Stream::open(&source) {
+                let mut stream = match cancel.check().and_then(|()| Stream::open(&source)) {
                     Ok(stream) => {
                         let _ = ready.send(Ok(()));
                         Some(stream)
@@ -223,6 +224,7 @@ impl LevelMeter {
     ) -> Result<Self> {
         let capture = AudioCapture::start(
             Source::Microphone(device),
+            crate::StartCancellation::default(),
             move |pcm| on_level(peak(&pcm.samples)),
             |_| {},
         )?;

@@ -37,8 +37,8 @@ pub use audio::{Device, EndpointMeter, LevelMeter, microphone_id, microphones};
 pub use config::*;
 pub use live_effects::{LiveEffects, OverlayFrame};
 pub use media::{VideoInfo, convert_to_gif, mix_audio, mix_audio_with_progress, video_info};
-pub use recorder::{Interrupted, Recorder};
 pub use policy::set_hardware_encoder_blocklist;
+pub use recorder::{Interrupted, Recorder, StartCancellation};
 pub use sidecar::{
     CameraPlacement, CursorChange, CursorImage, CursorSample, CursorShapes, KeyLabel, Sidecar,
     SidecarInfo,

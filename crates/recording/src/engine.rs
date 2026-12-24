@@ -77,7 +77,10 @@ impl Shared {
         }
     }
 
+    #[track_caller]
     pub fn warn(&self, text: String) {
+        let at = std::panic::Location::caller();
+        log::warn!(target: "winshot_diagnostics", "Recording continued after a capture failure at {}:{}", at.file(), at.line());
         lock(&self.warnings).push(text);
     }
 
@@ -159,7 +162,10 @@ impl Engine {
         shared: Shared,
         messages: Receiver<Message>,
         mut source: Box<dyn FrameSource>,
+        cancel: &crate::StartCancellation,
+        preview: Option<crate::WebcamPreview>,
     ) -> Result<Self> {
+        cancel.check()?;
         let config = &job.config;
         let folder = job.video.parent().context("the file has no folder")?;
         power::check_disk(folder, MIN_FREE_BYTES)?;
@@ -182,7 +188,11 @@ impl Engine {
             height as usize,
             job.scale,
         )));
+        cancel.check()?;
         let inputs = start_inputs(&job, &shared, &effects);
+        cancel.check()?;
+        let camera = start_camera(&job, &shared, &effects, preview, cancel);
+        let inputs = Inputs { camera, ..inputs };
 
         let mut audio = Vec::new();
         let mut tracks = Vec::new();
@@ -195,9 +205,11 @@ impl Engine {
             (config.system_audio, Track::System, Source::System),
         ] {
             if wanted {
+                cancel.check()?;
                 let (sink, warn) = (shared.clone(), shared.clone());
                 audio.push(AudioCapture::start(
                     from,
+                    cancel.clone(),
                     move |pcm| {
                         let _ = sink.sender.try_send(Message::Audio(track, pcm));
                     },
@@ -208,8 +220,9 @@ impl Engine {
         }
 
         check_pointer(&mut job, &shared, inputs.tracker.as_ref(), source.as_mut());
+        cancel.check()?;
         let started = clock::now();
-        source.start(Arc::new(shared.clone()))?;
+        source.start(Arc::new(shared.clone()), cancel)?;
         Ok(Self {
             pacer: Pacer::new(job.config.fps),
             _suspend: power::SuspendWatch::new(shared.clone()),
@@ -563,24 +576,40 @@ fn start_inputs(job: &Job, shared: &Shared, effects: &Arc<Mutex<Effects>>) -> In
             });
     }
 
-    let camera = config.webcam.clone().and_then(|camera| {
+    Inputs {
+        audio: Vec::new(),
+        elevated,
+        hooks,
+        tracker,
+        camera: None,
+    }
+}
+
+fn start_camera(
+    job: &Job,
+    shared: &Shared,
+    effects: &Arc<Mutex<Effects>>,
+    preview: Option<crate::WebcamPreview>,
+    cancel: &crate::StartCancellation,
+) -> Option<Camera> {
+    job.config.webcam.clone().and_then(|camera| {
         let output = match camera.output {
             WebcamOutput::Baked => webcam::Output::Effects(effects.clone()),
             WebcamOutput::SeparateFile => {
                 webcam::Output::File(webcam::separate_file(&camera, &job.video)?)
             }
         };
-        Camera::start(camera, output, region, shared.clone())
-            .inspect_err(|error| shared.warn(format!("The camera was not recorded: {error:#}")))
-            .ok()
-    });
-    Inputs {
-        audio: Vec::new(),
-        elevated,
-        hooks,
-        tracker,
-        camera,
-    }
+        Camera::start(
+            camera,
+            output,
+            job.region,
+            shared.clone(),
+            preview,
+            cancel.clone(),
+        )
+        .inspect_err(|error| shared.warn(format!("The camera was not recorded: {error:#}")))
+        .ok()
+    })
 }
 
 /// Turns a panic in the recording thread into an error.
@@ -601,7 +630,7 @@ mod tests {
         fn gpu(&self) -> Option<&crate::gpu::Gpu> {
             None
         }
-        fn start(&mut self, _: Arc<dyn Notify>) -> Result<()> {
+        fn start(&mut self, _: Arc<dyn Notify>, _: &crate::StartCancellation) -> Result<()> {
             unreachable!()
         }
         fn restore_cursor(&mut self) -> Result<()> {

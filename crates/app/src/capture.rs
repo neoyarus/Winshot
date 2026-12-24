@@ -507,6 +507,7 @@ impl Overlay {
                 self.recording = Some(RecordPanel::new(
                     matches!(self.start.goal, Goal::Capture(Action::Gif)),
                     &host.prefs,
+                    !host.isolated,
                 ))
             }
             Edit::Project | Edit::ProjectAs => {
@@ -904,23 +905,27 @@ impl View for Overlay {
                 match action {
                     RecordAction::Start(gif) => {
                         let options = rec.options;
-                        if let Err(e) = host.check_recording(region) {
-                            host.show_error(e);
-                            return Ok(Flow::Keep);
-                        }
+                        let area = match host.check_recording(region) {
+                            Ok(area) => area,
+                            Err(e) => {
+                                host.show_error(e);
+                                return Ok(Flow::Keep);
+                            }
+                        };
+                        let preview = rec.take_camera();
                         self.remember(host);
                         self.restore(host);
                         platform::desktop_sync();
-                        if let Err(error) = host.start_recording(
-                            region,
+                        host.start_recording(
+                            area,
                             gif,
                             options,
                             self.doc
                                 .as_ref()
                                 .map_or(&self.start.source, |doc| &doc.source),
-                        ) {
-                            host.show_error(error);
-                        }
+                            preview,
+                            self.start.previous,
+                        );
                         return Ok(Flow::Close);
                     }
                     RecordAction::Move(delta) => {

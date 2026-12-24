@@ -175,6 +175,7 @@ pub struct Host {
     pub uploader: Uploader,
     pub suspended: bool,
     pub stop_requested: bool,
+    pub(crate) recording_start: Option<winshot_recording::StartCancellation>,
     pub update_busy: bool,
     pub pending_update: Option<winshot_update::PreparedUpdate>,
     pub(crate) restart_requested: bool,
@@ -221,6 +222,7 @@ impl Host {
             isolated,
             suspended: false,
             stop_requested: false,
+            recording_start: None,
             update_busy: false,
             pending_update: None,
             restart_requested: false,
@@ -556,7 +558,7 @@ impl Host {
             }
         }
         self.quitting = true;
-        self.stop_requested = true;
+        self.stop_recording();
         for p in &mut self.panels {
             if !matches!(p.spec.role, Role::Recording | Role::Progress) {
                 p.closing = true;
@@ -595,6 +597,7 @@ impl Host {
                 }
                 if panel.spec.role == Role::Recording {
                     self.stop_requested = false;
+                    self.recording_start = None;
                     self.refresh();
                     self.set_capture_hidden(false);
                 }

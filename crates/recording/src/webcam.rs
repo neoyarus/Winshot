@@ -79,7 +79,14 @@ pub struct Camera {
 }
 
 impl Camera {
-    pub fn start(config: Webcam, output: Output, region: Region, shared: Shared) -> Result<Self> {
+    pub fn start(
+        config: Webcam,
+        output: Output,
+        region: Region,
+        shared: Shared,
+        preview: Option<preview::WebcamPreview>,
+        cancel: crate::StartCancellation,
+    ) -> Result<Self> {
         let (events, wait) = mpsc::channel();
         let live = LiveCamera::new(&config, region, shared.timeline.clone(), events.clone());
         let mut session = Session {
@@ -91,7 +98,10 @@ impl Camera {
         let thread = thread::Builder::new()
             .name("winshot camera".into())
             .spawn(move || {
-                let result = session.film(&config, events, wait);
+                if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                let result = session.film(&config, events, wait, preview);
                 if let Err(error) = &result {
                     session
                         .shared
@@ -138,6 +148,7 @@ impl Session {
         config: &Webcam,
         events: mpsc::Sender<Event>,
         wait: mpsc::Receiver<Event>,
+        preview: Option<preview::WebcamPreview>,
     ) -> Result<bool> {
         let tap = PreviewTap::start(self.live.clone(), config)
             .inspect_err(|error| {
@@ -146,40 +157,43 @@ impl Session {
             })
             .ok();
         let mut file: Option<(Mp4Writer, usize, usize)> = None;
-        let result = preview::stream(
-            config.device.as_deref(),
-            self.live.stopped(),
-            events,
-            wait,
-            |picture| {
-                let picture = Arc::new(picture);
-                if let Some(tap) = &tap {
-                    tap.offer(&picture);
-                }
-                match &self.output {
-                    Output::Effects(effects) => self.bake(effects, config, &picture),
-                    Output::File(path) => {
-                        let Some(time) = lock(&self.shared.timeline).media(clock::now()) else {
-                            return Ok(());
-                        };
-                        if file.is_none() {
-                            anyhow::ensure!(
-                                !path.exists(),
-                                "the separate camera file already exists"
-                            );
-                            self.partial = true;
-                            file = Some(create_file(path, &picture)?);
-                        }
-                        let (writer, width, height) = file.as_mut().unwrap();
-                        if !writer.is_behind() {
-                            let picture = picture.cover(*width, *height, config.mirror);
-                            writer.push_bgra(&picture.data, *width * 4, time)?;
-                        }
+        let stopped = self.live.stopped();
+        let mut consume = |picture| {
+            let picture = Arc::new(picture);
+            if let Some(tap) = &tap {
+                tap.offer(&picture);
+            }
+            match &self.output {
+                Output::Effects(effects) => self.bake(effects, config, &picture),
+                Output::File(path) => {
+                    let Some(time) = lock(&self.shared.timeline).media(clock::now()) else {
+                        return Ok(());
+                    };
+                    if file.is_none() {
+                        anyhow::ensure!(!path.exists(), "the separate camera file already exists");
+                        self.partial = true;
+                        file = Some(create_file(path, &picture)?);
+                    }
+                    let (writer, width, height) = file.as_mut().unwrap();
+                    if !writer.is_behind() {
+                        let picture = picture.cover(*width, *height, config.mirror);
+                        writer.push_bgra(&picture.data, *width * 4, time)?;
                     }
                 }
-                Ok(())
-            },
-        );
+            }
+            Ok(())
+        };
+        let result = if let Some(preview) = preview {
+            preview.record(&stopped, &mut consume)
+        } else {
+            preview::stream(
+                config.device.as_deref(),
+                stopped,
+                events,
+                wait,
+                &mut consume,
+            )
+        };
         self.live.stop();
         result?;
         let Some((writer, ..)) = file else {
