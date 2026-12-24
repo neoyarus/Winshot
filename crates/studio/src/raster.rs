@@ -232,11 +232,7 @@ pub fn round_rect(r: Rect, radius: f64) -> impl Fn(f32, f32) -> f32 + Sync + Cop
     let (cx, cy, hw, hh, radius) = round_box(r, radius);
     move |x, y| {
         let (qx, qy) = ((x - cx).abs() - hw + radius, (y - cy).abs() - hh + radius);
-        if qx > 0.0 && qy > 0.0 {
-            qx.hypot(qy) - radius
-        } else {
-            qx.max(qy) - radius
-        }
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
     }
 }
 
