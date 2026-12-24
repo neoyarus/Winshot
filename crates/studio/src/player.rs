@@ -417,14 +417,15 @@ mod tests {
             seen.extend(player.take_picture().map(|p| number(&p)));
             (!player.is_playing()).then_some(())
         });
-        seen.extend(player.take_picture().map(|p| number(&p)));
+        // The last frame is drawn after playback has ended.
+        wait("the last frame", || {
+            seen.extend(player.take_picture().map(|p| number(&p)));
+            seen.contains(&89).then_some(())
+        });
         let cut = seen.iter().filter(|n| (16..74).contains(*n)).count();
         // The picture of the earlier seek can still be on its way.
         assert!(cut <= 1, "cut frames were shown: {seen:?}");
-        assert!(
-            seen.iter().any(|n| *n < 16) && seen.contains(&89),
-            "{seen:?}"
-        );
+        assert!(seen.iter().any(|n| *n < 16), "{seen:?}");
         assert!(player.time() > 2.9, "{}", player.time());
         assert!(player.take_error().is_none());
     }
