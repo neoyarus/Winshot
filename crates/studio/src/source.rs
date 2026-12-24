@@ -67,7 +67,7 @@ pub enum Quality {
 
 impl Quality {
     fn budget(self) -> usize {
-        if self == Self::Preview { 192 << 20 } else { 1 }
+        if self == Self::Preview { 288 << 20 } else { 1 }
     }
 }
 
