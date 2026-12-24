@@ -436,7 +436,13 @@ impl Session<'_> {
         });
         let removed = old != self.windows.len();
         if panels.is_empty() {
-            events.exit();
+            if removed {
+                // winit destroys a window with a message to itself. Without
+                // another pass, the last one would stay on screen.
+                events.set_control_flow(ControlFlow::Poll);
+            } else {
+                events.exit();
+            }
             return Ok(());
         }
         for panel in panels {

@@ -321,9 +321,10 @@ pub fn run(args: &[String]) -> Result<()> {
 /// Exercise repeated native event loop sessions on Windows without
 /// bringing a window to the foreground or creating any tray shortcuts.
 fn native_windows(host: &mut Host) -> Result<()> {
+    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindow};
     struct Probe {
         frames: Rc<Cell<u32>>,
-        hwnd: Rc<Cell<bool>>,
+        hwnd: Rc<Cell<HWND>>,
         inner: Box<dyn View>,
     }
     impl View for Probe {
@@ -339,7 +340,7 @@ fn native_windows(host: &mut Host) -> Result<()> {
         }
         fn show(&mut self, ctx: &egui::Context, host: &mut Host) -> Result<Flow> {
             if !host.current_hwnd.is_null() {
-                self.hwnd.set(true);
+                self.hwnd.set(host.current_hwnd);
             }
             self.frames.set(self.frames.get() + 1);
             self.inner.show(ctx, host)?;
@@ -353,7 +354,7 @@ fn native_windows(host: &mut Host) -> Result<()> {
     }
     for i in 0..2 {
         let frames = Rc::new(Cell::new(0));
-        let hwnd = Rc::new(Cell::new(false));
+        let hwnd = Rc::new(Cell::new(std::ptr::null_mut()));
         let inner: Box<dyn View> = if i == 0 {
             Box::new(Settings::default())
         } else {
@@ -370,8 +371,12 @@ fn native_windows(host: &mut Host) -> Result<()> {
         });
         host.session().context("Native UI session failed")?;
         ensure!(
-            hwnd.get() && frames.get() >= 6 && !host.has(Role::Editor),
+            !hwnd.get().is_null() && frames.get() >= 6 && !host.has(Role::Editor),
             "Native view lifecycle failed in session {i}"
+        );
+        ensure!(
+            unsafe { IsWindow(hwnd.get()) } == 0,
+            "A closed window is still open after session {i}"
         );
     }
     // Verify that the native presenter accepts both interactive HUDs and
