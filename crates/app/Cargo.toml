@@ -28,6 +28,7 @@ windows-collections = "0.3"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 log = "0.4"
+memmap2 = "0.9"
 egui-winit = { version = "0.33", default-features = false, features = ["clipboard", "links"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 egui = "0.33"
