@@ -26,13 +26,6 @@ fn main() {
         .skip(1)
         .map(|s| s.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
-    if let Some(result) = winshot_vision::device_timing_worker(&args) {
-        if let Err(error) = result {
-            eprintln!("{error:#}");
-            std::process::exit(1);
-        }
-        return;
-    }
     let init = unsafe { windows_sys::Win32::System::Ole::OleInitialize(std::ptr::null_mut()) };
     let diagnostic = args.first().is_some_and(|s| s == "--selftest");
     let result = if diagnostic {

@@ -58,9 +58,6 @@ impl Host {
             !self.isolated,
             "Live captures are disabled in isolated mode"
         );
-        if let Some(timing) = &self.device_timing {
-            timing.set_busy(true);
-        }
         let layer = matches!(goal, Goal::Layer(_));
         if !layer {
             crate::document::appearance::reset_for_capture(&mut self.prefs);
