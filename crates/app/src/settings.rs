@@ -233,6 +233,12 @@ impl View for Settings {
         host.settings_session
             .offsets
             .insert(self.tab, pane.state.offset.y);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                Id::new("settings shortcut recorder"),
+                self.recorder.is_some(),
+            );
+        });
         let dialog = self.show_dialog(ctx, host);
         picked
             .and(diagnostics)
@@ -256,6 +262,13 @@ impl View for Settings {
 }
 
 impl Settings {
+    pub(crate) fn recording_shortcut(ctx: &Context) -> bool {
+        ctx.data(|data| {
+            data.get_temp(Id::new("settings shortcut recorder"))
+                .unwrap_or(false)
+        })
+    }
+
     fn tabs(&mut self, ui: &mut Ui) {
         let font = FontId::proportional(11.);
         let color = ui.visuals().text_color();

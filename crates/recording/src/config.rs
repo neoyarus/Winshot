@@ -29,6 +29,8 @@ pub struct Config {
     pub highlight_clicks: bool,
     /// Draws pressed shortcuts, such as `Ctrl + C`, into the video.
     pub show_shortcuts: bool,
+    /// Show ordinary keys and held modifiers as well as shortcuts.
+    pub show_all_keystrokes: bool,
     /// Writes `<name>.winshot.json` next to an MP4.
     pub write_sidecar: bool,
     /// Adds shortcut labels to the sidecar. Typed text is never collected.
@@ -54,6 +56,7 @@ impl Default for Config {
             show_cursor: true,
             highlight_clicks: false,
             show_shortcuts: false,
+            show_all_keystrokes: false,
             write_sidecar: true,
             record_shortcuts: false,
             webcam: None,

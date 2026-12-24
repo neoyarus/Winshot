@@ -150,6 +150,14 @@ impl Canvas {
 
         let mut consumed = Vec::new();
         let mut last_move = None;
+        let crop = self.tool == Tool::Crop && self.config.grow_to_fit;
+        let crop_area = map.rect.intersect(ui.clip_rect());
+        let accepts_primary = |pos| {
+            if !crop {
+                return on_canvas;
+            }
+            crop_area.contains(pos) && ctx.layer_id_at(pos).is_none_or(|layer| layer == ui.layer_id())
+        };
         for (i, event) in events.iter().enumerate() {
             if !matches!(event, Event::PointerMoved(_))
                 && let Some(p) = last_move.take()
@@ -166,7 +174,9 @@ impl Canvas {
                 // A stroke needs every point; for anything else the latest one is enough.
                 Event::PointerMoved(p) if matches!(self.gesture, Gesture::Draw(_)) => self.pointer_moved(*p, modifiers),
                 Event::PointerMoved(p) => last_move = Some(*p),
-                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers } if on_canvas => {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }
+                    if accepts_primary(*pos) =>
+                {
                     self.input.pressed = true;
                     // Shortcuts work again after clicking the image, whatever had the keyboard before.
                     ctx.memory_mut(|m| {
@@ -1210,7 +1220,7 @@ impl Canvas {
             return false;
         }
         match key {
-            Key::Delete | Key::Backspace if idle && !self.selection.is_empty() => {
+            Key::Delete | Key::Backspace if idle && modifiers.is_none() && !self.selection.is_empty() => {
                 self.delete_selection();
                 return true;
             }

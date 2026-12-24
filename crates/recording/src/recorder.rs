@@ -213,6 +213,7 @@ impl Recorder {
             scale,
             clicks,
             shortcuts,
+            self.config.show_all_keystrokes,
         ))
     }
 

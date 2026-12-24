@@ -193,6 +193,13 @@ impl Document {
                     Vec2::splat(32.),
                     active,
                 );
+                if cmd == Edit::Move {
+                    let id = copy_guard_id(ctx);
+                    let rect = b.rect.intersect(ui.clip_rect());
+                    ctx.data_mut(|data| {
+                        data.get_temp_mut_or_default::<CopyGuard>(id).move_button = Some(rect);
+                    });
+                }
                 if matches!(
                     cmd,
                     Edit::Translate | Edit::Output(Output::Upload | Output::Save)

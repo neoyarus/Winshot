@@ -261,6 +261,7 @@ pub fn recording_config(prefs: &Prefs, gif: bool) -> Config {
         show_cursor: !editable,
         highlight_clicks: !editable && prefs.flag("recordMouseHighlight", false),
         show_shortcuts: !editable && shortcuts,
+        show_all_keystrokes: shortcuts && prefs.flag("keystrokeShowAll", false),
         write_sidecar: editable,
         record_shortcuts: editable && shortcuts,
         webcam: prefs.flag("recordWebcam", false).then(|| Webcam {
@@ -466,6 +467,25 @@ mod tests {
         );
         let gif = recording_config(&Prefs::default(), true);
         assert!(gif.show_cursor && !gif.write_sidecar);
+    }
+
+    #[test]
+    fn keystroke_mode_only_applies_when_show_keystrokes_is_on() {
+        let mut prefs = Prefs::default();
+        prefs.set("recordKeystroke", true);
+        assert!(!recording_config(&prefs, false).show_all_keystrokes);
+        prefs.set("keystrokeShowAll", true);
+        let editable = recording_config(&prefs, false);
+        assert!(
+            editable.show_all_keystrokes && editable.record_shortcuts && !editable.show_shortcuts
+        );
+        let baked = recording_config(&prefs, true);
+        assert!(baked.show_all_keystrokes && baked.show_shortcuts && !baked.record_shortcuts);
+        prefs.set("recordKeystroke", false);
+        let disabled = recording_config(&prefs, false);
+        assert!(
+            !disabled.show_all_keystrokes && !disabled.show_shortcuts && !disabled.record_shortcuts
+        );
     }
 
     #[test]

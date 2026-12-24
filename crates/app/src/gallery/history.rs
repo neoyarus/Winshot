@@ -949,6 +949,24 @@ mod tests {
                 );
             }
         }
+        for (key, modifiers, expected) in [
+            (Key::Insert, ctrl, None),
+            (Key::Insert, egui::Modifiers::SHIFT, None),
+            (Key::Delete, egui::Modifiers::SHIFT, Some(Command::Delete)),
+            (Key::V, ctrl | egui::Modifiers::ALT, None),
+        ] {
+            let input = egui::RawInput {
+                events: vec![Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                }],
+                ..Default::default()
+            };
+            assert_eq!(run(&mut panel, input), expected);
+        }
     }
 
     #[test]
