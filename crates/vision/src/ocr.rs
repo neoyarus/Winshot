@@ -7,15 +7,12 @@ use std::{
 };
 use windows::{
     Globalization::Language,
-    Graphics::Imaging::{
-        BitmapAlphaMode, BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap,
-    },
+    Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap},
     Media::{FaceAnalysis::FaceDetector, Ocr::OcrEngine},
+    Security::Cryptography::CryptographicBuffer,
     System::UserProfile::GlobalizationPreferences,
-    Win32::System::WinRT::{
-        IMemoryBufferByteAccess, RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
-    },
-    core::{HSTRING, Interface, RuntimeType},
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    core::{HSTRING, RuntimeType},
 };
 use windows_future::{AsyncOperationCompletedHandler, IAsyncOperation};
 
@@ -52,56 +49,19 @@ fn wait<T: RuntimeType + 'static>(op: IAsyncOperation<T>) -> Result<T> {
 }
 
 fn bitmap(image: &RgbaImage) -> Result<SoftwareBitmap> {
-    let bitmap = SoftwareBitmap::CreateWithAlpha(
-        BitmapPixelFormat::Bgra8,
-        i32::try_from(image.width())?,
-        i32::try_from(image.height())?,
-        BitmapAlphaMode::Ignore,
-    )?;
-    {
-        let lock = bitmap.LockBuffer(BitmapBufferAccessMode::Write)?;
-        let plane = lock.GetPlaneDescription(0)?;
-        let reference = lock.CreateReference()?;
-        let access: IMemoryBufferByteAccess = reference.cast()?;
-        let (mut bytes, mut capacity) = (std::ptr::null_mut(), 0);
-        // SAFETY: this pointer remains valid while the bitmap lock and its reference are held.
-        unsafe { access.GetBuffer(&mut bytes, &mut capacity)? };
-        let (start, stride) = (
-            usize::try_from(plane.StartIndex)?,
-            usize::try_from(plane.Stride)?,
-        );
-        let row = image.width() as usize * 4;
-        ensure!(row > 0 && image.height() > 0, "The bitmap is empty.");
-        let span = (image.height() as usize - 1)
-            .checked_mul(stride)
-            .and_then(|n| n.checked_add(row))
-            .context("Bitmap dimensions are too large.")?;
-        ensure!(
-            !bytes.is_null()
-                && row <= stride
-                && start <= capacity as usize
-                && span <= capacity as usize - start,
-            "The Windows bitmap buffer is too small."
-        );
-        // SAFETY: the exclusive write lock covers every byte in the checked span.
-        let target = unsafe { std::slice::from_raw_parts_mut(bytes.add(start), span) };
-        for (from, to) in image
-            .as_raw()
-            .chunks_exact(row)
-            .zip(target.chunks_mut(stride))
-        {
-            for (&pixel, out) in from
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(to[..row].as_chunks_mut::<4>().0)
-            {
-                let [r, g, b] = on_white(pixel);
-                *out = [b, g, r, 255];
-            }
-        }
+    let mut bytes = Vec::with_capacity(image.as_raw().len());
+    for pixel in image.pixels() {
+        let [r, g, b] = on_white(pixel.0);
+        bytes.extend_from_slice(&[b, g, r, 255]);
     }
-    Ok(bitmap)
+    let buffer = CryptographicBuffer::CreateFromByteArray(&bytes)?;
+    Ok(SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+        &buffer,
+        BitmapPixelFormat::Bgra8,
+        image.width() as i32,
+        image.height() as i32,
+        BitmapAlphaMode::Ignore,
+    )?)
 }
 
 #[derive(PartialEq)]
@@ -326,17 +286,19 @@ pub(crate) fn recognize(
 ) -> Result<Vec<Line>> {
     let _guard = Apartment::initialize()?;
     let engine = engines(preferred)?;
-    // Keep the bitmap under 64 MiB even on systems that accept much larger inputs.
+    // A bitmap crosses the WinRT boundary through two temporary buffers.
+    // Keep each under 64 MiB even on systems that accept much larger inputs.
     let limit = OcrEngine::MaxImageDimension()?.clamp(1, 4096);
     let (lines, regions) = std::thread::scope(|scope| {
         let detection = scope.spawn(|| text::detect(image));
-        let fast_limit = limit.min(1600);
         let lines = match pass(&engine[0], image, limit, false) {
             Ok(lines) if !lines.is_empty() => Ok(lines),
-            Ok(lines) if engine.len() == 1 && image.width().max(image.height()) <= fast_limit => {
-                Ok(lines)
-            }
-            _ => pass(engine.get(1).unwrap_or(&engine[0]), image, fast_limit, true),
+            _ => pass(
+                engine.get(1).unwrap_or(&engine[0]),
+                image,
+                limit.min(1600),
+                true,
+            ),
         };
         (lines, detection.join().ok().and_then(Result::ok))
     });
