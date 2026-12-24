@@ -176,13 +176,12 @@ impl View {
 const UV: egui::Rect = egui::Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
 
 fn cut(pixels: PixmapRef<'_>, x: u32, y: u32, w: u32, h: u32) -> ColorImage {
-    let stride = pixels.width() as usize * 4;
-    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
-    for row in y..y + h {
-        let start = row as usize * stride + x as usize * 4;
-        rgba.extend_from_slice(&pixels.data()[start..start + w as usize * 4]);
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    let mut colors = Vec::with_capacity(w * h);
+    for row in pixels.data().as_chunks::<4>().0.chunks_exact(pixels.width() as usize).skip(y).take(h) {
+        colors.extend(row[x..x + w].iter().map(|&[r, g, b, a]| egui::Color32::from_rgba_premultiplied(r, g, b, a)));
     }
-    ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba)
+    ColorImage::new([w, h], colors)
 }
 
 impl Layer {
@@ -300,4 +299,17 @@ impl Drawn {
 /// The spotlights among `annotations`.
 pub(crate) fn spotlights<'a>(annotations: impl Iterator<Item = &'a Arc<Annotation>>) -> Vec<Arc<Annotation>> {
     annotations.filter(|a| a.tool == Tool::Highlight).cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_copies_premultiplied_pixels_from_each_source_row() {
+        let raw: Vec<_> = (0..35).flat_map(|i| [i, 2 * i, 3 * i, 100]).collect();
+        let source = PixmapRef::from_bytes(&raw, 7, 5).unwrap();
+        let expected = [&raw[40..52], &raw[68..80]].concat();
+        assert_eq!(cut(source, 3, 1, 3, 2), ColorImage::from_rgba_premultiplied([3, 2], &expected));
+    }
 }
