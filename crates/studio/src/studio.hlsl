@@ -5,6 +5,7 @@ cbuffer Draw : register(b0) {
 
 Texture2D<float4> source : register(t0);
 Texture2D<float4> artwork : register(t1);
+Texture2D<float4> planes[3] : register(t0);
 SamplerState linear_clamp : register(s0);
 
 float4 vertex(uint id : SV_VertexID) : SV_Position {
@@ -179,4 +180,40 @@ float4 pack_rgb(float4 pixel : SV_Position) : SV_Target {
     if (lane == 0) return float4(a, b.r);
     if (lane == 1) return float4(a.gb, b.rg);
     return float4(a.b, b);
+}
+
+// The weights of swscale's bicubic filter.
+float2 cubic(float2 x) {
+    x = abs(x);
+    return x < 1 ? (1.4 * x - 2.4) * x * x + 1 : x < 2 ? ((3 - 0.6 * x) * x - 4.8) * x + 2.4 : 0;
+}
+
+// A plane's value around `at`. Shrinking by `ratio` averages that many more pixels, as swscale does,
+// which keeps small text readable.
+float resample(Texture2D<float4> plane, float2 at, float2 ratio) {
+    float2 size;
+    plane.GetDimensions(size.x, size.y);
+    float2 reach = max(ratio, 1);
+    float2 first = ceil(at - 2 * reach - 0.5);
+    float2 sum = 0;
+    [loop] for (float y = first.y; y < at.y + 2 * reach.y; y += 2) {
+        float2 rows = cubic((float2(0.5, 1.5) + y - at.y) / reach.y);
+        [loop] for (float x = first.x; x < at.x + 2 * reach.x; x += 2) {
+            float2 columns = cubic((float2(0.5, 1.5) + x - at.x) / reach.x);
+            // The order in which a gather returns its four pixels.
+            float4 weight = columns.xyyx * rows.yyxx;
+            float4 pixels = plane.GatherRed(linear_clamp, (float2(x, y) + 1) / size);
+            sum += float2(dot(pixels, weight), dot(weight, 1));
+        }
+    }
+    return sum.x / sum.y;
+}
+
+float4 convert(float4 pixel : SV_Position) : SV_Target {
+    float2 ratio = args[0].xy;
+    float2 at = pixel.xy * ratio;
+    float y = (resample(planes[0], at, ratio) * 255 - 16) / 219;
+    float u = resample(planes[1], at / 2, ratio / 2) - 128.0 / 255;
+    float v = resample(planes[2], at / 2, ratio / 2) - 128.0 / 255;
+    return float4(y + args[1].x * v, y - args[1].y * u - args[1].z * v, y + args[1].w * u, 1);
 }

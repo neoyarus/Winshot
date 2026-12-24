@@ -1,9 +1,11 @@
 //! The offscreen D3D11 compositor. Each Studio worker owns its immediate context.
 
+use crate::media::Matrix;
 use crate::model::{CensorStyle, CursorAppearance, Rect};
 use crate::raster::{Channels, Image, Pixel, blur_factor, bounds, box_radii, grown, round_box};
 use crate::render::{Cache, Mask, Overlay, Picture, Scene};
 use anyhow::{Context as _, Result, ensure};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 use windows::Win32::{
@@ -11,16 +13,24 @@ use windows::Win32::{
     Graphics::{
         Direct3D::{Fxc::D3DCompile, *},
         Direct3D11::*,
-        Dxgi::Common::*,
+        Dxgi::{Common::*, IDXGIDevice},
     },
 };
-use windows::core::{PCSTR, s};
+use windows::core::{Interface, PCSTR, s};
 
 const RGBA: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+const PLANE: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
 const FLOAT_RGBA: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
 const TEXTURE_LIMIT: usize = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as usize;
 const SPRITE_BUDGET: usize = 64 << 20;
 type Args = [[f32; 4]; 18];
+
+/// A frame of the recording: RGBA, or yuv420p planes and the size to convert them to.
+#[derive(Clone, Copy)]
+pub(crate) enum Content<'a> {
+    Rgba(&'a Image),
+    Yuv(&'a Image, Matrix, [usize; 2]),
+}
 
 #[derive(Clone)]
 struct Texture {
@@ -127,9 +137,10 @@ enum Shader {
     BoxBlur,
     Mask,
     PackRgb,
+    Convert,
 }
 
-const PIXEL_ENTRIES: [PCSTR; 8] = [
+const PIXEL_ENTRIES: [PCSTR; 9] = [
     s!("compose"),
     s!("quad"),
     s!("shape"),
@@ -138,6 +149,7 @@ const PIXEL_ENTRIES: [PCSTR; 8] = [
     s!("box_blur"),
     s!("mask"),
     s!("pack_rgb"),
+    s!("convert"),
 ];
 
 fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
@@ -185,9 +197,9 @@ impl Bytecode {
     fn compile() -> Result<Self> {
         Ok(Self {
             vertex: compile(s!("vertex"), s!("vs_5_0"))?,
-            pixels: PIXEL_ENTRIES
-                .into_iter()
-                .map(|name| compile(name, s!("ps_5_0")))
+            pixels: (0..PIXEL_ENTRIES.len())
+                .into_par_iter()
+                .map(|i| compile(PIXEL_ENTRIES[i], s!("ps_5_0")))
                 .collect::<Result<_>>()?,
         })
     }
@@ -248,6 +260,7 @@ pub(crate) struct Gpu {
     over: ID3D11BlendState,
     dim: ID3D11BlendState,
     mix: ID3D11BlendState,
+    planes: [Option<Texture>; 3],
     video: Option<Texture>,
     webcam: Option<Texture>,
     masked: Option<Texture>,
@@ -346,6 +359,7 @@ impl Gpu {
                 context,
                 pixels,
                 constants,
+                planes: [None, None, None],
                 video: None,
                 webcam: None,
                 masked: None,
@@ -360,14 +374,26 @@ impl Gpu {
         }
     }
 
-    fn upload(&self, texture: &Texture, image: &Image) -> Result<()> {
-        let stride = image.w * 4;
+    /// Whether this is a graphics card and not the software Windows puts in place of a missing one.
+    pub(crate) fn is_card(&self) -> bool {
+        const MICROSOFT: u32 = 0x1414;
+        // SAFETY: These calls only read from the live device.
+        unsafe {
+            self.device
+                .cast::<IDXGIDevice>()
+                .and_then(|device| device.GetAdapter()?.GetDesc())
+                .is_ok_and(|adapter| adapter.VendorId != MICROSOFT)
+        }
+    }
+
+    fn upload(&self, texture: &Texture, px: &[u8], texel: usize) -> Result<()> {
+        let stride = texture.size[0] * texel;
         ensure!(
-            texture.size == [image.w, image.h] && image.px.len() == stride * image.h,
+            px.len() == stride * texture.size[1],
             "Invalid Studio texture data"
         );
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: This is a matching dynamic RGBA texture. Rows fit the mapped pitch and are unmapped before drawing.
+        // SAFETY: This is a dynamic texture with `texel` bytes a pixel. Rows fit the mapped pitch and are unmapped before drawing.
         unsafe {
             self.context.Map(
                 &texture.raw,
@@ -379,9 +405,9 @@ impl Gpu {
             let pitch = mapped.RowPitch as usize;
             let dest = mapped.pData.cast::<u8>();
             if pitch == stride {
-                std::ptr::copy_nonoverlapping(image.px.as_ptr(), dest, image.px.len());
+                std::ptr::copy_nonoverlapping(px.as_ptr(), dest, px.len());
             } else {
-                for (y, row) in image.px.chunks_exact(stride).enumerate() {
+                for (y, row) in px.chunks_exact(stride).enumerate() {
                     std::ptr::copy_nonoverlapping(row.as_ptr(), dest.add(y * pitch), stride);
                 }
             }
@@ -422,13 +448,13 @@ impl Gpu {
         Ok(texture)
     }
 
-    fn pass(
+    fn pass<const N: usize>(
         &self,
         target: &Texture,
         area: Rect,
         shader: Shader,
         args: &Args,
-        inputs: [Option<&Texture>; 2],
+        inputs: [Option<&Texture>; N],
         blend: Blend,
     ) -> Result<()> {
         let [w, h] = target.size;
@@ -474,10 +500,54 @@ impl Gpu {
             context.PSSetShader(&self.pixels[shader as usize], None);
             context.PSSetShaderResources(0, Some(&inputs.map(|t| t.and_then(|t| t.view.clone()))));
             context.Draw(3, 0);
-            context.PSSetShaderResources(0, Some(&[None, None]));
+            context.PSSetShaderResources(0, Some(&[const { None }; N]));
             context.OMSetRenderTargets(None, None);
         }
         Ok(())
+    }
+
+    /// Converts and scales a frame into the texture that censors are drawn on.
+    fn convert(&mut self, image: &Image, matrix: Matrix, size: [usize; 2]) -> Result<Texture> {
+        let (w, h) = (image.w, image.h);
+        ensure!(
+            image.px.len() == w * h * 3 / 2,
+            "Invalid Studio texture data"
+        );
+        let (luma, chroma) = image.px.split_at(w * h);
+        let (u, v) = chroma.split_at(w * h / 4);
+        let mut inputs = [const { None }; 3];
+        for (i, px) in [luma, u, v].into_iter().enumerate() {
+            let size = if i == 0 { [w, h] } else { [w / 2, h / 2] };
+            let plane = Texture::fit(
+                &mut self.planes[i],
+                &self.device,
+                size,
+                PLANE,
+                D3D11_USAGE_DYNAMIC,
+            )?;
+            self.upload(&plane, px, 1)?;
+            inputs[i] = Some(plane);
+        }
+        let video = Texture::fit(
+            &mut self.masked,
+            &self.device,
+            size,
+            RGBA,
+            D3D11_USAGE_DEFAULT,
+        )?;
+        let mut args = Args::default();
+        args[0][0] = w as f32 / size[0] as f32;
+        args[0][1] = h as f32 / size[1] as f32;
+        args[1] = matrix;
+        self.pass(
+            &video,
+            Rect::new(0.0, 0.0, size[0] as f64, size[1] as f64),
+            Shader::Convert,
+            &args,
+            inputs.each_ref().map(Option::as_ref),
+            Blend::Replace,
+        )?;
+        Ok(video)
     }
 
     fn censor(&mut self, video: &Texture, mask: Mask) -> Result<()> {
@@ -573,13 +643,12 @@ impl Gpu {
         &mut self,
         scene: &Scene,
         cache: &mut Cache,
-        input: &Image,
         video: &Texture,
         output: &Texture,
         time: f64,
     ) -> Result<()> {
         let layout = scene.layout;
-        let comp = scene.composition(input, scene.camera(time), time);
+        let comp = scene.composition(video.size, scene.camera(time), time);
         let mut args = Args::default();
         args[0] = [
             comp.steps.len() as f32,
@@ -655,7 +724,7 @@ impl Gpu {
                             RGBA,
                             D3D11_USAGE_DYNAMIC,
                         )?;
-                        self.upload(&webcam, image)?;
+                        self.upload(&webcam, &image.px, 4)?;
                         webcam
                     }
                 };
@@ -737,41 +806,47 @@ impl Gpu {
         &mut self,
         scene: &Scene,
         cache: &mut Cache,
-        content: &Image,
+        content: Content<'_>,
         webcam: Option<&Image>,
         time: f64,
         readback: (usize, Channels),
     ) -> Result<()> {
-        let size = [content.w, content.h];
-        let mut video = Texture::fit(
-            &mut self.video,
-            &self.device,
-            size,
-            RGBA,
-            D3D11_USAGE_DYNAMIC,
-        )?;
-        self.upload(&video, content)?;
+        let mut video = match content {
+            Content::Rgba(image) => {
+                let video = Texture::fit(
+                    &mut self.video,
+                    &self.device,
+                    [image.w, image.h],
+                    RGBA,
+                    D3D11_USAGE_DYNAMIC,
+                )?;
+                self.upload(&video, &image.px, 4)?;
+                video
+            }
+            Content::Yuv(planes, matrix, size) => self.convert(planes, matrix, size)?,
+        };
+        let [w, h] = video.size;
         let mut masks = scene
-            .masks(content.w, content.h, time)
+            .masks(w, h, time)
             .filter(|m| {
-                let (x0, y0, x1, y1) = bounds(m.area, content.w, content.h);
+                let (x0, y0, x1, y1) = bounds(m.area, w, h);
                 x0 < x1 && y0 < y1
             })
             .peekable();
-        if masks.peek().is_some() {
+        if masks.peek().is_some() && matches!(content, Content::Rgba(_)) {
             let masked = Texture::fit(
                 &mut self.masked,
                 &self.device,
-                size,
+                video.size,
                 RGBA,
                 D3D11_USAGE_DEFAULT,
             )?;
             // SAFETY: Both unmapped RGBA textures have the same dimensions and neither is bound.
             unsafe { self.context.CopyResource(&masked.raw, &video.raw) };
-            for mask in masks {
-                self.censor(&masked, mask)?;
-            }
             video = masked;
+        }
+        for mask in masks {
+            self.censor(&video, mask)?;
         }
         let size = [scene.layout.width as usize, scene.layout.height as usize];
         let output = Texture::fit(
@@ -781,7 +856,7 @@ impl Gpu {
             RGBA,
             D3D11_USAGE_DEFAULT,
         )?;
-        self.compose(scene, cache, content, &video, &output, time)?;
+        self.compose(scene, cache, &video, &output, time)?;
         scene.overlays(cache, webcam, scene.camera(time), time, &mut |overlay| {
             self.overlay(&output, overlay)
         })?;
