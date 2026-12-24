@@ -1201,7 +1201,7 @@ mod tests {
         for index in 0..2 {
             let audio = Track::decode(&rendered, Some(index), &NEVER).unwrap();
             assert!((audio.len() as f64 / RATE as f64 - 2.5).abs() < 0.05);
-            let peaks = audio.peaks(5, 2.5, &NEVER).unwrap();
+            let peaks = audio.peaks(5, 2.5).unwrap();
             assert!(peaks[1] > 0.2 && peaks[4] < 0.02);
         }
     }
