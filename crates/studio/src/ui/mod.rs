@@ -169,6 +169,7 @@ pub struct Studio {
     focus_text: bool,
     swatches: Option<Swatches>,
     wallpapers: Vec<(PathBuf, Option<TextureHandle>)>,
+    wallpapers_requested: bool,
     families: Vec<String>,
 
     events: (Sender<Event>, Receiver<Event>),
@@ -287,6 +288,7 @@ impl Studio {
             focus_text: false,
             swatches: None,
             wallpapers: vec![],
+            wallpapers_requested: false,
             families: vec![crate::text::SYSTEM_FONT.into()],
             events: channel(),
             closing: Arc::new(AtomicBool::new(false)),
@@ -489,10 +491,20 @@ impl Studio {
                 }
             });
         }
+        self.wallpapers = wallpaper_files().into_iter().map(|p| (p, None)).collect();
+        let post = self.post(ctx);
+        std::thread::spawn(move || post.send(Event::Families(crate::text::families())));
+    }
+
+    /// Dozens of 4K pictures, so only once the wallpaper picker is on screen.
+    fn load_wallpapers(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.wallpapers_requested, true) {
+            return;
+        }
+        let paths: Vec<_> = self.wallpapers.iter().map(|w| w.0.clone()).collect();
         let (post, closing) = (self.post(ctx), self.closing.clone());
         std::thread::spawn(move || {
-            post.send(Event::Families(crate::text::families()));
-            for path in wallpaper_files() {
+            for path in paths {
                 if closing.load(Ordering::Relaxed) {
                     return;
                 }
@@ -527,7 +539,9 @@ impl Studio {
                 Event::Families(families) => self.families = families,
                 Event::Wallpaper(path, image) => {
                     let texture = ctx.load_texture("studio wallpaper", image, Default::default());
-                    self.wallpapers.push((path, Some(texture)));
+                    if let Some(entry) = self.wallpapers.iter_mut().find(|w| w.0 == path) {
+                        entry.1 = Some(texture);
+                    }
                 }
                 Event::Picked(dialog, path) => {
                     if self

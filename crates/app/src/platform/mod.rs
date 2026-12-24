@@ -482,3 +482,74 @@ mod tests {
         }
     }
 }
+
+pub fn thread_id() -> u32 {
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+/// Ends another thread's `wait_for` early, so it looks again.
+pub fn wake(thread: u32) {
+    unsafe { PostThreadMessageW(thread, WM_NULL, 0, 0) };
+}
+/// Wait until `ready` returns something, and answer window messages meanwhile. winit keeps a
+/// hidden window on this thread. If it stopped answering, Winshot could not be closed for an
+/// update or a shutdown, and it would hold up programs that notify every window.
+pub fn wait_for<T>(limit: std::time::Duration, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = std::time::Instant::now();
+    loop {
+        unsafe {
+            let mut message = std::mem::zeroed();
+            while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        if let Some(value) = ready() {
+            return Some(value);
+        }
+        let left = limit.checked_sub(start.elapsed())?;
+        // Rounded up, so that the last wait does not end just before the limit.
+        let left = left.as_millis().min(60_000) as u32 + 1;
+        unsafe { MsgWaitForMultipleObjectsEx(0, null(), left, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_idle_thread_answers_messages_and_wakes_for_work() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (work, inbox) = crossbeam_channel::unbounded();
+        let idle = std::thread::spawn(move || unsafe {
+            let class = windows_sys::core::w!("STATIC");
+            let none = null_mut();
+            let hwnd = CreateWindowExW(0, class, null(), 0, 0, 0, 0, 0, none, none, none, null());
+            tx.send((hwnd as usize, thread_id())).unwrap();
+            let value = wait_for(Duration::from_secs(20), || inbox.try_recv().ok());
+            assert_eq!(wait_for(Duration::from_millis(30), || None::<()>), None);
+            DestroyWindow(hwnd);
+            value
+        });
+        let (hwnd, thread) = rx.recv().unwrap();
+        let mut result = 0;
+        let answered = unsafe {
+            SendMessageTimeoutW(
+                hwnd as HWND,
+                WM_QUERYENDSESSION,
+                0,
+                0,
+                SMTO_NORMAL,
+                5000,
+                &mut result,
+            )
+        };
+        assert_eq!((answered, result), (1, 1));
+        let start = Instant::now();
+        work.send(7).unwrap();
+        wake(thread);
+        assert_eq!(idle.join().unwrap(), Some(7));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}

@@ -152,6 +152,7 @@ type Completion = Box<dyn FnOnce(&mut Host) -> Result<()> + Send>;
 #[derive(Clone)]
 struct Bus {
     tx: Sender<Completion>,
+    ui_thread: u32,
     current: Arc<Mutex<Option<EventLoopProxy<Wake>>>>,
 }
 impl Bus {
@@ -160,6 +161,8 @@ impl Bus {
             let ctx = self.current.lock().unwrap().clone();
             if let Some(proxy) = ctx {
                 let _ = proxy.send_event(Wake::Inbox);
+            } else {
+                platform::wake(self.ui_thread);
             }
         }
     }
@@ -208,6 +211,7 @@ impl Host {
         let (tx, inbox) = unbounded();
         let bus = Bus {
             tx,
+            ui_thread: platform::thread_id(),
             current: Default::default(),
         };
         let uploader = Uploader::new(Arc::new(FileSecretStore::new(
@@ -677,10 +681,10 @@ impl Host {
             if self.panels.is_empty() {
                 let now = Instant::now();
                 let wait = rest.map_or(Duration::from_secs(60), |at| at - now);
-                match self.inbox.recv_timeout(wait) {
-                    Ok(next) => self.receive(next),
-                    Err(_) if rest.take().is_some() => self.gpu.renew(),
-                    Err(_) => {}
+                match platform::wait_for(wait, || self.inbox.try_recv().ok()) {
+                    Some(next) => self.receive(next),
+                    None if rest.take().is_some() => self.gpu.renew(),
+                    None => {}
                 }
             } else {
                 self.session()?;
@@ -817,6 +821,7 @@ pub fn launch(args: Vec<String>) -> Result<()> {
     let (tx, inbox) = unbounded();
     let bus = Bus {
         tx,
+        ui_thread: platform::thread_id(),
         current: Default::default(),
     };
     let send = bus.clone();

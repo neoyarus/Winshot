@@ -466,7 +466,13 @@ impl Media {
 
     /// An FFmpeg command that starts reading at `time`.
     fn read_from(&self, time: f64) -> Command {
+        self.read(time, false)
+    }
+    fn read(&self, time: f64, key_frames: bool) -> Command {
         let mut command = ffmpeg();
+        if key_frames {
+            command.args(["-threads", "2", "-skip_frame", "nokey", "-noaccurate_seek"]);
+        }
         if time > 0.0 {
             command.args(["-ss", &format!("{time:.6}")]);
         }
@@ -488,7 +494,15 @@ impl Media {
     ) -> Result<()> {
         let width =
             ((height as f64 * self.width / self.height).round() as usize).clamp(2, height * 6);
-        let read = |mut command: Command, first: usize, limit: usize| -> Result<()> {
+        let every = |step: f64| {
+            let scale = self.to_rgba(width, height);
+            format!("fps={:.6}:start_time=0,{scale}", 1.0 / step)
+        };
+        let read = |mut command: Command,
+                    first: usize,
+                    limit: usize,
+                    sink: &dyn Fn(usize, Image)|
+         -> Result<()> {
             command
                 .args(["-frames:v", &limit.to_string(), "-f", "rawvideo", "pipe:1"])
                 .stdout(Stdio::piped());
@@ -507,16 +521,33 @@ impl Media {
         let step = self.duration / count as f64;
         // Reading a short video once is quicker than seeking in it for every picture.
         if self.duration <= 90.0 {
+            // Decoding only key frames takes a few percent of the time. Winshot's own videos
+            // have one every second. If there turn out to be too few, use every frame.
+            let mut command = self.read(0.0, true);
+            command.args(["-vf", &every(step)]);
+            let images = std::sync::Mutex::new(Vec::with_capacity(count));
+            read(command, 0, count, &|_, image| {
+                images.lock().unwrap().push(image)
+            })?;
+            let mut images = images.into_inner().unwrap();
+            let changes = images.windows(2).filter(|w| w[0].px != w[1].px).count();
+            if !images.is_empty() && (changes + 1) * 2 >= count {
+                // Nothing follows the last key frame, so it stands for the rest.
+                images.resize_with(count, || Image::new(0, 0));
+                for i in 1..count {
+                    if images[i].px.is_empty() {
+                        images[i] = images[i - 1].clone();
+                    }
+                }
+                images
+                    .into_iter()
+                    .enumerate()
+                    .for_each(|(i, image)| sink(i, image));
+                return Ok(());
+            }
             let mut command = self.read_from(0.0);
-            command.args([
-                "-vf",
-                &format!(
-                    "fps={:.6}:start_time=0,{}",
-                    1.0 / step,
-                    self.to_rgba(width, height)
-                ),
-            ]);
-            return read(command, 0, count);
+            command.args(["-vf", &every(step)]);
+            return read(command, 0, count, &sink);
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -528,9 +559,9 @@ impl Media {
                             if i >= count {
                                 return Ok(());
                             }
-                            let mut command = self.read_from((i as f64 + 0.5) * step);
+                            let mut command = self.read((i as f64 + 0.5) * step, true);
                             command.args(["-vf", &self.to_rgba(width, height)]);
-                            read(command, i, 1)?;
+                            read(command, i, 1, &sink)?;
                         }
                     })
                 })

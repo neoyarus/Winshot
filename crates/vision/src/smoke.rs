@@ -124,3 +124,22 @@ fn native_scroll_geometry_and_selection_bounds() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the models and ONNX Runtime"]
+fn a_loaded_model_is_used_again_from_another_thread() -> Result<()> {
+    let image = RgbaImage::from_fn(640, 480, |x, y| {
+        Rgba([(x / 3) as u8, (y / 2) as u8, 90, 255])
+    });
+    let time = || {
+        let (start, picture) = (std::time::Instant::now(), image.clone());
+        let result = std::thread::spawn(move || remove_background(&picture)).join();
+        (result.unwrap(), start.elapsed())
+    };
+    let (first, loading) = time();
+    let (second, ready) = time();
+    assert_eq!(first?.as_raw(), second?.as_raw());
+    assert!(ready < loading, "{ready:?} after {loading:?}");
+    println!("{loading:?} with loading, {ready:?} without");
+    Ok(())
+}

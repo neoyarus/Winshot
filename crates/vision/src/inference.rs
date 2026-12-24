@@ -1,6 +1,5 @@
 //! The optional native ONNX runtime is loaded on the first model request.
-//! Sessions live for a single operation, including all its tiles. This lets
-//! the tray process return the working tensors to the OS immediately.
+//! The last session stays for a minute, then its memory goes back to the OS.
 use crate::{Rect, check_image, on_white, resize_visible};
 use anyhow::{Context, Result, ensure};
 use image::{
@@ -21,6 +20,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +80,38 @@ pub fn model_available(model: Model) -> bool {
     locate(model.filename(), true).is_some() && locate("onnxruntime.dll", false).is_some()
 }
 
-static INFERENCE: Mutex<()> = Mutex::new(());
+/// The last model stays loaded for a while, because loading it can take longer than using it.
+/// ISNet alone can need over a gigabyte, so there is never more than one.
+static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
+const KEEP: Duration = Duration::from_secs(60);
+struct Loaded {
+    model: Model,
+    gpu: bool,
+    session: Session,
+    used: Instant,
+}
+
+fn release_when_idle() {
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    if WATCHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            let mut loaded = LOADED.lock().unwrap_or_else(|error| error.into_inner());
+            let left = loaded
+                .as_ref()
+                .and_then(|l| KEEP.checked_sub(l.used.elapsed()));
+            let Some(left) = left else {
+                *loaded = None;
+                WATCHING.store(false, Ordering::Release);
+                return;
+            };
+            drop(loaded);
+            std::thread::sleep(left + Duration::from_millis(10));
+        }
+    });
+}
 static GPU_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn initialize(file: &Path) -> Result<()> {
@@ -145,8 +176,7 @@ pub(crate) fn with_model<T>(model: Model, job: impl Fn(&mut Session) -> Result<T
     })?;
     let runtime = locate("onnxruntime.dll", false)
         .context("Install ONNX Runtime next to Winshot.exe to use this tool.")?;
-    // ISNet alone can require over a gigabyte. Avoid multiple live sessions.
-    let _gate = INFERENCE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut loaded = LOADED.lock().unwrap_or_else(|error| error.into_inner());
     initialize(&runtime).context("Could not load the local ONNX Runtime.")?;
 
     // For variable shape models recompiling a GPU graph per tile costs more
@@ -159,21 +189,43 @@ pub(crate) fn with_model<T>(model: Model, job: impl Fn(&mut Session) -> Result<T
         "directml" => true,
         _ => matches!(model, Model::Background | Model::People),
     };
-    if use_gpu
+    let use_gpu = use_gpu
         && !GPU_FAILED.load(Ordering::Relaxed)
-        && runtime.with_file_name("DirectML.dll").is_file()
-    {
-        let result = open(&path, true)
-            .map_err(anyhow::Error::from)
-            .and_then(|mut session| job(&mut session));
-        if result.is_ok() {
-            return result;
+        && runtime.with_file_name("DirectML.dll").is_file();
+    for gpu in [true, false] {
+        if gpu && !use_gpu {
+            continue;
         }
-        GPU_FAILED.store(true, Ordering::Relaxed);
+        // Take it out, so a failed or panicking job does not leave it for the next one.
+        let ready = loaded.take().filter(|l| l.model == model && l.gpu == gpu);
+        let session = match ready {
+            Some(ready) => Ok(ready.session),
+            None => {
+                open(&path, gpu).with_context(|| format!("Could not load {}.", model.filename()))
+            }
+        };
+        let result = session.and_then(|mut session| Ok((job(&mut session)?, session)));
+        match result {
+            Ok((value, session)) => {
+                // Text loads quickly, and would hold on to 600 MB.
+                if model == Model::Text {
+                    return Ok(value);
+                }
+                *loaded = Some(Loaded {
+                    model,
+                    gpu,
+                    session,
+                    used: Instant::now(),
+                });
+                drop(loaded);
+                release_when_idle();
+                return Ok(value);
+            }
+            Err(_) if gpu => GPU_FAILED.store(true, Ordering::Relaxed),
+            Err(error) => return Err(error),
+        }
     }
-    let mut session =
-        open(&path, false).with_context(|| format!("Could not load {}.", model.filename()))?;
-    job(&mut session)
+    unreachable!("the last attempt always returns")
 }
 
 pub(crate) fn run(

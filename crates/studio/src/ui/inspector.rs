@@ -215,6 +215,9 @@ impl Studio {
     }
 
     fn background_panel(&mut self, ui: &mut Ui) {
+        if self.doc.project.look.frame.background.kind == BackgroundKind::Wallpaper {
+            self.load_wallpapers(ui.ctx());
+        }
         let frame = &mut self.doc.project.look.frame;
         toggle(
             ui,
