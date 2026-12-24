@@ -108,10 +108,22 @@ impl Region {
                 && self.y as u64 + self.h as u64 <= image.height() as u64,
             "Selection is outside the capture"
         );
-        Ok(
-            image::imageops::crop_imm(image, self.x as u32, self.y as u32, self.w, self.h)
-                .to_image(),
-        )
+        let stride = image.width() as usize * 4;
+        let left = self.x as usize * 4;
+        let width = self.w as usize * 4;
+        let height = self.h as usize;
+        let mut pixels = Vec::with_capacity(width * height);
+        for row in image
+            .as_raw()
+            .chunks_exact(stride)
+            .skip(self.y as usize)
+            .take(height)
+        {
+            pixels.extend_from_slice(&row[left..left + width]);
+        }
+        let mut cropped = RgbaImage::from_raw(self.w, self.h, pixels).expect("complete rows");
+        cropped.set_color_space(image.color_space())?;
+        Ok(cropped)
     }
 }
 
@@ -615,6 +627,22 @@ mod tests {
             Region::new(4, 4, 6, 6).crop(&img).unwrap().dimensions(),
             (6, 6)
         );
+    }
+    #[test]
+    fn crop_preserves_rgba_rows_and_color_space() -> Result<()> {
+        let mut img = RgbaImage::from_fn(13, 11, |x, y| {
+            image::Rgba([x as u8, y as u8, (x + y) as u8, (x * y) as u8])
+        });
+        img.set_color_space(image::metadata::Cicp::SRGB_LINEAR)?;
+        for area in [Region::new(4, 3, 9, 8), Region::new(0, 0, 13, 11)] {
+            let crop = area.crop(&img)?;
+            let expected =
+                image::imageops::crop_imm(&img, area.x as u32, area.y as u32, area.w, area.h)
+                    .to_image();
+            assert_eq!(crop.as_raw(), expected.as_raw());
+            assert_eq!(crop.color_space(), expected.color_space());
+        }
+        Ok(())
     }
     #[test]
     fn ignores_undefined_gdi_alpha() {
