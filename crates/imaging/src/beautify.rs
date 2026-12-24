@@ -309,9 +309,9 @@ fn cover(image: &RgbaImage, w: u32, h: u32, blur: f32) -> RgbaImage {
             }
         }
     }
-    let mut blurred = imageops::fast_blur(&input, sigma);
+    blur_background(&mut input, sigma);
     if transparent {
-        for p in blurred.pixels_mut() {
+        for p in input.pixels_mut() {
             let a = p[3] as u16;
             for c in &mut p.0[..3] {
                 *c = (*c as u16 * 255 + a / 2)
@@ -321,7 +321,28 @@ fn cover(image: &RgbaImage, w: u32, h: u32, blur: f32) -> RgbaImage {
             }
         }
     }
-    if reduced { blurred } else { resample(&blurred) }
+    if reduced { input } else { resample(&input) }
+}
+
+fn blur_background(image: &mut RgbaImage, sigma: f32) {
+    // Match image::fast_blur's odd box radii for existing Beautify projects.
+    let variance = sigma.powi(2);
+    let mut lower = (12.0 * variance / 3.0 + 1.0).sqrt().floor();
+    if lower % 2.0 == 0.0 {
+        lower -= 1.0;
+    }
+    let lower_passes =
+        (0.75 * (lower + 3.0) - 3.0 * variance * (lower + 1.0).recip()).round() as usize;
+    let radii = std::array::from_fn(|pass| {
+        let size = if pass < lower_passes {
+            lower
+        } else {
+            lower + 2.0
+        };
+        ((size as usize).saturating_sub(1) / 2) | 1
+    });
+    let width = image.width() as usize;
+    crate::blur::box_blur_rgba(image.as_mut(), width, radii);
 }
 
 #[derive(Clone, Copy)]
@@ -865,6 +886,24 @@ mod tests {
                         assert!(!corner.image.is_empty());
                     }
                 }
+            }
+        }
+    }
+    #[test]
+    fn background_blur_matches_existing_radius_and_alpha_rounding() {
+        for (w, h) in [(1, 127), (11, 399), (137, 91)] {
+            let image = RgbaImage::from_fn(w, h, |x, y| {
+                let a = (x * 177 + y * 63) as u8;
+                Rgba([a / 5, a / 2, a, a])
+            });
+            for sigma in [0.1, 0.5, 1.75, 2.4, 5., 9.2, 30., 50.] {
+                let mut actual = image.clone();
+                blur_background(&mut actual, sigma);
+                assert_eq!(
+                    actual,
+                    imageops::fast_blur(&image, sigma),
+                    "{w}×{h}, sigma {sigma}"
+                );
             }
         }
     }
