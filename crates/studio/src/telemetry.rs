@@ -9,6 +9,7 @@ pub(crate) use mstl::{session_directory, session_take};
 pub(crate) use placement::CameraTrack;
 use serde::Deserialize;
 pub(crate) use shapes::CursorImages;
+pub(crate) use shapes::Sprite;
 use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 

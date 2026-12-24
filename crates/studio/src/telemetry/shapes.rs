@@ -14,9 +14,9 @@ const MAX_PNG: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Sprite {
-    image: Image,
-    hot: [f32; 2],
-    size: [f32; 2],
+    pub(crate) image: Arc<Image>,
+    pub(crate) hot: [f32; 2],
+    pub(crate) size: [f32; 2],
 }
 
 impl Sprite {
@@ -73,11 +73,11 @@ impl Sprite {
             }
         }
         Some(Self {
-            image: Image {
+            image: Arc::new(Image {
                 w: w as usize,
                 h: h as usize,
                 px,
-            },
+            }),
             size,
             hot,
         })

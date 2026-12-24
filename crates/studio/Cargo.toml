@@ -10,9 +10,10 @@ winshot-resources = { path = "../resources" }
 winshot-storage = { path = "../storage" }
 anyhow = "1"
 base64 = "0.22"
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 cosmic-text = "0.14"
 cpal = "0.16"
-egui = "0.33"
+egui = { version = "0.33", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 memmap2 = "0.9"
 rayon = "1.11"
@@ -31,6 +32,7 @@ winshot-recording = { path = "../recording" }
 windows = { version = "0.62", features = [
   "Win32_Foundation", "Win32_Globalization", "Win32_Media_Audio", "Win32_Media_Speech", "Win32_System_Com",
   "Win32_System_Ole", "Win32_System_Variant", "Win32_Storage_FileSystem",
+  "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common",
 ] }
 
 [lib]

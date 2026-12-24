@@ -4,7 +4,7 @@ use crate::model::*;
 use crate::raster::*;
 use crate::scene::{Camera, CameraPath, Layout, Transform};
 use crate::telemetry::{
-    CameraTrack, Click, CursorImages, CursorTrack, Key, Label, Telemetry, active_click,
+    CameraTrack, Click, CursorImages, CursorTrack, Key, Label, Sprite, Telemetry, active_click,
     active_label, key_labels, press_scale,
 };
 use crate::text;
@@ -60,6 +60,135 @@ struct Pointer {
     display_scale: f64,
     /// The range over which the pointer glides back to where it began.
     home: Option<(f64, f64)>,
+}
+
+pub(crate) struct Cursor<'a> {
+    pub area: Rect,
+    pub spots: Vec<Point>,
+    pub scale: f32,
+    pub reach: f32,
+    pub sin: f32,
+    pub cos: f32,
+    pub share: f32,
+    pub appearance: CursorAppearance,
+    pub sprite: Option<&'a Sprite>,
+}
+
+pub(crate) enum Picture<'a> {
+    Cached(Arc<Image>),
+    Webcam(&'a Image),
+}
+
+pub(crate) enum Overlay<'a> {
+    Image {
+        picture: Picture<'a>,
+        from: Rect,
+        to: Rect,
+        opacity: f64,
+        mirror: bool,
+        radius: f64,
+    },
+    Cursor(Cursor<'a>),
+    Ellipse {
+        area: Rect,
+        center: Point,
+        radius: f32,
+        half_line: Option<f32>,
+        color: Pixel,
+    },
+    Spotlight {
+        center: Point,
+        inner: f32,
+        outer: f32,
+        strength: f32,
+    },
+    Round(Rect, f64, Pixel),
+}
+
+impl Overlay<'_> {
+    fn paint(self, out: &mut Image) {
+        match self {
+            Self::Image {
+                picture,
+                from,
+                to,
+                opacity,
+                mirror,
+                radius,
+            } => {
+                let image = match &picture {
+                    Picture::Cached(image) => image.as_ref(),
+                    Picture::Webcam(image) => image,
+                };
+                out.draw(image, from, to, opacity, mirror, radius);
+            }
+            Self::Cursor(c) => out.paint(c.area, |x, y, under| {
+                let mut sum = [0f32; 4];
+                for p in &c.spots {
+                    let (dx, dy) = (x - p.x as f32, y - p.y as f32);
+                    if dx.abs().max(dy.abs()) > c.reach {
+                        continue;
+                    }
+                    let (dx, dy) = (dx * c.cos - dy * c.sin, dx * c.sin + dy * c.cos);
+                    let (dx, dy) = (dx / c.scale, dy / c.scale);
+                    let color = match c.sprite {
+                        Some(image) => image.sample(dx, dy),
+                        None => pointer_color(c.appearance, dx, dy, c.scale),
+                    };
+                    (0..4).for_each(|k| sum[k] += color[k] * c.share);
+                }
+                if sum[3] > 0.0 {
+                    over(sum, under)
+                } else {
+                    under
+                }
+            }),
+            Self::Ellipse {
+                area,
+                center,
+                radius,
+                half_line,
+                color,
+            } => {
+                out.fill(area, color, |x, y| {
+                    let d = (x - center.x as f32).hypot(y - center.y as f32) - radius;
+                    half_line.map_or(d, |line| d.abs() - line)
+                });
+            }
+            Self::Spotlight {
+                center,
+                inner,
+                outer,
+                strength,
+            } => {
+                out.paint(out.bounds(), |x, y, under| {
+                    let d = (((x - center.x as f32).hypot(y - center.y as f32) - inner)
+                        / (outer - inner))
+                        .clamp(0.0, 1.0);
+                    let [r, g, b, a] = scaled(under, 1.0 - d * strength);
+                    [r, g, b, a.max(under[3])]
+                });
+            }
+            Self::Round(r, radius, color) => out.fill_round(r, radius, color),
+        }
+    }
+}
+
+pub(crate) struct Composition {
+    pub crop: [f32; 2],
+    pub ratio: [f32; 2],
+    pub border: bool,
+    pub line: f32,
+    pub steps: Vec<[f32; 4]>,
+    pub passthrough: bool,
+}
+
+pub(crate) struct Mask {
+    pub area: Rect,
+    pub opacity: f32,
+    pub style: CensorStyle,
+    pub sigma: f64,
+    pub block: f32,
 }
 
 impl Pointer {
@@ -272,10 +401,29 @@ impl Scene {
     ) -> Image {
         let art = self.artwork(cache);
         let content = self.censored(content, time);
-        let camera = self.camera.state(time);
-        let zoom = camera.transform(&self.layout);
+        let camera = self.camera(time);
         let mut out = self.compose(&art, &content, camera, time);
+        self.overlays(cache, webcam, camera, time, &mut |overlay| {
+            overlay.paint(&mut out);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+        out
+    }
 
+    pub(crate) fn camera(&self, time: f64) -> Camera {
+        self.camera.state(time)
+    }
+
+    pub(crate) fn overlays<E>(
+        &self,
+        cache: &mut Cache,
+        webcam: Option<&Image>,
+        camera: Camera,
+        time: f64,
+        draw: &mut impl FnMut(Overlay<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let zoom = camera.transform(&self.layout);
         for text in &self.texts {
             let opacity = fade_opacity(
                 time,
@@ -286,22 +434,24 @@ impl Scene {
             );
             if opacity > 0.001 {
                 let image = self.text_image(cache, text);
-                out.draw(
-                    &image,
-                    image.bounds(),
-                    zoom.rect(self.layout.canvas_rect(text.rect)),
+                draw(Overlay::Image {
+                    from: image.bounds(),
+                    picture: Picture::Cached(image),
+                    to: zoom.rect(self.layout.canvas_rect(text.rect)),
                     opacity,
-                    false,
-                    0.0,
-                );
+                    mirror: false,
+                    radius: 0.0,
+                })?;
             }
         }
         if let Some(pointer) = &self.pointer {
-            self.draw_click(&mut out, pointer, camera, time);
-            self.draw_pointer(&mut out, pointer, camera, time);
+            self.draw_click(pointer, camera, time, draw)?;
+            if let Some(cursor) = self.cursor(pointer, camera, time) {
+                draw(Overlay::Cursor(cursor))?;
+            }
         }
         if let Some(webcam) = webcam.filter(|_| self.webcam.show && time >= self.camera_offset) {
-            self.draw_webcam(&mut out, webcam, camera.zoom, time - self.camera_offset);
+            self.draw_webcam(webcam, camera.zoom, time - self.camera_offset, draw)?;
         }
         let mut taken = 0.0;
         if let Some(caption) = self
@@ -313,26 +463,20 @@ impl Scene {
             let opacity =
                 ((time - caption.start_time).min(caption.end_time - time) / 0.12).min(1.0);
             let image = self.label_image(cache, &caption.text, true);
-            self.draw_label(&mut out, &image, self.caption_style.position, opacity, 0.0);
             if self.caption_style.position == self.keystroke_style.position {
                 taken = image.h as f64 + self.layout.short_side() * 0.015;
             }
+            draw(self.label(image, self.caption_style.position, opacity, 0.0))?;
         }
         if let Some((label, opacity)) = active_label(time, &self.keystrokes) {
             let image = self.label_image(cache, &label.text, false);
-            self.draw_label(
-                &mut out,
-                &image,
-                self.keystroke_style.position,
-                opacity,
-                taken,
-            );
+            draw(self.label(image, self.keystroke_style.position, opacity, taken))?;
         }
-        out
+        Ok(())
     }
 
     /// The background with the recording's shadow on it.
-    fn artwork(&self, cache: &mut Cache) -> Arc<Image> {
+    pub(crate) fn artwork(&self, cache: &mut Cache) -> Arc<Image> {
         let (w, h) = (self.layout.width as usize, self.layout.height as usize);
         let key = format!(
             "{w}x{h} {:?} {:?} {:?}",
@@ -420,12 +564,11 @@ impl Scene {
         art
     }
 
-    fn censored<'a>(&self, content: &'a Image, time: f64) -> Cow<'a, Image> {
-        let mut content = Cow::Borrowed(content);
-        let (w, h) = (content.w as f64, content.h as f64);
+    pub(crate) fn masks(&self, w: usize, h: usize, time: f64) -> impl Iterator<Item = Mask> {
+        let (w, h) = (w as f64, h as f64);
         // Block and blur sizes are in recording pixels, so the preview matches the export.
         let scale = w / self.layout.content.0;
-        for censor in &self.censors {
+        self.censors.iter().filter_map(move |censor| {
             let opacity = fade_opacity(
                 time,
                 censor.start_time,
@@ -434,7 +577,7 @@ impl Scene {
                 censor.fade_out,
             ) as f32;
             if opacity <= 0.001 {
-                continue;
+                return None;
             }
             let r = censor.rect;
             let (x0, y0) = ((r.x * w).floor(), (r.y * h).floor());
@@ -444,8 +587,34 @@ impl Scene {
                 (r.right() * w).ceil() - x0,
                 (r.bottom() * h).ceil() - y0,
             );
-            let (ox, oy) = (x0 as f32, y0 as f32);
-            match censor.style {
+            let block = (PIXELATE_BLOCK * scale).max(2.0) as f32;
+            let sigma = match censor.style {
+                CensorStyle::Solid => 0.0,
+                CensorStyle::Blur => CENSOR_SIGMA * scale,
+                CensorStyle::Pixelate => block as f64 * 0.5,
+            };
+            Some(Mask {
+                area,
+                opacity,
+                style: censor.style,
+                sigma,
+                block,
+            })
+        })
+    }
+
+    fn censored<'a>(&self, content: &'a Image, time: f64) -> Cow<'a, Image> {
+        let mut content = Cow::Borrowed(content);
+        for Mask {
+            area,
+            opacity,
+            style,
+            sigma,
+            block,
+        } in self.masks(content.w, content.h, time)
+        {
+            let (ox, oy) = (area.x as f32, area.y as f32);
+            match style {
                 CensorStyle::Solid => {
                     let black = premultiplied(Rgba::BLACK, opacity as f64);
                     content
@@ -453,15 +622,14 @@ impl Scene {
                         .paint(area, |_, _, under| over(black, under));
                 }
                 CensorStyle::Blur => {
-                    let soft = Blurred::new(&content, area, CENSOR_SIGMA * scale);
+                    let soft = Blurred::new(&content, area, sigma);
                     content.to_mut().paint(area, |x, y, under| {
                         mix(under, soft.sample(x - ox, y - oy), opacity)
                     });
                 }
                 CensorStyle::Pixelate => {
-                    let block = (PIXELATE_BLOCK * scale).max(2.0) as f32;
                     // Averaging a block keeps less of the original than picking one of its pixels.
-                    let soft = Blurred::new(&content, area, block as f64 * 0.5);
+                    let soft = Blurred::new(&content, area, sigma);
                     content.to_mut().paint(area, |x, y, under| {
                         let centre = |v: f32| ((v / block).floor() + 0.5) * block;
                         mix(under, soft.sample(centre(x - ox), centre(y - oy)), opacity)
@@ -492,19 +660,13 @@ impl Scene {
             .collect()
     }
 
-    fn compose(&self, art: &Image, content: &Image, camera: Camera, time: f64) -> Image {
+    pub(crate) fn composition(&self, content: &Image, camera: Camera, time: f64) -> Composition {
         let l = &self.layout;
-        let (w, h) = (l.width as usize, l.height as usize);
         let transforms = self.blur_transforms(camera, time);
-        let whole = l.crop == Rect::UNIT && !l.background;
-        if whole
-            && (content.w, content.h) == (w, h)
-            && transforms == [Camera::IDENTITY.transform(l)]
-        {
-            return content.clone();
-        }
-        let inside = round_rect(l.video, l.radius);
-        let (vx, vy) = (l.video.x as f32, l.video.y as f32);
+        let passthrough = l.crop == Rect::UNIT
+            && !l.background
+            && (content.w, content.h) == (l.width as usize, l.height as usize)
+            && transforms == [Camera::IDENTITY.transform(l)];
         let (cw, ch) = (content.w as f64, content.h as f64);
         let (kx, ky) = (
             (l.crop.w * cw / l.video.w) as f32,
@@ -522,9 +684,35 @@ impl Scene {
                 } else {
                     0.0
                 };
-                (scale, t.dx as f32, t.dy as f32, offset)
+                [scale, t.dx as f32, t.dy as f32, offset]
             })
             .collect();
+        Composition {
+            crop: [cx, cy],
+            ratio: [kx, ky],
+            border,
+            line,
+            steps,
+            passthrough,
+        }
+    }
+
+    fn compose(&self, art: &Image, content: &Image, camera: Camera, time: f64) -> Image {
+        let l = &self.layout;
+        let (w, h) = (l.width as usize, l.height as usize);
+        let Composition {
+            crop: [cx, cy],
+            ratio: [kx, ky],
+            border,
+            line,
+            steps,
+            passthrough,
+        } = self.composition(content, camera, time);
+        if passthrough {
+            return content.clone();
+        }
+        let inside = round_rect(l.video, l.radius);
+        let (vx, vy) = (l.video.x as f32, l.video.y as f32);
         let sample = |x: f32, y: f32| content.sample(cx + (x - vx) * kx, cy + (y - vy) * ky);
         let shade = |x: f32, y: f32, scale: f32, offset: f32| -> Pixel {
             let d = if l.background {
@@ -566,7 +754,7 @@ impl Scene {
                 for (column, px) in line.chunks_exact_mut(4).enumerate() {
                     let x = column as f32 + 0.5;
                     let mut sum = [0f32; 4];
-                    for &(scale, dx, dy, offset) in &steps {
+                    for &[scale, dx, dy, offset] in &steps {
                         let p = shade((x - dx) / scale, (y - dy) / scale, scale, offset);
                         (0..4).for_each(|k| sum[k] += p[k] * share);
                     }
@@ -587,11 +775,9 @@ impl Scene {
         pointer.display_scale * self.layout.content_scale() * camera.zoom * pointer.style.size
     }
 
-    fn draw_pointer(&self, out: &mut Image, pointer: &Pointer, camera: Camera, time: f64) {
+    fn cursor<'a>(&self, pointer: &'a Pointer, camera: Camera, time: f64) -> Option<Cursor<'a>> {
         let opacity = pointer.opacity(time) as f32;
-        let Some(position) = pointer.position(time).filter(|_| opacity > 0.01) else {
-            return;
-        };
+        let position = pointer.position(time).filter(|_| opacity > 0.01)?;
         let mut scale = self.pointer_scale(pointer, camera);
         if pointer.style.press_bounce {
             scale *= press_scale(time, &pointer.clicks);
@@ -627,48 +813,46 @@ impl Scene {
             .fold((f64::MAX, f64::MIN), |b, p| (b.0.min(p.y), b.1.max(p.y)));
         let area = grown(Rect::new(x0, y0, x1 - x0, y1 - y0), reach);
         let (scale, share) = (scale as f32, opacity / spots.len() as f32);
-        out.paint(area, |x, y, under| {
-            let mut sum = [0f32; 4];
-            for p in &spots {
-                let (dx, dy) = (x - p.x as f32, y - p.y as f32);
-                if dx.abs().max(dy.abs()) > reach as f32 {
-                    continue;
-                }
-                let (dx, dy) = (dx * cos - dy * sin, dx * sin + dy * cos);
-                let color = match shape {
-                    Some(image) => image.sample(dx / scale, dy / scale),
-                    None => pointer_color(appearance, dx / scale, dy / scale, scale),
-                };
-                (0..4).for_each(|k| sum[k] += color[k] * share);
-            }
-            if sum[3] > 0.0 {
-                over(sum, under)
-            } else {
-                under
-            }
-        });
+        Some(Cursor {
+            area,
+            spots,
+            scale,
+            reach: reach as f32,
+            sin,
+            cos,
+            share,
+            appearance,
+            sprite: shape,
+        })
     }
 
-    fn draw_click(&self, out: &mut Image, pointer: &Pointer, camera: Camera, time: f64) {
+    fn draw_click<E>(
+        &self,
+        pointer: &Pointer,
+        camera: Camera,
+        time: f64,
+        draw: &mut impl FnMut(Overlay<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let style = &pointer.style;
         let Some((click, progress)) = active_click(time, &pointer.clicks) else {
-            return;
+            return Ok(());
         };
         let Some(position) = pointer.position(click.time) else {
-            return;
+            return Ok(());
         };
         let o = self.output_point(position, camera);
-        let (ox, oy) = (o.x as f32, o.y as f32);
         let scale = self.pointer_scale(pointer, camera);
         let eased = 1.0 - (1.0 - progress).powi(3);
         let mut ellipse = |radius: f64, line: Option<f64>, opacity: f64| {
             let reach = radius + line.unwrap_or(0.0);
             let area = grown(Rect::new(o.x, o.y, 0.0, 0.0), reach);
-            let (radius, line) = (radius as f32, line.map(|l| l as f32 / 2.0));
-            out.fill(area, premultiplied(style.click_color, opacity), |x, y| {
-                let d = (x - ox).hypot(y - oy) - radius;
-                line.map_or(d, |line| d.abs() - line)
-            });
+            draw(Overlay::Ellipse {
+                area,
+                center: o,
+                radius: radius as f32,
+                half_line: line.map(|l| l as f32 / 2.0),
+                color: premultiplied(style.click_color, opacity),
+            })
         };
         match style.click_effect {
             ClickEffect::None => {}
@@ -677,38 +861,45 @@ impl Scene {
                 let opacity = (1.0 - progress).powf(1.6) * 0.85;
                 let thickness = diameter * 10.0 / 256.0;
                 let radius = diameter / 2.0 - thickness;
-                ellipse(radius, None, opacity * 0.32);
-                ellipse(radius, Some(thickness), opacity * 0.95);
+                ellipse(radius, None, opacity * 0.32)?;
+                ellipse(radius, Some(thickness), opacity * 0.95)?;
             }
             ClickEffect::Ring => {
                 let diameter = (52.0 - 30.0 * eased) * scale;
                 let thickness = diameter * 16.0 / 256.0;
                 let opacity = (progress * std::f64::consts::PI).sin() * 0.95;
-                ellipse(diameter / 2.0 - thickness, Some(thickness), opacity);
+                ellipse(diameter / 2.0 - thickness, Some(thickness), opacity)?;
             }
             ClickEffect::Spotlight => {
                 let strength =
                     ((progress * 1.3).min(1.0) * std::f64::consts::PI).sin() as f32 * 0.42;
                 let (inner, outer) = ((60.0 * scale) as f32, (114.0 * scale) as f32);
                 if strength > 0.005 {
-                    out.paint(out.bounds(), |x, y, under| {
-                        let d =
-                            (((x - ox).hypot(y - oy) - inner) / (outer - inner)).clamp(0.0, 1.0);
-                        let [r, g, b, a] = scaled(under, 1.0 - d * strength);
-                        [r, g, b, a.max(under[3])]
-                    });
+                    draw(Overlay::Spotlight {
+                        center: o,
+                        inner,
+                        outer,
+                        strength,
+                    })?;
                 }
             }
         }
+        Ok(())
     }
 
-    fn draw_webcam(&self, out: &mut Image, image: &Image, zoom: f64, time: f64) {
+    fn draw_webcam<E>(
+        &self,
+        image: &Image,
+        zoom: f64,
+        time: f64,
+        draw: &mut impl FnMut(Overlay<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let style = &self.webcam;
         let r = self
             .layout
             .camera_rect(style, zoom, self.placement.as_ref(), time);
         if r.w <= 1.0 || r.h <= 1.0 {
-            return;
+            return Ok(());
         }
         let short = self.layout.short_side();
         let radius = r.w.min(r.h)
@@ -722,21 +913,28 @@ impl Scene {
             for i in (1..=6).rev() {
                 let grow = spread * i as f64 / 6.0;
                 let shadow = Rect { y: r.y + drop, ..r };
-                out.fill_round(
+                draw(Overlay::Round(
                     grown(shadow, grow),
                     radius + grow,
                     premultiplied(Rgba::BLACK, 0.09),
-                );
+                ))?;
             }
         }
         let rim = (short * 0.002).max(1.0);
-        out.fill_round(
+        draw(Overlay::Round(
             grown(r, rim),
             radius + rim,
             premultiplied(Rgba::WHITE, 0.35),
-        );
+        ))?;
         let from = aspect_fill(image.w as f64, image.h as f64, r);
-        out.draw(image, from, r, 1.0, style.mirror, radius);
+        draw(Overlay::Image {
+            picture: Picture::Webcam(image),
+            from,
+            to: r,
+            opacity: 1.0,
+            mirror: style.mirror,
+            radius,
+        })
     }
 
     fn text_image(&self, cache: &mut Cache, t: &Text) -> Arc<Image> {
@@ -828,28 +1026,27 @@ impl Scene {
     }
 
     /// `taken` is the height another label already uses at the same place.
-    fn draw_label(
+    fn label(
         &self,
-        out: &mut Image,
-        image: &Image,
+        image: Arc<Image>,
         position: Position,
         opacity: f64,
         taken: f64,
-    ) {
+    ) -> Overlay<'static> {
         let margin = self.layout.short_side() * 0.05;
         let anchor = position.anchor();
         let (w, h) = (image.w as f64, image.h as f64);
         let x = (margin + (self.layout.width - w - 2.0 * margin) * anchor.x).round();
         let taken = if anchor.y > 0.0 { -taken } else { taken };
         let y = (margin + (self.layout.height - h - 2.0 * margin) * anchor.y + taken).round();
-        out.draw(
-            image,
-            image.bounds(),
-            Rect::new(x, y, w, h),
+        Overlay::Image {
+            from: image.bounds(),
+            picture: Picture::Cached(image),
+            to: Rect::new(x, y, w, h),
             opacity,
-            false,
-            0.0,
-        );
+            mirror: false,
+            radius: 0.0,
+        }
     }
 }
 
@@ -958,7 +1155,12 @@ mod tests {
                 }
             }
             let mut image = flat(320, 180, [0; 3]);
-            scene(project, telemetry).draw_webcam(&mut image, &camera, 1., 0.);
+            scene(project, telemetry)
+                .draw_webcam(&camera, 1., 0., &mut |overlay| {
+                    overlay.paint(&mut image);
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .unwrap();
             [at(&image, 140, 90), at(&image, 180, 90)]
         };
         for mirror in [true, false] {
