@@ -2,7 +2,7 @@
 mod devices;
 use crate::{Rect, check_image, faces, on_white, resize_visible};
 use anyhow::{Context, Result, ensure};
-pub use devices::{DeviceTiming, device_timing_worker};
+pub use devices::choose_devices;
 use image::{
     GrayImage, RgbaImage,
     imageops::{self, FilterType},
@@ -16,7 +16,6 @@ use ort::{
     value::Tensor,
 };
 use std::{
-    ffi::CStr,
     path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
@@ -43,10 +42,6 @@ impl Model {
             Self::People => "yolox_s.onnx",
             Self::Text => "ppocr_v5_mobile_det.onnx",
         }
-    }
-
-    fn varying_sizes(self) -> bool {
-        matches!(self, Self::Text | Self::Faces | Self::SmallFaces)
     }
 }
 
@@ -141,17 +136,17 @@ fn release_when_idle() {
 }
 static GPU_FAILED: AtomicBool = AtomicBool::new(false);
 
-fn initialize(file: &Path) -> Result<&'static str> {
-    static VERSION: OnceLock<String> = OnceLock::new();
-    if let Some(version) = VERSION.get() {
-        return Ok(version);
+fn initialize(file: &Path) -> Result<()> {
+    static INITIALIZED: OnceLock<()> = OnceLock::new();
+    if INITIALIZED.get().is_some() {
+        return Ok(());
     }
 
     // Preflight before calling ort: a missing transitive DLL or older API
     // must produce a recoverable error, rather than a dynamic-loader panic.
     // SAFETY: file is an absolute application-owned ONNX Runtime path. We
     // use ONNX's C ABI and keep the library live until ort takes a reference.
-    let (_loaded, version) = unsafe {
+    let _loaded = unsafe {
         let library = Library::load_with_flags(
             file,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -165,18 +160,14 @@ fn initialize(file: &Path) -> Result<&'static str> {
             !(base.GetApi)(ort::sys::ORT_API_VERSION).is_null(),
             "ONNX Runtime 1.24 or later is required."
         );
-        let version = (base.GetVersionString)();
-        ensure!(
-            !version.is_null(),
-            "ONNX Runtime did not report its version."
-        );
-        (library, CStr::from_ptr(version).to_str()?.to_owned())
+        library
     };
     ort::init_from(file)?
         .with_name("Winshot")
         .with_telemetry(false)
         .commit();
-    Ok(VERSION.get_or_init(|| version))
+    let _ = INITIALIZED.set(());
+    Ok(())
 }
 
 fn open(path: &Path, model: Model, adapter: Option<i32>) -> ort::Result<Session> {
@@ -194,7 +185,8 @@ fn open(path: &Path, model: Model, adapter: Option<i32>) -> ort::Result<Session>
                 .with_device_id(index)
                 .build()
                 .error_on_failure()])?;
-    } else if model.varying_sizes() || model == Model::Background {
+    } else if model != Model::People {
+        // An arena would keep the memory of the largest size it has met.
         builder = builder.with_execution_providers([ep::CPU::default()
             .with_arena_allocator(false)
             .build()
@@ -203,7 +195,8 @@ fn open(path: &Path, model: Model, adapter: Option<i32>) -> ort::Result<Session>
     builder.commit_from_file(path)
 }
 
-fn open_models(model: Model, adapter: Option<i32>) -> Result<Sessions> {
+fn open_models(model: Model, gpu: Option<&devices::Gpu>) -> Result<Sessions> {
+    let adapter = gpu.map(devices::adapter_index).transpose()?;
     let path = locate(model.filename(), true).with_context(|| {
         format!(
             "Install {} in Resources/Models to use this tool.",
@@ -303,7 +296,7 @@ pub(super) fn with_models<T>(
             .filter(|l| l.gpu == gpu && l.used.elapsed() < KEEP);
         let sessions = match ready {
             Some(ready) => Ok(ready.sessions),
-            None => devices::adapter_index(gpu).and_then(|index| open_models(model, index)),
+            None => open_models(model, gpu),
         };
         let result = sessions.and_then(|mut s| Ok((job(&mut s, gpu.is_some())?, s)));
         match result {

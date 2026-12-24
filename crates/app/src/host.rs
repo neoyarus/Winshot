@@ -22,7 +22,10 @@ use winit::event_loop::{EventLoop, EventLoopProxy};
 
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
@@ -181,7 +184,8 @@ pub struct Host {
     pub suspended: bool,
     pub stop_requested: bool,
     pub(crate) recording_start: Option<winshot_recording::StartCancellation>,
-    pub(crate) device_timing: Option<winshot_vision::DeviceTiming>,
+    /// Whether a capture or recording is running, for work that should wait for it.
+    busy: Arc<AtomicBool>,
     pub update_busy: bool,
     pub pending_update: Option<winshot_update::PreparedUpdate>,
     pub(crate) restart_requested: bool,
@@ -231,7 +235,7 @@ impl Host {
             suspended: false,
             stop_requested: false,
             recording_start: None,
-            device_timing: None,
+            busy: Default::default(),
             update_busy: false,
             pending_update: None,
             restart_requested: false,
@@ -658,10 +662,7 @@ impl Host {
         }
         self.poll_writes();
         self.cleanup();
-        if let Some(timing) = &self.device_timing {
-            timing
-                .set_busy(self.capture_busy() || self.recording_start.is_some() || self.jobs != 0);
-        }
+        self.busy.store(self.capture_busy(), Ordering::Relaxed);
         if let Some(tray) = &self.tray {
             tray.protect_pending_work(self.needs_shutdown_wait());
         }
@@ -679,7 +680,7 @@ impl Host {
     fn run(&mut self) -> Result<()> {
         self.gpu.prepare();
         if !self.isolated {
-            self.device_timing = Some(winshot_vision::DeviceTiming::start(&self.paths.data));
+            winshot_vision::choose_devices(&self.paths.data, self.busy.clone());
         }
         let mut rest: Option<Instant> = None;
         loop {
