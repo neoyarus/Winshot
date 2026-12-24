@@ -83,33 +83,20 @@ fn mosaic(source: PixmapRef<'_>, region: Rect, bounds: Rect) -> Option<Pixmap> {
     expand_mosaic(small.as_ref(), ow, oh)
 }
 
+/// What `resize` does without interpolation, much faster.
 fn expand_mosaic(source: PixmapRef<'_>, w: u32, h: u32) -> Option<Pixmap> {
-    let (sw, sh) = (source.width() as usize, source.height() as usize);
-    let (w, h) = (w as usize, h as usize);
-    // Use the same inverse f32 transform and pixel centers as tiny-skia.
-    let inverse =
-        tiny_skia::Transform::from_scale((w as f64 / sw as f64) as f32, (h as f64 / sh as f64) as f32).invert()?;
-    let runs = |len, step, limit| {
-        let sampled: Vec<_> = (0..len).map(|i| (((i as f32 + 0.5) * step) as usize).min(limit)).collect();
-        sampled.chunk_by(|a, b| a == b).map(|run| (run[0], run.len())).collect::<Vec<_>>()
+    let nearest = |len: u32, blocks: u32| -> Vec<usize> {
+        let step = 1. / (f64::from(len) / f64::from(blocks)) as f32;
+        (0..len).map(|i| (((i as f32 + 0.5) * step) as usize).min(blocks as usize - 1)).collect()
     };
-    let columns = runs(w, inverse.sx, sw - 1);
-    let rows = runs(h, inverse.sy, sh - 1);
-    let mut expanded = Pixmap::new(w as u32, h as u32)?;
-    let mut rest = expanded.data_mut().as_chunks_mut::<4>().0;
-    let bands: Vec<_> = rows
-        .into_iter()
-        .map(|(y, count)| (y, rest.split_off_mut(..count * w).expect("complete output rows")))
-        .collect();
-    let source = source.data().as_chunks::<4>().0;
-    bands.into_par_iter().for_each(|(y, band)| {
-        let (first, remaining) = band.split_at_mut(w);
-        let mut row = &mut *first;
-        for &(x, count) in &columns {
-            row.split_off_mut(..count).expect("complete output columns").fill(source[y * sw + x]);
-        }
-        for row in remaining.chunks_exact_mut(w) {
-            row.copy_from_slice(first);
+    let (columns, rows) = (nearest(w, source.width()), nearest(h, source.height()));
+    let blocks = source.data().as_chunks::<4>().0;
+    let mut expanded = Pixmap::new(w, h)?;
+    let pixels = expanded.data_mut().as_chunks_mut::<4>().0;
+    pixels.par_chunks_exact_mut(w as usize).zip(rows).for_each(|(row, y)| {
+        let blocks = &blocks[y * source.width() as usize..];
+        for (pixel, &x) in row.iter_mut().zip(&columns) {
+            *pixel = blocks[x];
         }
     });
     Some(expanded)
