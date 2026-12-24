@@ -530,6 +530,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Tuş Vuruşlarını Göster";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Kısayolları ve Tab, ok tuşları, F5 gibi tuşları gösterir. Yazılan metni göstermez.";
 "Shortcuts Only" = "Yalnızca Kısayollar";
 "All Keystrokes" = "Tüm Tuş Vuruşları";
 

@@ -537,6 +537,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Zobrazit stisknuté klávesy";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Zobrazuje zkratky a klávesy jako Tab, šipky a F5. Vynechává psaný text.";
 "Shortcuts Only" = "Pouze zkratky";
 "All Keystrokes" = "Všechny klávesy";
 

@@ -538,6 +538,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "কীস্ট্রোক দেখান";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "শর্টকাট এবং Tab, তীরচিহ্ন ও F5 এর মতো কী দেখায়। টাইপ করা লেখা বাদ দেয়।";
 "Shortcuts Only" = "শুধু শর্টকাট";
 "All Keystrokes" = "সব কীস্ট্রোক";
 

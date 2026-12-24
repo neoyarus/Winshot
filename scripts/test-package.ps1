@@ -63,7 +63,9 @@ Write-Step "Checking the packaged app and administrator helper over a test pipe"
 $previousRelease = $env:WINSHOT_TEST_RELEASE
 try {
     $env:WINSHOT_TEST_RELEASE = $publish
-    Invoke-Native "cargo" @("test","--locked","--manifest-path",(Join-Path $RepositoryRoot "Cargo.toml"),
+    # The signed test release compresses the actual binaries. Use the release
+    # profile for the packager as we do when producing the distribution.
+    Invoke-Native "cargo" @("test","--release","--locked","--manifest-path",(Join-Path $RepositoryRoot "Cargo.toml"),
         "-p","winshot-elevated","--lib","server::protocol_tests::verify_packaged_binaries_over_windows_pipe",
         "--","--exact","--ignored")
 }

@@ -531,6 +531,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Vis tastetrykk";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Viser snarveier og taster som Tab, piltastene og F5. Utelater teksten du skriver.";
 "Shortcuts Only" = "Kun snarveier";
 "All Keystrokes" = "Alle tastetrykk";
 

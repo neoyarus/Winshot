@@ -530,6 +530,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Mostrar pulsacions de tecles";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Mostra dreceres i tecles com ara Tab, les fletxes i F5. Omet el text escrit.";
 "Shortcuts Only" = "Només dreceres";
 "All Keystrokes" = "Totes les pulsacions";
 

@@ -530,6 +530,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "نمایش کلیدهای فشرده‌شده";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "میانبرها و کلیدهایی مانند Tab، کلیدهای جهت‌نما و F5 را نشان می‌دهد. متن تایپ‌شده را نمایش نمی‌دهد.";
 "Shortcuts Only" = "فقط میانبرها";
 "All Keystrokes" = "همه کلیدها";
 

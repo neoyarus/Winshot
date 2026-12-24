@@ -531,6 +531,7 @@
 
 /* Recording \U2014 Keystroke Overlay */
 "Show Keystrokes" = "Visa tangenttryckningar";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Visar genvägar och tangenter som Tab, piltangenterna och F5. Utelämnar texten du skriver.";
 "Shortcuts Only" = "Endast genv\U00E4gar";
 "All Keystrokes" = "Alla tangenttryckningar";
 

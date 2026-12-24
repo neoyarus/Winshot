@@ -535,6 +535,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "แสดงการกดปุ่ม";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "แสดงปุ่มลัดและปุ่มต่าง ๆ เช่น Tab ปุ่มลูกศร และ F5 โดยไม่แสดงข้อความที่พิมพ์";
 "Shortcuts Only" = "เฉพาะปุ่มลัด";
 "All Keystrokes" = "การกดปุ่มทั้งหมด";
 

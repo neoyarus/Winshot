@@ -530,6 +530,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Afișează apăsările de taste";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Afișează scurtături și taste precum Tab, săgețile și F5. Omite textul tastat.";
 "Shortcuts Only" = "Doar scurtături";
 "All Keystrokes" = "Toate apăsările de taste";
 

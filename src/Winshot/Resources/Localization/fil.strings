@@ -535,6 +535,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Ipakita ang mga Keystroke";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Ipinapakita ang mga shortcut at key gaya ng Tab, mga arrow at F5. Hindi kasama ang tina-type na teksto.";
 "Shortcuts Only" = "Mga Shortcut Lamang";
 "All Keystrokes" = "Lahat ng Keystroke";
 

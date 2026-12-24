@@ -524,6 +524,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "키 입력 표시";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "단축키와 Tab, 방향키, F5 등의 키를 표시합니다. 입력한 텍스트는 표시하지 않습니다.";
 "Shortcuts Only" = "단축키만";
 "All Keystrokes" = "모든 키 입력";
 

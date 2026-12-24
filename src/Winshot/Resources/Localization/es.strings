@@ -526,6 +526,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Mostrar pulsaciones de teclas";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Muestra atajos y teclas como Tab, las flechas y F5. Omite el texto escrito.";
 "Shortcuts Only" = "Solo atajos";
 "All Keystrokes" = "Todas las pulsaciones";
 

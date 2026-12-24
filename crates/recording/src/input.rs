@@ -1,7 +1,7 @@
 //! Mouse clicks, shortcuts and pointer movement.
 //!
-//! The keyboard hook exists only when shortcuts are wanted. It turns a key into a label only while Ctrl, Alt or Win
-//! is held, and drops everything else at once.
+//! The keyboard hook exists only when shortcut labels are requested. Without
+//! Ctrl, Alt or Win, only named non-text commands can produce a label.
 
 mod shapes;
 mod streams;
@@ -20,7 +20,7 @@ use windows::Win32::{
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 use windows::core::PCWSTR;
-use winshot_elevated::RecordingEvent;
+use winshot_elevated::{RecordingEvent, command_keycap};
 
 /// Screen coordinates on this thread become physical pixels on every monitor.
 pub fn use_physical_pixels() {
@@ -228,12 +228,15 @@ impl Keys {
         let held = |sides: [bool; 2]| sides[0] || sides[1];
         let (ctrl, alt, win) = (held(self.ctrl), held(self.alt), held(self.win));
         // AltGr arrives as Ctrl with the right Alt key, and types characters.
-        let typing = !(ctrl || alt || win) || (self.alt[1] && self.ctrl[0] && !win);
-        if typing || self.repeating == Some(key) {
+        if (self.alt[1] && self.ctrl[0] && !win) || self.repeating == Some(key) {
             return None;
         }
+        let name = if ctrl || alt || win {
+            name(key, scan)?
+        } else {
+            command_keycap(u8::try_from(key).ok()?)?.to_owned()
+        };
         self.repeating = Some(key);
-        let name = name(key, scan)?;
         let mut keys: Vec<String> = [
             (ctrl, "Ctrl"),
             (alt, "Alt"),
@@ -250,32 +253,19 @@ impl Keys {
 }
 
 const SPECIAL_KEYS: &[(VIRTUAL_KEY, &str)] = &[
-    (VK_BACK, "Backspace"),
-    (VK_TAB, "Tab"),
-    (VK_RETURN, "Enter"),
-    (VK_ESCAPE, "Esc"),
     (VK_SPACE, "Space"),
-    (VK_PRIOR, "Page Up"),
-    (VK_NEXT, "Page Down"),
-    (VK_END, "End"),
-    (VK_HOME, "Home"),
-    (VK_LEFT, "←"),
-    (VK_UP, "↑"),
-    (VK_RIGHT, "→"),
-    (VK_DOWN, "↓"),
     (VK_INSERT, "Insert"),
-    (VK_DELETE, "Delete"),
     (VK_SNAPSHOT, "Print Screen"),
     (VK_PAUSE, "Pause"),
 ];
 
 fn key_name(key: u32, scan: u32) -> Option<String> {
+    if let Some(name) = command_keycap(u8::try_from(key).ok()?) {
+        return Some(name.into());
+    }
     let vk = VIRTUAL_KEY(key as u16);
     if let Some((_, name)) = SPECIAL_KEYS.iter().find(|(code, _)| *code == vk) {
         return Some((*name).into());
-    }
-    if let VIRTUAL_KEY(code @ 0x70..=0x87) = vk {
-        return Some(format!("F{}", code - 0x6f));
     }
     let mut text = [0; 8];
     let count = unsafe {
@@ -429,6 +419,29 @@ mod tests {
             keys.press(LETTER, 0, true, |_, _| panic!("AltGr typing"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn navigation_and_function_keys_never_look_up_typed_characters() {
+        let never = |_, _| -> Option<String> { panic!("unexpected text lookup") };
+        let mut keys = Keys::default();
+        for (key, label) in [
+            (VK_TAB, "Tab"),
+            (VK_F5, "F5"),
+            (VK_LEFT, "←"),
+            (VK_RETURN, "Enter"),
+        ] {
+            assert_eq!(keys.press(key.0.into(), 0, true, never).unwrap(), [label]);
+            assert_eq!(keys.press(key.0.into(), 0, true, never), None, "repeat");
+            assert_eq!(keys.press(key.0.into(), 0, false, never), None);
+        }
+        press(&mut keys, VK_LSHIFT.0.into(), true);
+        assert_eq!(
+            keys.press(VK_RIGHT.0.into(), 0, true, never).unwrap(),
+            ["Shift", "→"]
+        );
+        assert_eq!(keys.press(VK_SPACE.0.into(), 0, true, never), None);
+        assert_eq!(keys.press(LETTER, 0, true, never), None);
     }
 
     #[test]

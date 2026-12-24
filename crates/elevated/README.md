@@ -17,7 +17,7 @@ The Rust task, executable, pipe and preference are separate from the earlier WPF
 The wire format uses a little-endian 32-bit length and a bounded payload. The signed manifest has an 8 MiB limit. Other frames have a 16 KiB limit. The desktop app and helper reject unknown commands and verify session-specific identifiers before using events.
 
 - The app supplies up to 64 configured shortcuts. Bare keys are limited to Print Screen and F1–F24. Other keys need Ctrl, Alt or Win. Settings suspends these bindings while assigning shortcuts. Matching actions return an ID.
-- The recorder requests clicks and shortcut labels separately. Clicks must be inside the recording rectangle. Labels require a foreground administrator window that intersects the capture. Ordinary typing, Shift-only typing and AltGr are excluded. The helper sends completed labels and button effects without raw keyboard events. The recorder merges duplicates during focus changes.
+- The recorder requests clicks and shortcut labels separately. Clicks must be inside the recording rectangle. Labels require a foreground administrator window that intersects the capture. They include shortcuts such as Ctrl+C and non-text commands such as Tab, Shift+Left and F5. Ordinary typing, Shift-only typing and AltGr are excluded. The helper sends completed labels and button effects without raw keyboard events. The recorder merges duplicates during focus changes.
 - A scroll capture has an explicit rectangle and lifetime. A manual wheel turn in that rectangle wakes the capture worker and supplies an initial direction. The helper can center the pointer there and scroll the selected administrator window. Each automatic wheel action checks the window, process, pointer and modifiers. Escape cancels the capture. A failed burst returns to manual mode.
 - Foreground requests are restricted to visible top-level windows of the authenticated Winshot process.
 
@@ -39,7 +39,7 @@ Use a signed test release in an isolated Windows desktop with an administrator a
 
 1. Decline the first consent prompt. Check that Settings remains off and local shortcuts work. Approve a second request. Check **Connected** and confirm the main process still runs unelevated.
 2. Restart Winshot offline. The cached manifest should work without another consent prompt. Change a shortcut in Settings, verify suspension during assignment, then use Print Screen and a configured chord over an administrator window.
-3. Record a test window with click effects and shortcut labels enabled. Confirm a click and Ctrl+C appear once, ordinary typing stays out, and turning the effects off removes them. Check both preview and Studio.
+3. Record a test window with click effects and shortcut labels enabled. Confirm a click, Ctrl+C, Tab and Shift+Left appear once. Ordinary typing should stay out. In Studio, **Shortcuts only** should keep Ctrl+C and hide Tab and Shift+Left. Turn off the effects and check both preview and Studio.
 4. Capture a long administrator window in both directions. Try Escape, moving the pointer outside the selection, holding Ctrl and switching the target window. Verify focus returns to Winshot when appropriate.
 5. Close the helper and verify local recovery. Disable the option and restart Winshot. The task should remain dormant. Re-enable the option, update to a newer signed build and verify reconnection.
 6. Check uninstall with a second account using the same computer. Removing the first account's task must preserve the other account's copy. Verify the final cleanup after removing the second task.

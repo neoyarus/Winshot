@@ -67,7 +67,7 @@ The ordinary tests use synthetic frames, test servers and temporary data. The fo
 powershell -ExecutionPolicy Bypass -File scripts\test-package.ps1 -BuildDir dist\rust-1.0.0 -Native
 ```
 
-The optional `-Native` switch builds the vision and Studio test programs, runs them beside copies of the packaged models, runtime libraries and FFmpeg, and leaves results under `target`. Use a Windows installation with English OCR and face analysis. The speaker test remains disabled.
+The optional `-Native` switch verifies copies of the packaged app and administrator helper with a test key and exercises the local Windows pipe. It uses a simulated input handler without installing a task or requesting elevation. It also builds the vision and Studio test programs, runs them beside copies of the packaged models, runtime libraries and FFmpeg, and leaves results under `target`. Use a Windows installation with English OCR and face analysis. The speaker test remains disabled.
 
 ## Interactive checks
 

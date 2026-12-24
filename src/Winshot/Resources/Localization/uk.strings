@@ -537,6 +537,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Показувати натискання клавіш";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Показує сполучення клавіш і окремі клавіші, як-от Tab, стрілки та F5. Введений текст не відображається.";
 "Shortcuts Only" = "Лише скорочення";
 "All Keystrokes" = "Усі натискання клавіш";
 

@@ -533,6 +533,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Afficher les frappes";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Affiche les raccourcis et les touches comme Tab, les flèches et F5. Le texte saisi est exclu.";
 "Shortcuts Only" = "Raccourcis uniquement";
 "All Keystrokes" = "Toutes les frappes";
 

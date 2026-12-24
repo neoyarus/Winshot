@@ -538,6 +538,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Billentyűleütések megjelenítése";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Megjeleníti a gyorsbillentyűket és az olyan billentyűket, mint a Tab, a nyilak és az F5. A beírt szöveget kihagyja.";
 "Shortcuts Only" = "Csak gyorsbillentyűk";
 "All Keystrokes" = "Összes billentyűleütés";
 

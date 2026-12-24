@@ -535,6 +535,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Hiển thị phím bấm";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Hiển thị phím tắt và các phím như Tab, phím mũi tên và F5. Bỏ qua văn bản đã nhập.";
 "Shortcuts Only" = "Chỉ phím tắt";
 "All Keystrokes" = "Tất cả phím bấm";
 

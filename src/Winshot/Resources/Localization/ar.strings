@@ -530,6 +530,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "عرض ضغطات المفاتيح";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "يعرض الاختصارات ومفاتيح مثل Tab والأسهم وF5. يستبعد النص المكتوب.";
 "Shortcuts Only" = "الاختصارات فقط";
 "All Keystrokes" = "كل ضغطات المفاتيح";
 

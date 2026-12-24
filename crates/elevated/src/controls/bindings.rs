@@ -166,4 +166,41 @@ mod tests {
         assert!(!keys.press(b'E', 5, 2, false, |_| true, reject));
         assert!(!keys.release(b'E'));
     }
+
+    #[test]
+    fn command_labels_are_optional_scoped_and_never_consume_input() {
+        let mut keys = Bindings::default();
+        let reject = |_| panic!("not recording this window");
+        let never = |_| panic!("no recording subscription");
+        let tab = 0x09;
+        assert!(!keys.press(tab, 0, 0, false, never, reject));
+        let mut capture = Capture {
+            token: 35,
+            area: [0, 0, 80, 60],
+            clicks: true,
+            shortcuts: false,
+        };
+        keys.recording = Some(capture);
+        assert!(!keys.press(tab, 1, 0, false, never, reject));
+        capture.shortcuts = true;
+        keys.recording = Some(capture);
+        assert!(!keys.press(tab, 2, 0, false, |_| false, reject));
+        let mut reported = None;
+        assert!(!keys.press(
+            tab,
+            3,
+            4,
+            false,
+            |scope| scope.is_some_and(|c| c.area == capture.area),
+            |event| {
+                reported = Some(event);
+                true
+            }
+        ));
+        assert!(matches!(reported, Some(Event::Recording {
+            token: 35, event: RecordingEvent::Shortcut { keys },
+        }) if keys == ["Shift", "Tab"]));
+        assert!(!keys.press(tab, 4, 4, false, never, reject));
+        assert!(!keys.release(tab));
+    }
 }

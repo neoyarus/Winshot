@@ -55,8 +55,9 @@ reads the session's `cursor.mstl` v1 track, including pointer positions, clicks,
 This import is read-only. It ignores partial files and stops at the last complete event in a damaged stream.
 The binary track limit is 64 MiB.
 
-Studio builds shortcut labels from recognized virtual keys and modifiers. It skips recorded text, ordinary typing
-and ambiguous Ctrl+Alt combinations that could represent AltGr. Studio follows recorded pointer changes
+Studio builds labels from recognized shortcuts and non-text commands such as Tab, arrow keys and F5.
+**Shortcuts only** hides standalone commands and commands modified only by Shift. Studio skips recorded text,
+ordinary typing and ambiguous Ctrl+Alt combinations that could represent AltGr. Studio follows recorded pointer changes
 and uses a standard arrow for missing or unreadable cursor images. If the
 session has `camera.mp4`, Studio follows the position and size in `camera-placement.json` during preview and export.
 It reads up to 8 MiB, keeps the first 50,000 distinct times, and interpolates moves up to 250 ms apart. Across

@@ -20,6 +20,6 @@ pub use bridge::{
 };
 pub use client::{Client, Status};
 pub use identity::supported;
-pub use labels::valid_shortcut;
+pub use labels::{command_keycap, valid_shortcut};
 pub use setup::helper_main;
 pub use wire::{Hotkey, RecordingEvent};

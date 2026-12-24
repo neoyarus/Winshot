@@ -537,6 +537,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Прикажи притиске тастера";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Приказује пречице и тастере као што су Tab, стрелице и F5. Изоставља унети текст.";
 "Shortcuts Only" = "Само пречице";
 "All Keystrokes" = "Сви притисци тастера";
 

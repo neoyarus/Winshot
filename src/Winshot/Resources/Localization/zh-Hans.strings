@@ -524,6 +524,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "显示按键";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "显示快捷键以及 Tab、方向键、F5 等按键。不会显示输入的文本。";
 "Shortcuts Only" = "仅快捷键";
 "All Keystrokes" = "所有按键";
 

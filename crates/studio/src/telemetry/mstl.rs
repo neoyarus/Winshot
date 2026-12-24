@@ -279,25 +279,26 @@ fn shortcut(code: u16, modifiers: u32) -> Option<String> {
     const CTRL: u32 = 1 << 18;
     const ALT: u32 = 1 << 19;
     const WIN: u32 = 1 << 20;
-    if modifiers & (CTRL | ALT | WIN) == 0 || modifiers & (CTRL | ALT) == CTRL | ALT {
+    if modifiers & (CTRL | ALT) == CTRL | ALT {
         return None;
     }
+    let chord = modifiers & (CTRL | ALT | WIN) != 0;
     let key = match code {
-        0x30..=0x39 | 0x41..=0x5a => char::from(code as u8).to_string(),
+        0x30..=0x39 | 0x41..=0x5a if chord => char::from(code as u8).to_string(),
         0x70..=0x87 => format!("F{}", code - 0x6f),
         0x08 => "Backspace".into(),
         0x09 => "Tab".into(),
         0x0d => "Enter".into(),
         0x1b => "Esc".into(),
-        0x20 => "Space".into(),
+        0x20 if chord => "Space".into(),
         0x21 => "Page Up".into(),
         0x22 => "Page Down".into(),
         0x23 => "End".into(),
         0x24 => "Home".into(),
-        0x25 => "Left".into(),
-        0x26 => "Up".into(),
-        0x27 => "Right".into(),
-        0x28 => "Down".into(),
+        0x25 => "←".into(),
+        0x26 => "↑".into(),
+        0x27 => "→".into(),
+        0x28 => "↓".into(),
         0x2e => "Delete".into(),
         _ => return None,
     };

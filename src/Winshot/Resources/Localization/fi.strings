@@ -531,6 +531,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Näytä näppäinpainallukset";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Näyttää pikanäppäimet ja esimerkiksi Tab-, nuoli- ja F5-näppäimet. Kirjoitettu teksti jää pois.";
 "Shortcuts Only" = "Vain pikanäppäimet";
 "All Keystrokes" = "Kaikki näppäinpainallukset";
 

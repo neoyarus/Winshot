@@ -131,7 +131,7 @@ impl Settings {
         indented(ui, |ui| {
             hint(
                 ui,
-                "Only shortcuts with Ctrl, Alt or Win are recorded, never typed text.",
+                tr("Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text."),
             )
         });
         // Only a recording that opens in the editor can have them separate.

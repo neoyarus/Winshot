@@ -5,7 +5,7 @@ use crate::{
     client,
     pipe::tests::pair,
     trust::tests::Fixture,
-    wire::{Event, Hotkey, Request},
+    wire::{Capture, Event, Hotkey, RecordingEvent, Request},
 };
 use std::thread;
 
@@ -27,15 +27,35 @@ fn verify_round_trip(f: &Fixture) {
             let (send, receive) = bounded(4);
             let result = helper.run(receive, |request: Request| {
                 request.check()?;
-                let Request::Hotkeys { token, keys } = request else {
-                    anyhow::bail!("unexpected command")
+                let response = match request {
+                    Request::Hotkeys { token, keys } => {
+                        assert_eq!(keys.len(), 1);
+                        Event::Hotkey {
+                            token,
+                            id: keys[0].id,
+                        }
+                    }
+                    Request::Recording { capture: Some(c) } if c.shortcuts => {
+                        let keys = crate::labels::shortcut(0x27, 4, false).unwrap();
+                        Event::Recording {
+                            token: c.token,
+                            event: RecordingEvent::Shortcut { keys },
+                        }
+                    }
+                    Request::Recording { capture: Some(c) } if c.clicks => {
+                        let (x, y) = wire::center(c.area);
+                        Event::Recording {
+                            token: c.token,
+                            event: RecordingEvent::Click { x, y, button: 1 },
+                        }
+                    }
+                    Request::BeginScroll { token, .. } => Event::ManualWheel {
+                        token,
+                        horizontal: true,
+                    },
+                    _ => anyhow::bail!("unexpected command"),
                 };
-                assert_eq!(keys.len(), 1);
-                send.try_send(Event::Hotkey {
-                    token,
-                    id: keys[0].id,
-                })
-                .unwrap();
+                send.try_send(response).unwrap();
                 Ok(())
             });
             assert!(result.is_err());
@@ -62,6 +82,52 @@ fn verify_round_trip(f: &Fixture) {
             };
             assert_eq!((returned, id), (token, 9));
         }
+        // Include a Unicode label and a monitor to the left of the primary.
+        let area = [-1200, 20, -400, 820];
+        for (token, shortcuts, expected) in [
+            (
+                33,
+                true,
+                RecordingEvent::Shortcut {
+                    keys: vec!["Shift".into(), "→".into()],
+                },
+            ),
+            (
+                34,
+                false,
+                RecordingEvent::Click {
+                    x: -800,
+                    y: 420,
+                    button: 1,
+                },
+            ),
+        ] {
+            let capture = Some(Capture {
+                token,
+                area,
+                clicks: !shortcuts,
+                shortcuts,
+            });
+            app.write(&Request::Recording { capture }, handshake())
+                .unwrap();
+            let Event::Recording {
+                token: returned,
+                event,
+            } = app.read::<Event>(handshake()).unwrap()
+            else {
+                panic!("expected a recording effect")
+            };
+            assert_eq!((returned, event), (token, expected));
+        }
+        app.write(&Request::BeginScroll { token: 35, area }, handshake())
+            .unwrap();
+        assert!(matches!(
+            app.read::<Event>(handshake()).unwrap(),
+            Event::ManualWheel {
+                token: 35,
+                horizontal: true
+            }
+        ));
         drop(app);
     });
 }

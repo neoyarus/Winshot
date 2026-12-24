@@ -130,8 +130,9 @@ Saved beside an MP4 as `video.with_extension("winshot.json")`:
 ### Shortcut privacy
 
 Winshot follows shortcuts only when you enable `show_shortcuts` or both `write_sidecar` and `record_shortcuts`.
-Showing shortcuts in the video alone keeps them out of the sidecar. Winshot labels shortcuts with Ctrl, Alt or Win
-and excludes ordinary typing, Shift alone and AltGr characters.
+Showing shortcuts in the video alone keeps them out of the sidecar. Winshot labels shortcuts with Ctrl, Alt or Win.
+It also shows non-text editing and navigation commands and F1 through F24, including with Shift. Ordinary typing,
+Space on its own, Shift-only typing and AltGr characters are excluded.
 
 If you have enabled the optional administrator helper, the same settings apply to administrator windows. The recorder
 accepts only completed shortcut labels and clicks inside the recording region from the helper. Local recording

@@ -120,6 +120,39 @@ fn first_frame_and_pauses_use_the_video_clock() {
 }
 
 #[test]
+fn legacy_commands_survive_without_importing_plain_text() {
+    let mut bytes = header();
+    position(&mut bytes, 40., 0., 0., None);
+    for (index, (code, modifiers)) in [
+        (0x09, 0),
+        (0x20, 0),
+        (0x30, 0),
+        (0x41, 1 << 17),
+        (0x27, 1 << 17),
+        (0x74, 0),
+        (0x0d, 0),
+        (0x53, 1 << 18),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        key(&mut bytes, 40.1 + index as f64 * 0.1, true, code, modifiers);
+    }
+    let track = decode(&bytes).unwrap();
+    assert_eq!(
+        track
+            .keys
+            .iter()
+            .map(|k| k.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Tab", "Shift+→", "F5", "Enter", "Ctrl+S"]
+    );
+    let labels = super::super::key_labels(&track.keys, true);
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].text, "Ctrl S");
+}
+
+#[test]
 fn unanchored_tracks_merge_ties_and_ignore_private_key_text() {
     let mut bytes = header();
     position(&mut bytes, 300., -0.125, 0., None);

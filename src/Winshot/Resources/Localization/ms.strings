@@ -535,6 +535,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Tunjuk Ketukan Kekunci";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Menunjukkan pintasan dan kekunci seperti Tab, kekunci anak panah dan F5. Teks yang ditaip tidak dipaparkan.";
 "Shortcuts Only" = "Pintasan Sahaja";
 "All Keystrokes" = "Semua Ketukan Kekunci";
 

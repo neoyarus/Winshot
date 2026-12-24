@@ -525,6 +525,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Toetsaanslagen tonen";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Toont sneltoetsen en toetsen zoals Tab, de pijltjestoetsen en F5. Getypte tekst wordt weggelaten.";
 "Shortcuts Only" = "Alleen sneltoetsen";
 "All Keystrokes" = "Alle toetsaanslagen";
 

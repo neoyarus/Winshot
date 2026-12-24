@@ -538,6 +538,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "விசை அழுத்தங்களைக் காட்டு";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "குறுக்குவழிகளையும் Tab, அம்புக்குறிகள், F5 போன்ற விசைகளையும் காட்டும். தட்டச்சு செய்த உரையைக் காட்டாது.";
 "Shortcuts Only" = "குறுக்குவழிகள் மட்டும்";
 "All Keystrokes" = "அனைத்து விசை அழுத்தங்களும்";
 

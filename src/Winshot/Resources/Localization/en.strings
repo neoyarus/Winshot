@@ -507,6 +507,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Show Keystrokes";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text.";
 "Shortcuts Only" = "Shortcuts Only";
 "All Keystrokes" = "All Keystrokes";
 

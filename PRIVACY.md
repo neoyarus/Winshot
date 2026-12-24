@@ -19,8 +19,9 @@ sharing it. Deleting a history entry leaves separately saved files in place.
 If enabled, recording can include system sound, microphone audio, camera
 video, pointer positions and icons, clicks and shortcut labels. Editable projects may
 store pointer data in a separate file and camera video in a separate MP4.
-The shortcut overlay records combinations such as Ctrl+C and excludes ordinary
-typing. Camera preview starts when you request it in recording setup.
+The shortcut overlay shows combinations such as Ctrl+C and non-text commands
+such as Tab, Enter, arrow keys and F5. It excludes ordinary typing. Camera
+preview starts when you request it in recording setup.
 
 **Run as administrator** is optional. A separate Windows helper handles configured
 shortcuts and scroll capture in administrator windows. During a recording it can

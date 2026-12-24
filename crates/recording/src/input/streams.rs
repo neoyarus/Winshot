@@ -173,6 +173,10 @@ mod tests {
         let scope = RecordingScope::new(&config, AREA);
         for keys in [
             &["Ctrl", "Shift", "S"][..],
+            &["Enter"],
+            &["Shift", "Tab"],
+            &["F24"],
+            &["←"],
             &["Alt", "Tab"],
             &["Win", "←"],
             &["Ctrl", "Alt", "Shift", "Win", "F24"],
@@ -184,6 +188,10 @@ mod tests {
             &[][..],
             &["A"],
             &["Shift", "A"],
+            &["Space"],
+            &["Shift", "Space"],
+            &["F25"],
+            &["Shift", "Shift", "Tab"],
             &["AltGr", "Q"],
             &["Ctrl", "Ctrl", "A"],
             &["Ctrl", "Shift"],

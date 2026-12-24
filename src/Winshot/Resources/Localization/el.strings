@@ -538,6 +538,7 @@
 
 /* Recording — Keystroke Overlay */
 "Show Keystrokes" = "Εμφάνιση πλήκτρων";
+"Shows shortcuts and keys such as Tab, arrows and F5. Excludes typed text." = "Εμφανίζει συντομεύσεις και πλήκτρα όπως Tab, τα βέλη και F5. Παραλείπει το κείμενο που πληκτρολογείτε.";
 "Shortcuts Only" = "Μόνο συντομεύσεις";
 "All Keystrokes" = "Όλα τα πλήκτρα";
 

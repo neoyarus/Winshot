@@ -598,7 +598,24 @@ pub fn key_labels(keys: &[Key], shortcuts_only: bool) -> Vec<Label> {
         } else {
             name
         };
-        let typed = !shortcut && character.chars().count() == 1;
+        // The Windows timeline also uses single-glyph labels for commands.
+        // Keep adjacent arrows separate and preserve Shift on selection moves.
+        let command = matches!(
+            name,
+            "↩" | "⇥"
+                | "⌫"
+                | "⌦"
+                | "⎋"
+                | "↑"
+                | "↓"
+                | "←"
+                | "→"
+                | "↖"
+                | "↘"
+                | "⇞"
+                | "⇟"
+        );
+        let typed = !shortcut && !command && character.chars().count() == 1;
         if !typed {
             flush(&mut typing, &mut labels);
             if shortcut || !shortcuts_only {
@@ -833,6 +850,27 @@ mod tests {
         assert!(lagging > 0.05 && lagging < 0.5, "{lagging}");
         assert!((smooth.position(5.0).unwrap().x - 1.0).abs() < 0.05);
         assert_eq!(raw.idle_opacity(10.0, 2.0), 0.0);
+    }
+
+    #[test]
+    fn commands_keep_their_own_labels_and_respect_shortcuts_only() {
+        let keys = ["←", "Shift+→", "↩", "F5", "Ctrl+↑", "Shift+Tab"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, label)| Key {
+                time: index as f64 * 0.2,
+                label: label.into(),
+            })
+            .collect::<Vec<_>>();
+        let labels = key_labels(&keys, false);
+        assert_eq!(
+            labels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            ["←", "Shift →", "↩", "F5", "Ctrl ↑", "Shift Tab"]
+        );
+        assert!(labels.windows(2).all(|pair| pair[0].end == pair[1].start));
+        let filtered = key_labels(&keys, true);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].text, "Ctrl ↑");
     }
 
     #[test]
