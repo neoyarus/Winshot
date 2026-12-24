@@ -472,6 +472,13 @@ impl Media {
         let mut command = ffmpeg();
         if key_frames {
             command.args(["-threads", "2", "-skip_frame", "nokey", "-noaccurate_seek"]);
+        } else {
+            // Every decoder frame thread can retain a full-size source frame.
+            let threads = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4)
+                .to_string();
+            command.args(["-threads", &threads, "-filter_threads", &threads]);
         }
         if time > 0.0 {
             command.args(["-ss", &format!("{time:.6}")]);
@@ -626,6 +633,8 @@ impl Stream {
             .args([
                 "-vf",
                 &format!("fps={}:start_time=0,{}", media.rate, media.to_rgba(w, h)),
+                "-threads",
+                "1",
                 "-f",
                 "rawvideo",
                 "pipe:1",
@@ -991,6 +1000,46 @@ mod tests {
                 119,
                 "the last frame stays"
             );
+        }
+    }
+
+    #[test]
+    fn scaled_seeks_match_a_sequential_decode_with_b_frames() {
+        let file = Temp::new("b-frames.mp4").unwrap();
+        let mut encode = ffmpeg();
+        encode
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x72:rate=30:duration=2",
+                "-c:v",
+                "libx264",
+                "-g",
+                "30",
+                "-bf",
+                "3",
+                "-y",
+            ])
+            .arg(file_arg(&file.0));
+        Process::spawn(encode).unwrap().finish(&NEVER).unwrap();
+
+        let media = Media::open(&file.0).unwrap();
+        let filter = format!("fps={}:start_time=0,{}", media.rate, media.to_rgba(64, 36));
+        let decoded = ffmpeg()
+            .arg("-i")
+            .arg(file_arg(&file.0))
+            .args(["-vf", &filter, "-f", "rawvideo", "pipe:1"])
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        let bytes = 64 * 36 * 4;
+        assert_eq!(decoded.stdout.len(), 60 * bytes);
+        let mut frames = Frames::new(media, 64, 36, bytes);
+        for index in [44, 0, 12, 59, 30] {
+            let image = frames.at(index as f64 / 30.0).unwrap();
+            assert_eq!(image.px, decoded.stdout[index * bytes..][..bytes]);
         }
     }
 
