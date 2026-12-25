@@ -51,7 +51,7 @@ impl AudioStream {
 }
 
 enum Picture {
-    Memory(Vec<u8>),
+    Memory(IMFMediaBuffer),
     Texture(ID3D11Texture2D),
 }
 
@@ -68,6 +68,7 @@ pub struct Mp4Writer {
     readback: Readback,
     /// The converted texture that software encoding reuses.
     converted: Option<ID3D11Texture2D>,
+    /// The converted picture that pushes from memory reuse.
     spare: Vec<u8>,
     /// Video samples written so far, including repeats of a still picture.
     frames: u64,
@@ -156,9 +157,8 @@ impl Mp4Writer {
             stride >= self.width * 4 && bgra.len() >= stride * (self.height - 1) + self.width * 4,
             "a video frame was incomplete"
         );
-        let mut nv12 = std::mem::take(&mut self.spare);
-        pixels::bgra_to_nv12(bgra, stride, self.width, self.height, &mut nv12);
-        self.push(Picture::Memory(nv12), time)
+        pixels::bgra_to_nv12(bgra, stride, self.width, self.height, &mut self.spare);
+        self.push(Picture::Memory(mf::memory_buffer(&self.spare)?), time)
     }
 
     pub fn push_texture(&mut self, frame: &ID3D11Texture2D, time: i64) -> Result<()> {
@@ -180,17 +180,25 @@ impl Mp4Writer {
         match converted {
             Some(Ok(texture)) if self.hardware => self.push(Picture::Texture(texture), time),
             Some(Ok(texture)) => {
-                let (width, height) = (self.width, self.height);
-                let mut nv12 = std::mem::take(&mut self.spare);
-                nv12.clear();
-                self.readback
-                    .read(&gpu, &texture, DXGI_FORMAT_NV12, area, |bytes, pitch| {
-                        for y in 0..height * 3 / 2 {
-                            nv12.extend_from_slice(&bytes[y * pitch..][..width]);
-                        }
-                    })?;
+                let width = self.width;
+                let length = width * self.height * 3 / 2;
+                // Straight into the encoder's buffer, because a second copy of every frame is slow at 4K.
+                let buffer = self.readback.read(
+                    &gpu,
+                    &texture,
+                    DXGI_FORMAT_NV12,
+                    area,
+                    |bytes, pitch| {
+                        mf::filled_buffer(length, |nv12| {
+                            for (to, from) in nv12.chunks_exact_mut(width).zip(bytes.chunks(pitch))
+                            {
+                                to.copy_from_slice(&from[..width]);
+                            }
+                        })
+                    },
+                )??;
                 self.converted = Some(texture);
-                self.push(Picture::Memory(nv12), time)
+                self.push(Picture::Memory(buffer), time)
             }
             failed => {
                 if failed.is_some() {
@@ -217,9 +225,7 @@ impl Mp4Writer {
             }
             None => 0,
         };
-        if let Some((_, Picture::Memory(old))) = self.pending.replace((time, picture)) {
-            self.spare = old;
-        }
+        self.pending = Some((time, picture));
         Ok(())
     }
 
@@ -239,7 +245,7 @@ impl Mp4Writer {
         while *start < end {
             let duration = (end - *start).min(60 * SECOND);
             let buffer = match picture {
-                Picture::Memory(data) => mf::memory_buffer(data)?,
+                Picture::Memory(buffer) => buffer.clone(),
                 Picture::Texture(texture) => unsafe {
                     let buffer =
                         MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &*texture, 0, false)?;
