@@ -24,6 +24,9 @@ use std::{
 /// How long to wait for FFmpeg before it counts as stuck.
 pub const PATIENCE: Duration = Duration::from_secs(5);
 
+/// How many frames FFmpeg gets at once. More would only take their memory a second time.
+const AHEAD: usize = 4;
+
 /// A frame in memory as NV12.
 pub type Nv12 = Arc<Vec<u8>>;
 
@@ -57,8 +60,9 @@ pub struct Encoder {
     running: Running,
     /// Whether the running process has returned a picture since it was started again.
     works: bool,
-    /// Frames without a picture yet. They are sent again if the process ends.
+    /// Frames without a picture yet, and how many of them FFmpeg has. They are sent again if it ends.
     frames: VecDeque<Frame>,
+    sent: usize,
     pub parameters: Vec<u8>,
 }
 
@@ -76,18 +80,26 @@ impl Encoder {
             running,
             works: true,
             frames: VecDeque::new(),
+            sent: 0,
             parameters,
         })
     }
 
     pub fn push(&mut self, nv12: Nv12, start: i64, duration: i64) {
-        // If the process has ended, `next` starts another one and sends the frame again.
-        let _ = self.running.input.send(nv12.clone());
         self.frames.push_back(Frame {
             nv12,
             start,
             duration,
         });
+        self.send();
+    }
+
+    fn send(&mut self) {
+        while self.sent < self.frames.len().min(AHEAD) {
+            // If the process has ended, `next` starts another one and sends the frame again.
+            let _ = self.running.input.send(self.frames[self.sent].nv12.clone());
+            self.sent += 1;
+        }
     }
 
     /// How many frames have no picture yet.
@@ -103,6 +115,8 @@ impl Encoder {
                 Ok(Answer::Picture(data, is_key)) => {
                     self.works = true;
                     let frame = self.frames.pop_front();
+                    self.sent -= 1;
+                    self.send();
                     return Ok(frame.map(|frame| Picture {
                         data,
                         is_key,
@@ -129,9 +143,8 @@ impl Encoder {
         );
         log::warn!(target: "winshot_diagnostics", "FFmpeg stopped while recording and is started again");
         self.running = launch(&self.options).context("the video encoder stopped")?;
-        for frame in &self.frames {
-            let _ = self.running.input.send(frame.nv12.clone());
-        }
+        self.sent = 0;
+        self.send();
         Ok(())
     }
 

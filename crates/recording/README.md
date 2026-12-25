@@ -161,7 +161,7 @@ One thread owns the graphics device and the encoder. Capture threads only send i
 - **Frames** are cropped and converted to NV12 on the graphics card. A still screen writes one frame a second. Effects
   read back only the pixels they cover.
 - **Memory** is bounded: two captured frames, at most 1024 queued messages, five seconds of sound before the first
-  frame, and 128 MB of frames waiting for the encoder. After that, frames are skipped. Pointer samples go to disk.
+  frame, and 256 MB of frames waiting for the encoder. After that, frames are skipped. Pointer samples go to disk.
 - **Sound** is stamped with the same clock as the frames. Gaps become silence, so tracks stay in sync.
 - **Encoding** runs in an `ffmpeg.exe` that gets raw frames through a pipe and returns one picture for each, before the
   next frame is due. The recording thread adds the times and writes the file. If FFmpeg ends, it is started again and gets

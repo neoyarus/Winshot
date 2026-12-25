@@ -20,8 +20,8 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 
-/// Raw video that may wait for the encoder before frames are dropped. FFmpeg can hold a copy of all of it.
-const MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
+/// Raw video that may wait for the encoder before frames are dropped.
+const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
 /// Smaller timing errors in sound are ignored, so jitter is not heard. Larger ones are corrected.
 const AUDIO_TOLERANCE: i64 = SECOND / 50;
 
