@@ -43,7 +43,13 @@ pub fn screen(gpu: &Gpu, part: Region, read: impl FnOnce(&[u8], usize)) -> Resul
         let (texture, stage) = upright(gpu, &frame, part, [turns, white, 0., 0.])?;
         let context = device.GetImmediateContext()?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        // Waiting inside Map would keep the window from using the device meanwhile.
+        let no_wait = D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32;
+        context.Flush();
+        while let Err(error) = context.Map(&stage, 0, D3D11_MAP_READ, no_wait, Some(&mut mapped)) {
+            ensure!(error.code() == DXGI_ERROR_WAS_STILL_DRAWING, error);
+            std::thread::sleep(Duration::from_micros(300));
+        }
         let pitch = mapped.RowPitch as usize;
         read(
             std::slice::from_raw_parts(mapped.pData.cast(), pitch * part.h as usize),
@@ -59,10 +65,12 @@ pub fn screen(gpu: &Gpu, part: Region, read: impl FnOnce(&[u8], usize)) -> Resul
 
 unsafe fn output(device: &ID3D11Device, part: Region) -> Result<(IDXGIOutput6, DXGI_OUTPUT_DESC1)> {
     unsafe {
-        let card = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?;
-        // An older factory does not notice a screen that was turned or switched to HDR.
-        let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
-        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(card.AdapterLuid)?;
+        let mut adapter = device.cast::<IDXGIDevice>()?.GetAdapter()?;
+        if !adapter.GetParent::<IDXGIFactory1>()?.IsCurrent().as_bool() {
+            // A screen was added, turned or switched to HDR, which only a new factory notices.
+            let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
+            adapter = factory.EnumAdapterByLuid(adapter.GetDesc()?.AdapterLuid)?;
+        }
         for i in 0.. {
             let output: IDXGIOutput6 = adapter.EnumOutputs(i)?.cast()?;
             let desc = output.GetDesc1()?;

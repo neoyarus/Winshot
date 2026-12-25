@@ -6,7 +6,7 @@ use crate::render::Options;
 use crate::source::{Picture, Quality, Renderer, Source};
 use crate::timing::TimeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -296,16 +296,21 @@ impl<R: Fn()> Worker<R> {
     }
 
     fn run(mut self, commands: Receiver<Command>) {
-        let tick = Duration::from_secs_f64(1.0 / 60f64.min(self.renderer.rate()));
-        let mut next = Instant::now();
+        let rate = 60f64.min(self.renderer.rate());
         loop {
             let started = Instant::now();
             self.advance();
             self.draw();
             // Only the newest state matters: drop the moments a drag has already left behind.
             let first = if self.clock.is_some() {
-                next = (next + tick).max(started);
-                commands.recv_timeout(next.saturating_duration_since(Instant::now()))
+                // Halfway through the next frame, so that a small delay never skips or repeats one.
+                // Waiting for commands instead could take 15 ms longer than asked.
+                let wait = Duration::from_secs_f64((1.5 - (self.time * rate).fract()) / rate);
+                std::thread::sleep(wait.saturating_sub(started.elapsed()));
+                commands.try_recv().map_err(|error| match error {
+                    TryRecvError::Empty => RecvTimeoutError::Timeout,
+                    TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                })
             } else {
                 commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
