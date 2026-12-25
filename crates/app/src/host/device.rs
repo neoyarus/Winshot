@@ -28,26 +28,29 @@ const SCREEN: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 #[derive(Clone)]
 pub struct Gpu {
-    device: ID3D11Device,
+    pub(crate) device: ID3D11Device,
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     layout: ID3D11InputLayout,
     blend: ID3D11BlendState,
     raster: ID3D11RasterizerState,
+    /// These two copy a screen.
+    pub(crate) corner: ID3D11VertexShader,
+    pub(crate) upright: ID3D11PixelShader,
 }
-// The device can be used from any thread. Only the UI thread uses its immediate context.
+// The device can be used from any thread. The UI thread draws with its immediate context. Other
+// threads only make single calls to it, which its lock keeps apart.
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
-pub struct Texture(ID3D11ShaderResourceView);
+pub struct Texture(pub(crate) ID3D11ShaderResourceView);
 unsafe impl Send for Texture {}
 
-fn made<T>(result: windows::core::Result<()>, value: Option<T>) -> Result<T> {
+pub(crate) fn made<T>(result: windows::core::Result<()>, value: Option<T>) -> Result<T> {
     result?;
     value.context("Direct3D returned nothing")
 }
-fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    let source = include_str!("shader.hlsl");
+fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     let mut code = None;
     let result = unsafe {
         D3DCompile(
@@ -70,7 +73,7 @@ fn bytes(blob: &ID3DBlob) -> &[u8] {
     unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
 }
 impl Gpu {
-    fn create(driver: D3D_DRIVER_TYPE) -> Result<Self> {
+    pub(crate) fn create(driver: D3D_DRIVER_TYPE) -> Result<Self> {
         unsafe {
             let mut device = None;
             let result = D3D11CreateDevice(
@@ -86,11 +89,20 @@ impl Gpu {
             );
             let device = made(result, device)?;
             device.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
+            let threads = device.GetImmediateContext()?.cast::<ID3D11Multithread>()?;
+            let _ = threads.SetMultithreadProtected(true);
+            let windows = include_str!("shader.hlsl");
+            let screens = include_str!("../platform/desktop/screen.hlsl");
             let (vs, ps) = (
-                compile(s!("vertex"), s!("vs_4_0"))?,
-                compile(s!("pixel"), s!("ps_4_0"))?,
+                compile(windows, s!("vertex"), s!("vs_4_0"))?,
+                compile(windows, s!("pixel"), s!("ps_4_0"))?,
+            );
+            let (corner_vs, upright_ps) = (
+                compile(screens, s!("corner"), s!("vs_4_0"))?,
+                compile(screens, s!("upright"), s!("ps_4_0"))?,
             );
             let (mut vertex, mut pixel, mut layout) = (None, None, None);
+            let (mut corner, mut upright) = (None, None);
             let input = |name, format, offset| D3D11_INPUT_ELEMENT_DESC {
                 SemanticName: name,
                 Format: format,
@@ -141,6 +153,14 @@ impl Gpu {
                 raster: made(
                     device.CreateRasterizerState(&raster, Some(&mut rasterizer)),
                     rasterizer,
+                )?,
+                corner: made(
+                    device.CreateVertexShader(bytes(&corner_vs), None, Some(&mut corner)),
+                    corner,
+                )?,
+                upright: made(
+                    device.CreatePixelShader(bytes(&upright_ps), None, Some(&mut upright)),
+                    upright,
                 )?,
                 device,
             })
@@ -633,6 +653,24 @@ fn buffer(device: &ID3D11Device, size: u32, bind: D3D11_BIND_FLAG) -> Result<ID3
     let mut buffer = None;
     made(
         unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) },
+        buffer,
+    )
+}
+/// A constant buffer that is only used once.
+pub(crate) fn buffer_of(device: &ID3D11Device, values: &[f32; 4]) -> Result<ID3D11Buffer> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: size_of_val(values) as u32,
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        ..Default::default()
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: values.as_ptr().cast(),
+        ..Default::default()
+    };
+    let mut buffer = None;
+    made(
+        unsafe { device.CreateBuffer(&desc, Some(&data), Some(&mut buffer)) },
         buffer,
     )
 }

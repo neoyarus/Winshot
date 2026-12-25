@@ -22,7 +22,7 @@ use anyhow::{Context, Result, ensure};
 use egui::{self, Key, Rect, vec2};
 use image::RgbaImage;
 use std::{
-    sync::{Arc, LazyLock, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Foundation::HWND;
@@ -88,7 +88,6 @@ impl Host {
         Ok(())
     }
     fn freeze(&mut self, start: Start) -> Result<()> {
-        platform::desktop_sync();
         let desktop = desktop::desktop();
         let screen = desktop::monitor(desktop::cursor()).bounds;
         let windows = desktop::windows(self.prefs.flag("browserElementSnapEnabled", true));
@@ -105,20 +104,17 @@ impl Host {
         );
         let gpu = self.gpu.clone();
         overlay.copying = Some(Task::start(move || {
-            // Both take a while, and neither needs the other until the first screen is read.
-            let (gpu, sent) = (&LazyLock::new(move || gpu.gpu()), &Mutex::new(vec![]));
-            let image = std::thread::scope(|scope| {
-                scope.spawn(|| LazyLock::force(gpu));
-                desktop::capture_parts(desktop, cursor, &|part, pixels| {
-                    if let Some(gpu) = &**gpu
-                        && let Ok(texture) = gpu.upload(part.w, part.h, pixels)
-                    {
-                        sent.lock().unwrap().push((part.local(desktop), texture));
-                    }
-                })
-            })?;
-            let sent = std::mem::take(&mut *sent.lock().unwrap());
-            Ok((image, (**gpu).clone().map(|gpu| (gpu, sent))))
+            let gpu = gpu.gpu();
+            // Windows that were just hidden are gone from the next frame on. The graphics card
+            // waits for that frame itself.
+            if cursor || gpu.is_none() {
+                platform::desktop_sync();
+            }
+            let (image, mut sent) = desktop::capture_parts(desktop, cursor, gpu.as_ref())?;
+            for (part, _) in &mut sent {
+                *part = part.local(desktop);
+            }
+            Ok((image, gpu.map(|gpu| (gpu, sent))))
         }));
         self.open(overlay);
         Ok(())

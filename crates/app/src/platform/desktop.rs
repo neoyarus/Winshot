@@ -1,6 +1,8 @@
 //! Pixel coordinates in this module are physical, relative to the virtual
 //! Windows desktop. The primary monitor can lie anywhere inside that desktop.
 mod apps;
+mod duplicate;
+use crate::host::device::{Gpu, Texture};
 use anyhow::{Context, Result, anyhow, ensure};
 pub(crate) use apps::app_name;
 use apps::process_name;
@@ -362,14 +364,14 @@ pub fn screens() -> Vec<Region> {
 /// Copy part of the desktop. Monitors are read at the same time, which takes a
 /// third of the time of one large copy.
 pub fn capture(area: Region, with_cursor: bool) -> Result<RgbaImage> {
-    capture_parts(area, with_cursor, &|_, _| {})
+    Ok(capture_parts(area, with_cursor, None)?.0)
 }
-/// Also hands over the opaque BGRA pixels of each part as soon as they are read.
+/// Also returns a texture of each part, if there is a graphics card.
 pub fn capture_parts(
     area: Region,
     with_cursor: bool,
-    each: &(dyn Fn(Region, &[u8]) + Sync),
-) -> Result<RgbaImage> {
+    gpu: Option<&Gpu>,
+) -> Result<(RgbaImage, Vec<(Region, Texture)>)> {
     let count = area.w as u64 * area.h as u64;
     ensure!(
         area.w > 0 && area.h > 0 && count <= 128 * 1024 * 1024,
@@ -398,21 +400,26 @@ pub fn capture_parts(
             .for_each(|row| row.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]));
     }
     let target = Target(image.as_mut_ptr());
+    let copy = |part| copy_part(part, area, target, with_cursor, gpu);
     if let [part] = parts[..] {
-        copy_part(part, area, target, with_cursor, each)?;
-        return Ok(image);
+        let texture = copy(part)?;
+        return Ok((image, texture.map(|t| (part, t)).into_iter().collect()));
     }
-    std::thread::scope(|scope| {
+    let textures = std::thread::scope(|scope| {
         let work: Vec<_> = parts
             .iter()
-            .map(|&part| scope.spawn(move || copy_part(part, area, target, with_cursor, each)))
+            .map(|&part| (part, scope.spawn(move || copy(part))))
             .collect();
-        work.into_iter().try_for_each(|w| {
-            w.join()
-                .unwrap_or_else(|_| Err(anyhow!("Could not copy the screen")))
-        })
+        work.into_iter()
+            .filter_map(|(part, w)| {
+                w.join()
+                    .unwrap_or_else(|_| Err(anyhow!("Could not copy the screen")))
+                    .map(|texture| Some((part, texture?)))
+                    .transpose()
+            })
+            .collect::<Result<_>>()
     })?;
-    Ok(image)
+    Ok((image, textures))
 }
 
 /// The start of an image that `area` describes. Parts never overlap, so each
@@ -434,8 +441,33 @@ fn copy_part(
     area: Region,
     target: Target,
     with_cursor: bool,
-    each: &(dyn Fn(Region, &[u8]) + Sync),
-) -> Result<()> {
+    gpu: Option<&Gpu>,
+) -> Result<Option<Texture>> {
+    let width = part.w as usize;
+    let first = (part.y - area.y) as usize * area.w as usize + (part.x - area.x) as usize;
+    let keep = |pixels: &[u8], pitch: usize| {
+        pixels
+            .par_chunks(pitch)
+            .enumerate()
+            .with_min_len(64)
+            .for_each(|(y, src)| {
+                // SAFETY: Each row of the part is a different span of the image.
+                let dst = unsafe { target.row(first + y * area.w as usize, width) };
+                for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                    *d = swap_red_and_blue(*s);
+                }
+            });
+    };
+    // Only GDI can add the pointer.
+    if let Some(gpu) = gpu.filter(|_| !with_cursor) {
+        match duplicate::screen(gpu, part, keep) {
+            Ok(texture) => return Ok(Some(texture)),
+            Err(error) => {
+                log::info!(target: "winshot_diagnostics", "Copying a screen with GDI: {error:#}");
+                crate::platform::desktop_sync();
+            }
+        }
+    }
     // Use a top-down, contiguous DIB owned by this thread. The GDI object
     // stays selected until after the pixels have been copied into Rust memory.
     unsafe {
@@ -496,29 +528,16 @@ fn copy_part(
             draw_cursor(surface.dc, part);
         }
         GdiFlush();
-        let width = part.w as usize;
         let pixels =
             std::slice::from_raw_parts_mut(bits.cast::<[u8; 4]>(), width * part.h as usize);
         pixels.par_chunks_mut(width * 64).for_each(make_opaque);
-        let pixels = &*pixels;
-        let first = (part.y - area.y) as usize * area.w as usize + (part.x - area.x) as usize;
-        rayon::join(
-            || each(part, pixels.as_flattened()),
-            || {
-                pixels
-                    .par_chunks_exact(width)
-                    .enumerate()
-                    .with_min_len(64)
-                    .for_each(|(y, src)| {
-                        let dst = target.row(first + y * area.w as usize, width);
-                        for (d, s) in dst.iter_mut().zip(src) {
-                            *d = swap_red_and_blue(*s);
-                        }
-                    })
-            },
+        let pixels = pixels.as_flattened();
+        let (texture, ()) = rayon::join(
+            || gpu.and_then(|gpu| gpu.upload(part.w, part.h, pixels).ok()),
+            || keep(pixels, width * 4),
         );
+        Ok(texture)
     }
-    Ok(())
 }
 
 /// GDI leaves the fourth byte undefined.
