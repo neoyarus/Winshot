@@ -282,7 +282,7 @@ impl Renderer {
         drawn.ok()
     }
 
-    /// Starts Direct3D while FFmpeg already works on the first frame.
+    /// Starts Direct3D while a decoder gets ready for the first frame.
     #[cfg(windows)]
     fn start_gpu(&mut self, time: f64) {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -290,14 +290,22 @@ impl Renderer {
             return;
         }
         let media = &self.source.media;
-        let decodes = self.quality == Quality::Preview && media.first_frame.is_some();
-        if !decodes || self.frames.yuv.is_none() {
+        let decodes = self.quality == Quality::Preview
+            && self.frames.yuv.is_some()
+            && media.first_frame.is_some();
+        let start = || Gpu::new(D3D_DRIVER_TYPE_HARDWARE).ok();
+        self.gpu = if decodes {
+            std::thread::scope(|scope| {
+                scope.spawn(|| Video::warm_up(media));
+                start()
+            })
+        } else {
             self.frames.prepare(time);
-        }
-        self.gpu = Gpu::new(D3D_DRIVER_TYPE_HARDWARE).ok();
+            start()
+        };
         match &self.gpu {
             Some(gpu) if gpu.is_card() => {
-                if decodes && self.frames.yuv.is_some() {
+                if decodes {
                     self.video = Video::open(&gpu.device, media).ok();
                 }
             }

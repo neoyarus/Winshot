@@ -32,6 +32,17 @@ pub(crate) struct Video {
 }
 
 impl Video {
+    /// Loads Windows' decoder, which takes as long as starting Direct3D and can happen meanwhile.
+    pub(crate) fn warm_up(media: &Media) -> Result<()> {
+        let _windows = MediaFoundation::new()?;
+        // SAFETY: Every pointer lives through its call.
+        unsafe {
+            let reader = MFCreateSourceReaderFromURL(&mf::path(media.input_path()), None)?;
+            reader.SetCurrentMediaType(VIDEO, None, &nv12()?)?;
+        }
+        Ok(())
+    }
+
     /// Fails if Windows cannot decode this file on the card.
     pub(crate) fn open(device: &ID3D11Device, media: &Media) -> Result<Self> {
         let windows = MediaFoundation::new()?;
@@ -89,6 +100,16 @@ impl Drop for Video {
     }
 }
 
+fn nv12() -> Result<IMFMediaType> {
+    // SAFETY: The keys and values are constants.
+    unsafe {
+        let kind = MFCreateMediaType()?;
+        kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        kind.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        Ok(kind)
+    }
+}
+
 /// The device that decodes and draws.
 #[derive(Clone)]
 struct Card(ID3D11Device);
@@ -138,10 +159,7 @@ impl Stream {
             let reader = MFCreateSourceReaderFromURL(&mf::path(media.input_path()), &attributes)?;
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(VIDEO, true)?;
-            let kind = MFCreateMediaType()?;
-            kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            kind.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-            reader.SetCurrentMediaType(VIDEO, None, &kind)?;
+            reader.SetCurrentMediaType(VIDEO, None, &nv12()?)?;
             (reader, context)
         };
         let bytes = media.width as usize * media.height as usize * 3 / 2;
