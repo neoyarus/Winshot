@@ -1,14 +1,17 @@
 //! Everything read from disk about the recording being edited, shared between threads.
 
 #[cfg(windows)]
+use crate::card::Video;
+#[cfg(windows)]
 use crate::gpu::{Content, Gpu};
 use crate::media::{Frames, Media};
 use crate::model::{BackgroundKind, Project};
+use crate::player::{OpenTexture, Shown};
 use crate::raster::Image;
 use crate::render::{Cache, Options, Scene};
 use crate::scene::even;
 use crate::telemetry::{Telemetry, session_directory, valid_file_name};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,6 +42,12 @@ impl Source {
     }
 }
 
+/// A finished picture: packed RGB, or a texture for the window.
+pub enum Picture {
+    Rgb(Vec<u8>),
+    Shown(Arc<Shown>),
+}
+
 /// Decodes and draws a project's frames. Preview and export each own one.
 pub struct Renderer {
     source: Arc<Source>,
@@ -51,6 +60,11 @@ pub struct Renderer {
     camera: Option<(PathBuf, Option<Frames>)>,
     options: Options,
     quality: Quality,
+    /// Where pictures are shown without leaving the graphics card.
+    pub window: Option<OpenTexture>,
+    /// Decodes instead of `frames` where it can.
+    #[cfg(windows)]
+    video: Option<Video>,
     #[cfg(windows)]
     gpu: Option<Gpu>,
     #[cfg(windows)]
@@ -134,6 +148,9 @@ impl Renderer {
             camera: None,
             options,
             quality,
+            window: None,
+            #[cfg(windows)]
+            video: None,
             #[cfg(windows)]
             gpu: None,
             #[cfg(windows)]
@@ -175,6 +192,10 @@ impl Renderer {
 
     /// Gets ready to jump to a moment of the recording.
     pub fn prepare(&mut self, time: f64) {
+        #[cfg(windows)]
+        if let Some(video) = &mut self.video {
+            return video.prepare(time);
+        }
         self.frames.prepare(time);
     }
 
@@ -187,22 +208,33 @@ impl Renderer {
 
     /// Draws the finished picture for a moment of the recording, as packed RGB.
     pub fn render(&mut self, time: f64) -> Result<Vec<u8>> {
+        match self.draw(time)? {
+            Picture::Rgb(rgb) => Ok(rgb),
+            Picture::Shown(_) => unreachable!("only the player has a window"),
+        }
+    }
+
+    pub fn draw(&mut self, time: f64) -> Result<Picture> {
         // The end of the recording is after its last frame.
         let time = time.clamp(0.0, (self.source.media.duration - 1e-4).max(0.0));
         #[cfg(windows)]
         self.start_gpu(time);
-        let content = self.frames.at(time)?;
-        let yuv = self.frames.yuv;
         let webcam = self.webcam(time);
         let webcam = webcam.as_deref();
         #[cfg(windows)]
-        if let Some(gpu) = &mut self.gpu {
+        if let Some(picture) = self.draw_decoded(webcam, time) {
+            return Ok(picture);
+        }
+        let content = self.frames.at(time)?;
+        let yuv = self.frames.yuv;
+        #[cfg(windows)]
+        if self.gpu.is_some() {
             let content = match yuv {
                 Some(matrix) => Content::Yuv(&content, matrix, self.size.into()),
                 None => Content::Rgba(&content),
             };
-            if let Ok(rgb) = gpu.render(&self.scene, &mut self.cache, content, webcam, time) {
-                return Ok(rgb);
+            if let Ok(picture) = self.draw_on_card(content, webcam, time) {
+                return Ok(picture);
             }
             self.gpu = None;
             self.decode_to_rgba();
@@ -210,20 +242,74 @@ impl Renderer {
         let converted = yuv.map(|matrix| Image::from_yuv(&content, matrix));
         let content = converted.as_ref().unwrap_or(&content);
         let image = self.scene.render(&mut self.cache, content, webcam, time);
-        Ok(image.to_rgb())
+        Ok(Picture::Rgb(image.to_rgb()))
     }
 
-    /// Starts Direct3D while FFmpeg already works on the first frame.
+    #[cfg(windows)]
+    fn draw_on_card(
+        &mut self,
+        content: Content<'_>,
+        webcam: Option<&Image>,
+        time: f64,
+    ) -> Result<Picture> {
+        let gpu = self.gpu.as_mut().context("No graphics card")?;
+        if let Some(open) = &self.window {
+            match gpu.share(&self.scene, open) {
+                Ok(room) => {
+                    let (scene, cache) = (&self.scene, &mut self.cache);
+                    let shown = gpu.show(scene, cache, content, webcam, time, room)?;
+                    return Ok(Picture::Shown(shown));
+                }
+                // It is drawn by the processor or by another card.
+                Err(_) => self.window = None,
+            }
+        }
+        let rgb = gpu.render(&self.scene, &mut self.cache, content, webcam, time)?;
+        Ok(Picture::Rgb(rgb))
+    }
+
+    /// Draws a frame that the graphics card decodes. If that fails, FFmpeg takes over.
+    #[cfg(windows)]
+    fn draw_decoded(&mut self, webcam: Option<&Image>, time: f64) -> Option<Picture> {
+        let matrix = self.source.media.yuv?;
+        let drawn = self.video.as_mut()?.at(time).and_then(|planes| {
+            let content = Content::Decoded(&planes, matrix, self.size.into());
+            self.draw_on_card(content, webcam, time)
+        });
+        if drawn.is_err() {
+            self.video = None;
+        }
+        drawn.ok()
+    }
+
+    /// Starts Direct3D while a decoder gets ready for the first frame.
     #[cfg(windows)]
     fn start_gpu(&mut self, time: f64) {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
         if std::mem::replace(&mut self.tried_gpu, true) {
             return;
         }
-        self.frames.prepare(time);
-        self.gpu = Gpu::new(D3D_DRIVER_TYPE_HARDWARE).ok();
-        if !self.gpu.as_ref().is_some_and(Gpu::is_card) {
-            self.decode_to_rgba();
+        let media = &self.source.media;
+        let decodes = self.quality == Quality::Preview
+            && self.frames.yuv.is_some()
+            && media.first_frame.is_some();
+        let start = || Gpu::new(D3D_DRIVER_TYPE_HARDWARE).ok();
+        self.gpu = if decodes {
+            std::thread::scope(|scope| {
+                scope.spawn(|| Video::warm_up(media));
+                start()
+            })
+        } else {
+            self.frames.prepare(time);
+            start()
+        };
+        match &self.gpu {
+            Some(gpu) if gpu.is_card() => {
+                if decodes {
+                    self.video = Video::open(&gpu.device, media).ok();
+                }
+            }
+            _ => self.decode_to_rgba(),
         }
     }
 
@@ -330,5 +416,164 @@ fn a_frame_the_graphics_card_loses_is_drawn_on_the_cpu() {
         }
         // The decoder goes on in RGBA from the next frame.
         assert_eq!(testing::number(&renderer.picture(0.7)), 21);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod decoding {
+    use super::*;
+    use crate::media::{Process, Temp, ffmpeg, file_arg, testing};
+    use crate::model::Look;
+
+    /// Encodes the video that spells its frame numbers again, large enough for a card's decoder.
+    fn encode(filter: &str, options: &str) -> Temp {
+        let input = testing::video(4);
+        let file = Temp::new("decoding.mp4").unwrap();
+        let mut command = ffmpeg();
+        command
+            .arg("-i")
+            .arg(file_arg(&input.0))
+            .args(["-vf", filter, "-c:v", "libx264", "-preset", "veryfast"])
+            .args(options.split(' '))
+            .arg(file_arg(&file.0));
+        let process = Process::spawn(command).unwrap();
+        process.finish(&testing::NEVER).unwrap();
+        file
+    }
+
+    /// Draws a file as the preview does, on the card or with FFmpeg.
+    fn preview(media: &Media, card: bool) -> Renderer {
+        let source = Arc::new(Source {
+            media: media.clone(),
+            telemetry: Telemetry::default(),
+            directory: PathBuf::new(),
+        });
+        let project = Arc::new(Project::new(media.duration, Look::default()));
+        let options = Options::export(480.0 / media.width);
+        let mut renderer = Renderer::new(source, project, options, Quality::Preview);
+        renderer.picture(0.0);
+        if !card {
+            renderer.video = None;
+        }
+        renderer
+    }
+
+    #[test]
+    fn the_card_and_ffmpeg_show_the_same_frames() {
+        let large = "scale=640:360:flags=neighbor";
+        let still = format!("select='lt(t,1)+not(mod(n,29))',{large}");
+        let uneven = format!("setpts='(N+0.4*mod(N,3))/30/TB',{large}");
+        let cases = [
+            // The edit list of files with B-frames hides that they start late.
+            ("B-frames", large, "-bf 3 -g 50 -c:a copy"),
+            ("one key frame", large, "-bf 2 -g 500 -an"),
+            ("still screen", &still, "-fps_mode vfr -bf 0 -g 30 -an"),
+            (
+                "uneven",
+                &uneven,
+                "-fps_mode passthrough -enc_time_base 1:90000 -an",
+            ),
+            // As Winshot records.
+            (
+                "fragments",
+                large,
+                "-bf 0 -g 30 -c:a copy -movflags +frag_keyframe+empty_moov",
+            ),
+            (
+                "1088 rows",
+                "scale=1920:1080:flags=neighbor",
+                "-colorspace bt709 -color_range tv -g 30 -an",
+            ),
+            ("BT.601", large, "-colorspace smpte170m -g 30 -an"),
+        ];
+        std::thread::scope(|scope| {
+            for (name, filter, options) in cases {
+                scope.spawn(move || {
+                    let file = encode(filter, options);
+                    let media = Media::open(&file.0).unwrap();
+                    let mut card = preview(&media, true);
+                    if card.video.is_none() {
+                        eprintln!("Skipping {name}: no card decodes it");
+                        return;
+                    }
+                    let at = |i: i64| (i as f64 + 0.1) / media.rate.fps();
+                    let count = (media.duration * media.rate.fps()).round() as i64;
+                    let mut reference = preview(&media, false);
+                    let expected: Vec<_> = (0..count).map(|i| reference.picture(at(i))).collect();
+                    let forward = 0..count;
+                    let back = (count - 40..count).rev();
+                    let jumps = [7, 8, 9, 60, 59, 31, 34, 37, 95, 2, 1, 0, 45, 200].into_iter();
+                    for i in forward.chain(back).chain(jumps) {
+                        let picture = card.picture(at(i));
+                        let expected = &expected[i.min(count - 1) as usize];
+                        let numbers = (testing::number(&picture), testing::number(expected));
+                        assert_eq!(numbers.0, numbers.1, "{name}, frame {i}");
+                        let off = picture.px.iter().zip(&expected.px);
+                        let off = off.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                        assert!(off <= 1, "{name}, frame {i}: colors are {off} levels off");
+                    }
+                    assert!(card.video.is_some(), "{name}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_cut_is_ready_and_a_broken_decoder_hands_over_to_ffmpeg() {
+        let file = encode("scale=640:360:flags=neighbor", "-bf 2 -g 60 -an");
+        let media = Media::prepare(&file.0, |_| true).unwrap();
+        let copy = media.input_path().to_owned();
+        let mut closed = preview(&media, true);
+        let mut preview = preview(&media, true);
+        drop(media);
+        if preview.video.is_none() {
+            eprintln!("Skipping: no card decodes it");
+            return;
+        }
+        // On the way to two cuts.
+        closed.prepare(3.0);
+        closed.prepare(2.0);
+        drop(closed);
+        let number = |preview: &mut Renderer, i: i64| {
+            testing::number(&preview.picture((i as f64 + 0.1) / 30.0))
+        };
+        // Pixels are handed to a window that cannot draw textures.
+        preview.window = Some(Box::new(|_| None));
+        assert_eq!(number(&mut preview, 12), 12);
+        assert!(preview.window.is_none());
+        preview.prepare(3.0);
+        for i in [13, 14, 91, 92, 95, 13] {
+            assert_eq!(number(&mut preview, i), i);
+        }
+        preview.video.as_mut().unwrap().break_decoder();
+        assert_eq!(number(&mut preview, 70), 70);
+        assert!(preview.video.is_none() && preview.gpu.is_some());
+        assert_eq!(number(&mut preview, 71), 71);
+        // Nothing keeps the private copy open.
+        assert!(copy.exists());
+        drop(preview);
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn turned_and_trimmed_files_are_left_to_ffmpeg() {
+        let whole = encode("scale=640:360:flags=neighbor", "-bf 2 -g 60 -an");
+        for (before, after) in [("-display_rotation 180", ""), ("-ss 1.3", ""), ("", "-t 2")] {
+            let file = Temp::new("changed.mp4").unwrap();
+            let mut command = ffmpeg();
+            command
+                .args(before.split_whitespace())
+                .arg("-i")
+                .arg(file_arg(&whole.0))
+                .args(after.split_whitespace())
+                .args(["-c", "copy"])
+                .arg(file_arg(&file.0));
+            let process = Process::spawn(command).unwrap();
+            process.finish(&testing::NEVER).unwrap();
+            let media = Media::open(&file.0).unwrap();
+            let left = media.first_frame.is_none();
+            // Cutting the end off leaves nothing hidden.
+            assert_eq!(left, after.is_empty(), "{before}{after}");
+        }
     }
 }

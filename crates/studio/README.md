@@ -19,6 +19,8 @@ studio.is_dirty();   // edited since it was opened or last exported
   project-save and cancellation checks as a native close, and forward Menu to the Windows system menu.
 - `configure` reads Studio defaults and the recording destination from the app. Merge the changed keys
   from `take_preferences` back into the user's current settings. Use `set_command_keys` for editor undo and redo.
+- `draw_textures` lets the preview stay on the graphics card when the window is drawn with Direct3D 11.
+  Without it, or when it fails, pictures arrive as ordinary egui textures.
 - `take_export` reports finished saves. `take_action` delivers clipboard and upload files individually.
   Hold the `StudioFile` until the upload finishes, or call `keep_for_clipboard` after a successful copy.
 - Dropping a `Studio` cancels an export, ends its child processes and saves the project. Its threads can hold the
@@ -35,6 +37,9 @@ parent window.
 `ffmpeg` and `ffprobe`, looked for in `WINSHOT_FFMPEG_DIR`, then beside the app, in an `ffmpeg` folder beside the
 app, and on the `PATH`. MP4 export uses libx264, or the Media Foundation software encoder when FFmpeg was built
 without it. Hardware encoders are avoided on purpose, because a faulty driver would take the export down.
+
+The preview lets Windows decode ordinary 8-bit 4:2:0 videos on the graphics card. FFmpeg decodes everything
+else, takes over when Windows fails, and always decodes for exports, so both show the same frames and colors.
 
 Captions use the speech recognizer built into Windows and need a speech language to be installed.
 Recognition works on local 50-second chunks. Edited MP4 exports preserve separate audio tracks.

@@ -12,7 +12,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HMODULE, HWND},
+        Foundation::{HANDLE, HMODULE, HWND},
         Graphics::{
             Direct3D::{Fxc::D3DCompile, *},
             Direct3D11::*,
@@ -218,8 +218,20 @@ impl Gpu {
 struct State {
     gpu: Option<Gpu>,
     failed: bool,
-    pictures: HashMap<u64, Texture>,
+    /// The device of the open windows, while they are drawn with one.
+    windows: Option<Gpu>,
+    pictures: HashMap<u64, (Texture, TextureOptions)>,
     next: u64,
+}
+impl State {
+    fn insert(&mut self, shared: &Shared, texture: Texture, options: TextureOptions) -> Picture {
+        self.next += 1;
+        self.pictures.insert(self.next, (texture, options));
+        Picture {
+            id: TextureId::User(self.next),
+            shared: shared.clone(),
+        }
+    }
 }
 /// The device that windows draw with, and textures made for it on other threads.
 #[derive(Clone, Default)]
@@ -256,13 +268,20 @@ impl Shared {
         if state.gpu.as_ref()?.device != gpu.device {
             return None;
         }
-        state.next += 1;
-        let id = state.next;
-        state.pictures.insert(id, texture);
-        Some(Picture {
-            id: TextureId::User(id),
-            shared: self.clone(),
-        })
+        Some(state.insert(self, texture, TextureOptions::NEAREST))
+    }
+    /// Let egui draw a texture that another device shares. `None` if the windows can't.
+    pub fn open(&self, handle: isize) -> Option<Picture> {
+        let mut state = self.0.lock().unwrap();
+        let device = &state.windows.as_ref()?.device;
+        let (mut texture, mut view) = (None::<ID3D11Texture2D>, None);
+        let view = unsafe {
+            let handle = HANDLE(handle as *mut _);
+            device.OpenSharedResource(handle, &mut texture).ok()?;
+            let result = device.CreateShaderResourceView(&texture?, None, Some(&mut view));
+            made(result, view).ok()?
+        };
+        Some(state.insert(self, Texture(view), TextureOptions::LINEAR))
     }
     /// Create the device in the background, before the first capture needs it.
     pub fn prepare(&self) {
@@ -339,10 +358,13 @@ impl Device {
             return false;
         }
         let result = self.try_attach(HWND(hwnd), size, id);
+        let mut state = self.shared.0.lock().unwrap();
         if result.is_err() {
             self.software_only = true;
             // Textures made for this device can't be shown either.
-            self.shared.0.lock().unwrap().gpu = None;
+            (state.gpu, state.windows) = (None, None);
+        } else {
+            state.windows = self.painter.as_ref().map(|painter| painter.gpu.clone());
         }
         result.is_ok()
     }
@@ -462,6 +484,7 @@ impl Device {
         }
         if self.targets.is_empty() {
             self.painter = None;
+            self.shared.0.lock().unwrap().windows = None;
         }
     }
 }
@@ -563,7 +586,7 @@ impl Painter {
         [width, height]: [u32; 2],
         scale: f32,
         primitives: &[ClippedPrimitive],
-        pictures: &HashMap<u64, Texture>,
+        pictures: &HashMap<u64, (Texture, TextureOptions)>,
     ) -> Result<()> {
         let meshes: Vec<_> = primitives
             .iter()
@@ -613,9 +636,10 @@ impl Painter {
         let (mut first, mut base) = (0, 0);
         for (clip, mesh) in meshes {
             let found = match mesh.texture_id {
-                TextureId::User(id) => pictures.get(&id).map(|t| (&t.0, TextureOptions::NEAREST)),
-                id => self.textures.get(&id).map(|(t, options)| (&t.0, *options)),
+                TextureId::User(id) => pictures.get(&id),
+                id => self.textures.get(&id),
             };
+            let found = found.map(|(texture, options)| (&texture.0, *options));
             let side = |v: f32, max: u32| ((v * scale).round() as u32).min(max) as i32;
             let area = windows::Win32::Foundation::RECT {
                 left: side(clip.min.x, width),
@@ -720,7 +744,7 @@ mod tests {
         size: [u32; 2],
         scale: f32,
         shapes: &[ClippedPrimitive],
-        pictures: &HashMap<u64, Texture>,
+        pictures: &HashMap<u64, (Texture, TextureOptions)>,
     ) -> Vec<[u8; 4]> {
         let device = painter.gpu.device.clone();
         let mut desc = D3D11_TEXTURE2D_DESC {
@@ -844,7 +868,8 @@ mod tests {
         let screen: Vec<[u8; 4]> = (0..w * h)
             .map(|i| [i as u8, (i / 7) as u8, (i * 5) as u8, 255])
             .collect();
-        let pictures = HashMap::from([(1, gpu.upload(w, h, screen.as_flattened()).unwrap())]);
+        let texture = gpu.upload(w, h, screen.as_flattened()).unwrap();
+        let pictures = HashMap::from([(1, (texture, TextureOptions::NEAREST))]);
         let area = Rect::from_min_size(pos2(0., 0.), vec2(w as f32, h as f32));
         let mut mesh = egui::Mesh::with_texture(TextureId::User(1));
         mesh.add_rect_with_uv(area, crate::style::UV, Color32::WHITE);

@@ -342,6 +342,11 @@ impl View for VideoEditor {
             match task.poll() {
                 Some(Ok(video)) => {
                     let mut studio = Studio::from_prepared(video);
+                    let gpu = host.gpu.clone();
+                    studio.draw_textures(move |handle| {
+                        gpu.open(handle)
+                            .map(|picture| (picture.id, Box::new(picture) as _))
+                    });
                     studio.configure(host.prefs.as_json(), host.paths.save_dir(&host.prefs));
                     if let Some(fps) = *gif_export {
                         studio.prefer_gif(fps);

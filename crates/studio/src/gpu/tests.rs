@@ -254,8 +254,72 @@ fn hardware_and_warp_match_the_cpu_scene() {
     }
 }
 
+#[test]
+fn the_window_sees_finished_pictures_that_do_not_change_under_it() {
+    let hardware = || Gpu::new(D3D_DRIVER_TYPE_HARDWARE);
+    let (Ok(mut studio), Ok(mut window)) = (hardware(), hardware()) else {
+        eprintln!("Skipping: there is no graphics card");
+        return;
+    };
+    let mut project = Project::new(2.0, Look::default());
+    project.look.frame.enabled = true;
+    let scene = Scene::new(
+        &project,
+        &Telemetry::default(),
+        (320.0, 180.0),
+        Options::export(1.0),
+        std::path::Path::new(""),
+    );
+    let size = [scene.layout.width as usize, scene.layout.height as usize];
+    let open: OpenTexture =
+        Box::new(|handle| Some((egui::TextureId::User(handle as u64), Box::new(()))));
+    // Opens the texture on the window's device and reads it there.
+    let mut seen = |shown: &Shown| {
+        let egui::TextureId::User(handle) = shown.0 else {
+            unreachable!()
+        };
+        let mut raw = None::<ID3D11Texture2D>;
+        unsafe {
+            let handle = windows::Win32::Foundation::HANDLE(handle as *mut _);
+            window.device.OpenSharedResource(handle, &mut raw).unwrap();
+        }
+        let texture = Texture {
+            size,
+            format: RGBA,
+            raw: raw.unwrap(),
+            view: None,
+            target: None,
+        };
+        let px = window.read(&texture, size[0] * 4).unwrap();
+        Image {
+            w: size[0],
+            h: size[1],
+            px,
+        }
+    };
+    let mut cache = Cache::default();
+    let mut on_screen: Option<(Arc<Shown>, Image)> = None;
+    let mut ids = std::collections::HashSet::new();
+    for period in 1..12 {
+        let image = pattern(320, 180, period);
+        let content = Content::Rgba(&image);
+        let expected = studio.picture(&scene, &mut cache, content, None, 0.5);
+        let room = studio.share(&scene, &open).unwrap();
+        let shown = studio.show(&scene, &mut cache, content, None, 0.5, room);
+        let shown = shown.unwrap();
+        assert_eq!(seen(&shown), expected);
+        if let Some((held, picture)) = &on_screen {
+            assert_eq!(seen(held), *picture, "drawn over while on screen");
+        }
+        ids.insert(shown.0);
+        on_screen = Some((shown, expected));
+    }
+    assert_eq!(ids.len(), 3);
+}
+
 fn converted(gpu: &mut Gpu, planes: &Image, matrix: Matrix, size: [usize; 2]) -> Image {
-    let video = gpu.convert(planes, matrix, size).unwrap();
+    let planes = gpu.upload_planes(planes).unwrap();
+    let video = gpu.convert(&planes, matrix, size).unwrap();
     Image {
         w: size[0],
         h: size[1],

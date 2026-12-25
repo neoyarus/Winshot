@@ -246,7 +246,10 @@ pub struct Media {
     pub comparable_bitrate: Option<f64>,
     untagged_color: bool,
     /// Set for plain yuv420p, which a graphics card can convert to RGBA.
-    yuv: Option<Matrix>,
+    pub yuv: Option<Matrix>,
+    /// When the first frame is shown, in seconds. Unset for turned videos and for edit lists that
+    /// leave something out, which Windows shows as they are stored.
+    pub first_frame: Option<f64>,
 }
 
 /// How strongly V changes red, U and V change green, and U changes blue.
@@ -454,6 +457,15 @@ impl Media {
             None if height >= HD => Some(BT709),
             None => Some(BT601),
         };
+        let stored = number(&video["nb_frames"])
+            .zip(average)
+            .map(|(n, rate)| n / rate.fps());
+        let whole = stored.is_none_or(|stored| stored < duration + 0.1);
+        let turned = video["side_data_list"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|d| d["side_data_type"] == "Display Matrix"));
+        let start = |v: &serde_json::Value| number(&v["start_time"]).unwrap_or(0.0);
+        let first_frame = start(video) - start(&json["format"]);
         let plain = video["pix_fmt"] == "yuv420p"
             && square
             && width % 2.0 == 0.0
@@ -471,6 +483,7 @@ impl Media {
             comparable_bitrate,
             untagged_color: color.is_none(),
             yuv: matrix.filter(|_| plain),
+            first_frame: (whole && !turned).then_some(first_frame),
         })
     }
 

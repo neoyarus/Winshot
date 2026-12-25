@@ -16,7 +16,7 @@ use crate::document::{self, Document};
 use crate::export::{self, Fidelity, Format, Job, Publication, Settings};
 use crate::media::{FileStamp, Media};
 use crate::model::*;
-use crate::player::Player;
+use crate::player::{OpenTexture, Player, Shown};
 use crate::raster::Image;
 use crate::render::Options;
 use crate::timing::TimeMap;
@@ -159,6 +159,9 @@ pub struct Studio {
     /// The preview's scale and when it was first wanted, so resizing a window settles first.
     scale: (f64, Instant),
     picture: Option<TextureHandle>,
+    /// Drawn instead of `picture` when the window can use Studio's own textures.
+    shown_picture: Option<Arc<Shown>>,
+    open_texture: Option<OpenTexture>,
     track: Option<Arc<Track>>,
 
     section: Section,
@@ -279,6 +282,8 @@ impl Studio {
             shown: None,
             scale: (0.0, Instant::now()),
             picture: None,
+            shown_picture: None,
+            open_texture: None,
             track: None,
             section: Section::default(),
             stage: Default::default(),
@@ -314,6 +319,15 @@ impl Studio {
             save_at: None,
             _fonts: crate::text::CacheLease::new(),
         }
+    }
+
+    /// Lets the preview stay on the graphics card. The function opens a shared texture, given by its
+    /// handle, in the device that draws this window. Call it before the first `show`.
+    pub fn draw_textures(
+        &mut self,
+        open: impl Fn(isize) -> Option<(egui::TextureId, Box<dyn Send + Sync>)> + Send + 'static,
+    ) {
+        self.open_texture = Some(Box::new(open));
     }
 
     /// Keep the editable source as an MP4 and only quantize once, on export.
@@ -596,7 +610,11 @@ impl Studio {
             }
         }
         if let Some(player) = &self.player {
+            if let Some(shown) = player.take_shown() {
+                self.shown_picture = Some(shown);
+            }
             if let Some(image) = player.take_picture() {
+                self.shown_picture = None;
                 match &mut self.picture {
                     Some(texture) if texture.size() == image.size => {
                         texture.set_partial([0, 0], image, Default::default())
@@ -689,10 +707,12 @@ impl Studio {
             match &self.player {
                 Some(player) => player.show(project, options),
                 None => {
-                    let repaint = ui.ctx().clone();
+                    let ctx = ui.ctx().clone();
                     let source = self.doc.source.clone();
-                    let player =
-                        Player::new(source, project, options, move || repaint.request_repaint());
+                    // Without a delay, egui draws twice for every picture.
+                    let repaint = move || ctx.request_repaint_after(Duration::from_millis(1));
+                    let window = self.open_texture.take();
+                    let player = Player::new(source, project, options, window, repaint);
                     if let Some(track) = &self.track {
                         player.set_sound(track.clone());
                     }
@@ -1511,14 +1531,12 @@ impl Studio {
     fn show_stage(&mut self, ui: &mut Ui, area: Rect) {
         let playing = self.is_playing();
         let camera = self.has_camera().then(|| self.time());
-        match self.stage.show(
-            ui,
-            area,
-            &mut self.doc,
-            self.picture.as_ref(),
-            playing,
-            camera,
-        ) {
+        let shown = self.shown_picture.as_ref().map(|shown| shown.0);
+        let picture = shown.or_else(|| self.picture.as_ref().map(TextureHandle::id));
+        match self
+            .stage
+            .show(ui, area, &mut self.doc, picture, playing, camera)
+        {
             Some(stage::Request::Pause) => self.pause(),
             Some(stage::Request::EditText) => self.edit_text(),
             None => {}

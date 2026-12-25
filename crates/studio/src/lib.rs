@@ -5,6 +5,8 @@
 
 mod audio;
 mod captions;
+#[cfg(windows)]
+mod card;
 mod document;
 mod export;
 #[cfg(windows)]

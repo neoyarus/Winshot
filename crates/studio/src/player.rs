@@ -3,12 +3,18 @@
 use crate::audio::{Mixer, Speaker, Track};
 use crate::model::Project;
 use crate::render::Options;
-use crate::source::{Quality, Renderer, Source};
+use crate::source::{Picture, Quality, Renderer, Source};
 use crate::timing::TimeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// A texture that egui draws under this id for as long as the box is kept.
+pub type Shown = (egui::TextureId, Box<dyn Send + Sync>);
+/// Opens a shared Direct3D texture, given by its handle, in the device that draws the window.
+pub type OpenTexture = Box<dyn Fn(isize) -> Option<Shown> + Send>;
 
 enum Command {
     Show(Arc<Project>, Options),
@@ -23,6 +29,8 @@ enum Command {
 #[derive(Default)]
 struct Shared {
     picture: Mutex<Option<egui::ColorImage>>,
+    /// Takes the place of `picture` when the window can draw Studio's textures.
+    shown: Mutex<Option<Arc<Shown>>>,
     error: Mutex<Option<String>>,
     /// The moment of the recording being played, as the bits of an `f64`.
     time: AtomicU64,
@@ -32,6 +40,7 @@ struct Shared {
 
 pub struct Player {
     commands: Sender<Command>,
+    thread: JoinHandle<()>,
     shared: Arc<Shared>,
     /// Where the user last put the playhead. Playback reports its own position.
     seeked: f64,
@@ -45,6 +54,7 @@ impl Player {
         source: Arc<Source>,
         project: Arc<Project>,
         options: Options,
+        window: Option<OpenTexture>,
         repaint: impl Fn() + Send + 'static,
     ) -> Self {
         let (commands, receiver) = channel();
@@ -52,12 +62,13 @@ impl Player {
         let seeked = project.trim_start;
         shared.time.store(seeked.to_bits(), Ordering::Relaxed);
         let state = shared.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("studio preview".into())
             .spawn(move || {
                 let errors = state.clone();
                 let work = std::panic::AssertUnwindSafe(|| {
-                    let renderer = Renderer::new(source, project, options, Quality::Preview);
+                    let mut renderer = Renderer::new(source, project, options, Quality::Preview);
+                    renderer.window = window;
                     Worker::new(renderer, state, repaint).run(receiver);
                 });
                 if std::panic::catch_unwind(work).is_err() {
@@ -68,6 +79,7 @@ impl Player {
             .expect("a thread can start");
         Self {
             commands,
+            thread,
             shared,
             seeked,
             playing: false,
@@ -130,6 +142,10 @@ impl Player {
         self.shared.picture.lock().unwrap().take()
     }
 
+    pub fn take_shown(&self) -> Option<Arc<Shown>> {
+        self.shared.shown.lock().unwrap().take()
+    }
+
     #[cfg(test)]
     pub fn wait_for_picture(&self) {
         let (done, receiver) = channel();
@@ -141,6 +157,19 @@ impl Player {
 
     pub fn take_error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().take()
+    }
+}
+
+impl Drop for Player {
+    /// Waits until the decoder has closed the private copy of the recording. It would stay behind if
+    /// Winshot exits first.
+    fn drop(&mut self) {
+        // The thread ends when nobody can send it commands.
+        self.commands = channel().0;
+        let start = Instant::now();
+        while !self.thread.is_finished() && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 
@@ -336,8 +365,9 @@ impl<R: Fn()> Worker<R> {
     }
 
     fn draw(&mut self) {
-        match self.renderer.render(self.time) {
-            Ok(rgb) => {
+        match self.renderer.draw(self.time) {
+            Ok(Picture::Shown(shown)) => *self.shared.shown.lock().unwrap() = Some(shown),
+            Ok(Picture::Rgb(rgb)) => {
                 let layout = &self.renderer.scene.layout;
                 let size = [layout.width as usize, layout.height as usize];
                 let picture = egui::ColorImage::from_rgb(size, &rgb);
@@ -389,7 +419,8 @@ mod tests {
     #[test]
     fn seeks_show_their_frame_and_playback_skips_cuts() {
         let file = testing::video(3);
-        let media = Media::open(&file.0).unwrap();
+        let media = Media::prepare(&file.0, |_| true).unwrap();
+        let copy = media.input_path().to_owned();
         let mut project = Project::new(media.duration, Look::default());
         project.cuts.push(Cut {
             start_time: 0.5,
@@ -401,7 +432,7 @@ mod tests {
             telemetry: Telemetry::default(),
             directory: "".into(),
         });
-        let mut player = Player::new(source, Arc::new(project), Options::export(1.0), || {});
+        let mut player = Player::new(source, Arc::new(project), Options::export(1.0), None, || {});
         wait("the first frame", || {
             player.take_picture().filter(|p| number(p) == 0)
         });
@@ -430,5 +461,7 @@ mod tests {
         assert!(seen.iter().any(|n| *n < 16), "{seen:?}");
         assert!(player.time() > 2.9, "{}", player.time());
         assert!(player.take_error().is_none());
+        drop(player);
+        assert!(!copy.exists());
     }
 }

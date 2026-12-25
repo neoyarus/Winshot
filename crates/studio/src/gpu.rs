@@ -1,7 +1,9 @@
 //! Draws a frame of the finished video with Direct3D 11, as `Scene::render` does on the CPU.
 
+use crate::card::Planes;
 use crate::media::Matrix;
 use crate::model::{CensorStyle, CursorAppearance, Rect};
+use crate::player::{OpenTexture, Shown};
 use crate::raster::{Image, Pixel, blur_factor, bounds, box_radii, grown, round_box};
 use crate::render::{Cache, Mask, Overlay, Picture, Scene};
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -13,7 +15,7 @@ use windows::Win32::{
     Graphics::{
         Direct3D::{Fxc::D3DCompile, *},
         Direct3D11::*,
-        Dxgi::{Common::*, IDXGIDevice},
+        Dxgi::{Common::*, IDXGIDevice, IDXGIResource},
     },
 };
 use windows::core::{Interface, PCSTR, s};
@@ -23,11 +25,13 @@ const RGBA: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 const SPRITE_BUDGET: usize = 64 << 20;
 type Args = [[f32; 4]; 18];
 
-/// A frame of the recording: RGBA, or yuv420p planes and the size to convert them to.
+/// A frame of the recording: RGBA, or yuv420p and the size to convert it to.
 #[derive(Clone, Copy)]
 pub(crate) enum Content<'a> {
     Rgba(&'a Image),
     Yuv(&'a Image, Matrix, [usize; 2]),
+    /// The graphics card decoded it.
+    Decoded(&'a Planes, Matrix, [usize; 2]),
 }
 
 /// Direct3D returns what it creates through a pointer.
@@ -59,13 +63,15 @@ enum Use {
     Draw,
     Upload,
     Readback,
+    Decoded,
+    Share,
 }
 
 #[derive(Clone)]
-struct Texture {
+pub(crate) struct Texture {
     size: [usize; 2],
     format: DXGI_FORMAT,
-    raw: ID3D11Texture2D,
+    pub(crate) raw: ID3D11Texture2D,
     view: Option<ID3D11ShaderResourceView>,
     target: Option<ID3D11RenderTargetView>,
 }
@@ -79,9 +85,12 @@ impl Texture {
     ) -> Result<Self> {
         let sampled = D3D11_BIND_SHADER_RESOURCE.0;
         let (usage, bind, access) = match purpose {
-            Use::Draw => (D3D11_USAGE_DEFAULT, sampled | D3D11_BIND_RENDER_TARGET.0, 0),
+            Use::Draw | Use::Share => {
+                (D3D11_USAGE_DEFAULT, sampled | D3D11_BIND_RENDER_TARGET.0, 0)
+            }
             Use::Upload => (D3D11_USAGE_DYNAMIC, sampled, D3D11_CPU_ACCESS_WRITE.0),
             Use::Readback => (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0),
+            Use::Decoded => (D3D11_USAGE_DEFAULT, sampled, 0),
         };
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size[0] as u32,
@@ -96,18 +105,22 @@ impl Texture {
             Usage: usage,
             BindFlags: bind as u32,
             CPUAccessFlags: access as u32,
-            ..Default::default()
+            MiscFlags: if purpose == Use::Share {
+                D3D11_RESOURCE_MISC_SHARED.0 as u32
+            } else {
+                0
+            },
         };
         // SAFETY: The descriptor lives through the call, and the views are of this new texture.
         unsafe {
             let raw = create(|out| device.CreateTexture2D(&desc, None, out))?;
             let (mut view, mut target) = (None, None);
-            if purpose != Use::Readback {
+            if matches!(purpose, Use::Draw | Use::Upload | Use::Share) {
                 view = Some(create(|out| {
                     device.CreateShaderResourceView(&raw, None, out)
                 })?);
             }
-            if purpose == Use::Draw {
+            if matches!(purpose, Use::Draw | Use::Share) {
                 target = Some(create(|out| {
                     device.CreateRenderTargetView(&raw, None, out)
                 })?);
@@ -120,6 +133,37 @@ impl Texture {
                 target,
             })
         }
+    }
+
+    /// Room for a frame from the graphics card's decoder.
+    pub(crate) fn planes(device: &ID3D11Device, [w, h]: [usize; 2]) -> Result<Planes> {
+        let both = Self::new(device, [w, h], DXGI_FORMAT_NV12, Use::Decoded)?;
+        let plane = |format, size| -> Result<Self> {
+            let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            // SAFETY: The descriptor lives through the call.
+            let view = unsafe {
+                create(|out| device.CreateShaderResourceView(&both.raw, Some(&desc), out))?
+            };
+            Ok(Self {
+                size,
+                format,
+                view: Some(view),
+                ..both.clone()
+            })
+        };
+        Ok([
+            plane(DXGI_FORMAT_R8_UNORM, [w, h])?,
+            plane(DXGI_FORMAT_R8G8_UNORM, [w / 2, h / 2])?,
+        ])
     }
 
     fn area(&self) -> Rect {
@@ -201,7 +245,7 @@ fn compile_all() -> Result<Bytecode> {
 }
 
 pub(crate) struct Gpu {
-    device: ID3D11Device,
+    pub(crate) device: ID3D11Device,
     context: ID3D11DeviceContext,
     pixels: Vec<ID3D11PixelShader>,
     constants: ID3D11Buffer,
@@ -210,6 +254,8 @@ pub(crate) struct Gpu {
     /// Pictures that stay the same from frame to frame, by address. The weak reference keeps an
     /// address from being used again.
     sprites: HashMap<*const Image, (Weak<Image>, Texture)>,
+    /// Pictures the window can draw, the one shown longest ago first.
+    shown: Vec<(Texture, Arc<Shown>)>,
 }
 
 impl Gpu {
@@ -218,17 +264,22 @@ impl Gpu {
         let (mut device, mut context) = (None, None);
         // SAFETY: Every descriptor and output pointer lives through its call.
         unsafe {
-            D3D11CreateDevice(
-                None,
-                driver,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_FLAG(0),
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
+            let mut start = |flags| {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    HMODULE::default(),
+                    flags,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            };
+            // A card that cannot decode video can still draw.
+            start(D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+                .or_else(|_| start(D3D11_CREATE_DEVICE_FLAG(0)))?;
             let device = device.context("Direct3D returned no device")?;
             let context = context.context("Direct3D returned no context")?;
             let (vertex, pixels) = SHADERS
@@ -269,6 +320,7 @@ impl Gpu {
                 over,
                 textures: HashMap::new(),
                 sprites: HashMap::new(),
+                shown: vec![],
             })
         }
     }
@@ -378,20 +430,28 @@ impl Gpu {
         }
     }
 
-    /// Converts and scales a frame into the texture that censors are drawn on.
-    fn convert(&mut self, image: &Image, matrix: Matrix, size: [usize; 2]) -> Result<Texture> {
+    fn upload_planes(&mut self, image: &Image) -> Result<[Texture; 3]> {
         let (w, h) = (image.w, image.h);
         let (y, chroma) = image.px.split_at(w * h);
         let (u, v) = chroma.split_at(w * h / 4);
-        let y = self.upload(Slot::Y, [w, h], y)?;
-        let u = self.upload(Slot::U, [w / 2, h / 2], u)?;
-        let v = self.upload(Slot::V, [w / 2, h / 2], v)?;
+        Ok([
+            self.upload(Slot::Y, [w, h], y)?,
+            self.upload(Slot::U, [w / 2, h / 2], u)?,
+            self.upload(Slot::V, [w / 2, h / 2], v)?,
+        ])
+    }
+
+    /// Converts and scales a frame into the texture that censors are drawn on.
+    fn convert(&mut self, planes: &[Texture], matrix: Matrix, size: [usize; 2]) -> Result<Texture> {
+        let [w, h] = planes[0].size;
         let video = self.texture(Slot::Video, size)?;
         let mut args = Args::default();
         args[0][0] = w as f32 / size[0] as f32;
         args[0][1] = h as f32 / size[1] as f32;
+        args[0][2] = (planes.len() == 2) as u8 as f32;
         args[1] = matrix;
-        self.pass(&video, video.area(), Shader::Convert, &args, &[&y, &u, &v]);
+        let planes: Vec<_> = planes.iter().collect();
+        self.pass(&video, video.area(), Shader::Convert, &args, &planes);
         Ok(video)
     }
 
@@ -579,6 +639,76 @@ impl Gpu {
         webcam: Option<&Image>,
         time: f64,
     ) -> Result<Vec<u8>> {
+        let [w, h] = [scene.layout.width as usize, scene.layout.height as usize];
+        let output = self.texture(Slot::Output, [w, h])?;
+        self.draw(scene, cache, content, webcam, time, &output)?;
+        let packed = self.texture(Slot::Packed, [(w * 3).div_ceil(4), h])?;
+        let args = Args::default();
+        self.pass(&packed, packed.area(), Shader::PackRgb, &args, &[&output]);
+        self.read(&packed, w * 3)
+    }
+
+    /// Room for a picture that the window can draw, but does not at the moment.
+    pub(crate) fn share(
+        &mut self,
+        scene: &Scene,
+        open: &OpenTexture,
+    ) -> Result<(Texture, Arc<Shown>)> {
+        let size = [scene.layout.width as usize, scene.layout.height as usize];
+        self.shown.retain(|(texture, _)| texture.size == size);
+        let free = |(_, shown): &(_, Arc<Shown>)| Arc::strong_count(shown) == 1;
+        // The window can still be drawing the one it has just let go of, so there is a third.
+        if self.shown.len() > 2
+            && let Some(i) = self.shown.iter().position(free)
+        {
+            return Ok(self.shown.remove(i));
+        }
+        let texture = Texture::new(&self.device, size, RGBA, Use::Share)?;
+        // SAFETY: The texture is alive, and was made to be shared.
+        let handle = unsafe { texture.raw.cast::<IDXGIResource>()?.GetSharedHandle()? };
+        let shown = open(handle.0 as isize).context("The window cannot draw this texture")?;
+        Ok((texture, Arc::new(shown)))
+    }
+
+    /// Draws the finished picture where the window can use it.
+    pub(crate) fn show(
+        &mut self,
+        scene: &Scene,
+        cache: &mut Cache,
+        content: Content<'_>,
+        webcam: Option<&Image>,
+        time: f64,
+        (texture, shown): (Texture, Arc<Shown>),
+    ) -> Result<Arc<Shown>> {
+        self.draw(scene, cache, content, webcam, time, &texture)?;
+        // The window's device does not wait for this one. Reading a pixel does.
+        let pixel = self.texture(Slot::Packed, [1, 1])?;
+        let area = D3D11_BOX {
+            right: 1,
+            bottom: 1,
+            back: 1,
+            ..Default::default()
+        };
+        // SAFETY: Both are unbound RGBA textures with at least this pixel.
+        unsafe {
+            let from = Some(&raw const area);
+            self.context
+                .CopySubresourceRegion(&pixel.raw, 0, 0, 0, 0, &texture.raw, 0, from)
+        };
+        self.read(&pixel, 4)?;
+        self.shown.push((texture, shown.clone()));
+        Ok(shown)
+    }
+
+    fn draw(
+        &mut self,
+        scene: &Scene,
+        cache: &mut Cache,
+        content: Content<'_>,
+        webcam: Option<&Image>,
+        time: f64,
+        output: &Texture,
+    ) -> Result<()> {
         let video = match content {
             Content::Rgba(image) => {
                 let size = [image.w, image.h];
@@ -588,21 +718,20 @@ impl Gpu {
                 unsafe { self.context.CopyResource(&video.raw, &frame.raw) };
                 video
             }
-            Content::Yuv(planes, matrix, size) => self.convert(planes, matrix, size)?,
+            Content::Yuv(image, matrix, size) => {
+                let planes = self.upload_planes(image)?;
+                self.convert(&planes, matrix, size)?
+            }
+            Content::Decoded(planes, matrix, size) => self.convert(planes, matrix, size)?,
         };
         for mask in scene.masks(video.size[0], video.size[1], time) {
             self.censor(&video, mask)?;
         }
-        let [w, h] = [scene.layout.width as usize, scene.layout.height as usize];
-        let output = self.texture(Slot::Output, [w, h])?;
-        self.compose(scene, cache, &video, &output, time)?;
+        self.compose(scene, cache, &video, output, time)?;
         for overlay in scene.overlays(cache, webcam, time) {
-            self.overlay(&output, overlay)?;
+            self.overlay(output, overlay)?;
         }
-        let packed = self.texture(Slot::Packed, [(w * 3).div_ceil(4), h])?;
-        let args = Args::default();
-        self.pass(&packed, packed.area(), Shader::PackRgb, &args, &[&output]);
-        self.read(&packed, w * 3)
+        Ok(())
     }
 
     /// The first `stride` bytes of each row.
