@@ -422,24 +422,8 @@ fn a_frame_the_graphics_card_loses_is_drawn_on_the_cpu() {
 #[cfg(all(test, windows))]
 mod decoding {
     use super::*;
-    use crate::media::{Process, Temp, ffmpeg, file_arg, testing};
+    use crate::media::{Process, Temp, ffmpeg, file_arg, testing, testing::encode};
     use crate::model::Look;
-
-    /// Encodes the video that spells its frame numbers again, large enough for a card's decoder.
-    fn encode(filter: &str, options: &str) -> Temp {
-        let input = testing::video(4);
-        let file = Temp::new("decoding.mp4").unwrap();
-        let mut command = ffmpeg();
-        command
-            .arg("-i")
-            .arg(file_arg(&input.0))
-            .args(["-vf", filter, "-c:v", "libx264", "-preset", "veryfast"])
-            .args(options.split(' '))
-            .arg(file_arg(&file.0));
-        let process = Process::spawn(command).unwrap();
-        process.finish(&testing::NEVER).unwrap();
-        file
-    }
 
     /// Draws a file as the preview does, on the card or with FFmpeg.
     fn preview(media: &Media, card: bool) -> Renderer {
@@ -500,17 +484,23 @@ mod decoding {
                     let count = (media.duration * media.rate.fps()).round() as i64;
                     let mut reference = preview(&media, false);
                     let expected: Vec<_> = (0..count).map(|i| reference.picture(at(i))).collect();
-                    let forward = 0..count;
-                    let back = (count - 40..count).rev();
-                    let jumps = [7, 8, 9, 60, 59, 31, 34, 37, 95, 2, 1, 0, 45, 200].into_iter();
-                    for i in forward.chain(back).chain(jumps) {
-                        let picture = card.picture(at(i));
+                    let check = |by: &mut Renderer, i: i64| {
+                        let picture = by.picture(at(i));
                         let expected = &expected[i.min(count - 1) as usize];
                         let numbers = (testing::number(&picture), testing::number(expected));
                         assert_eq!(numbers.0, numbers.1, "{name}, frame {i}");
                         let off = picture.px.iter().zip(&expected.px);
                         let off = off.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
                         assert!(off <= 1, "{name}, frame {i}: colors are {off} levels off");
+                    };
+                    let jumps = [7, 8, 9, 60, 59, 31, 34, 37, 95, 2, 1, 0, 45, 200];
+                    for i in (0..count).chain((count - 40..count).rev()).chain(jumps) {
+                        check(&mut card, i);
+                    }
+                    for i in jumps {
+                        // Starts at this frame instead of reading up to it.
+                        reference.frames = decoder(&media, reference.size, Quality::Preview, true);
+                        check(&mut reference, i);
                     }
                     assert!(card.video.is_some(), "{name}");
                 });
