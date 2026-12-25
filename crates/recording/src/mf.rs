@@ -148,13 +148,20 @@ fn audio_type(subtype: &GUID, channels: u32, rate: u32, align: u32) -> Result<IM
 }
 
 pub fn memory_buffer(data: &[u8]) -> Result<IMFMediaBuffer> {
+    filled_buffer(data.len(), |buffer| buffer.copy_from_slice(data))
+}
+
+/// Makes a buffer of `length` bytes that `fill` writes.
+pub fn filled_buffer(length: usize, fill: impl FnOnce(&mut [u8])) -> Result<IMFMediaBuffer> {
     unsafe {
-        let buffer = MFCreateMemoryBuffer(data.len() as u32)?;
-        let mut target = std::ptr::null_mut();
-        buffer.Lock(&mut target, None, None)?;
-        std::ptr::copy_nonoverlapping(data.as_ptr(), target, data.len());
+        let buffer = MFCreateMemoryBuffer(length as u32)?;
+        let mut data = std::ptr::null_mut();
+        buffer.Lock(&mut data, None, None)?;
+        if !data.is_null() {
+            fill(std::slice::from_raw_parts_mut(data, length));
+        }
         buffer.Unlock()?;
-        buffer.SetCurrentLength(data.len() as u32)?;
+        buffer.SetCurrentLength(length as u32)?;
         Ok(buffer)
     }
 }
