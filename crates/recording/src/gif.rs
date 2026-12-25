@@ -4,12 +4,15 @@ use anyhow::{Result, ensure};
 use std::io::Write;
 
 const BINS: usize = 1 << 15;
+/// Smaller changes are the video encoder's noise. The bins of a palette are as wide.
+const NOISE: u8 = 8;
 
 pub struct GifWriter<W: Write> {
     out: W,
     width: usize,
     height: usize,
-    previous: Vec<u8>,
+    /// What the GIF shows, without changes that were too small.
+    shown: Vec<u8>,
     /// The encoded frame waiting for its delay, and when it appears in hundredths of a second.
     pending: Option<(u64, Vec<u8>)>,
 }
@@ -30,7 +33,7 @@ impl<W: Write> GifWriter<W> {
             out,
             width,
             height,
-            previous: Vec::new(),
+            shown: Vec::new(),
             pending: None,
         })
     }
@@ -47,8 +50,14 @@ impl<W: Write> GifWriter<W> {
         let encoded = encode(bgra, self.width, area);
         self.write_pending(at)?;
         self.pending = Some((at, encoded));
-        self.previous.clear();
-        self.previous.extend_from_slice(bgra);
+        if self.shown.is_empty() {
+            self.shown.extend_from_slice(bgra);
+        }
+        let [left, top, right, bottom] = area;
+        for y in top..bottom {
+            let row = (y * self.width + left) * 4..(y * self.width + right) * 4;
+            self.shown[row.clone()].copy_from_slice(&bgra[row]);
+        }
         Ok(())
     }
 
@@ -62,20 +71,20 @@ impl<W: Write> GifWriter<W> {
 
     /// Left, top, right and bottom of what changed, with exclusive ends.
     fn changed(&self, bgra: &[u8]) -> Option<[usize; 4]> {
-        if self.previous.is_empty() {
+        if self.shown.is_empty() {
             return Some([0, 0, self.width, self.height]);
         }
         let row = self.width * 4;
         let mut area: Option<[usize; 4]> = None;
         for (y, (new, old)) in bgra
             .chunks_exact(row)
-            .zip(self.previous.chunks_exact(row))
+            .zip(self.shown.chunks_exact(row))
             .enumerate()
         {
             if new == old {
                 continue;
             }
-            let differs = |(a, b): (&[u8], &[u8])| a[..3] != b[..3];
+            let differs = |(a, b): (&[u8], &[u8])| (0..3).any(|i| a[i].abs_diff(b[i]) > NOISE);
             let mut pixels = new.chunks_exact(4).zip(old.chunks_exact(4));
             let Some(left) = pixels.position(differs) else {
                 continue;
@@ -331,6 +340,19 @@ mod tests {
             .into_frames()
             .collect_frames()
             .unwrap()
+    }
+
+    #[test]
+    fn noise_is_left_out_but_slow_changes_are_not() {
+        let mut gif = GifWriter::new(Vec::new(), 4, 4).unwrap();
+        let mut shown = Vec::new();
+        for i in 0..20u8 {
+            gif.frame(&[100 + i; 64], u64::from(i) * 10).unwrap();
+            shown.push(gif.shown[0]);
+        }
+        assert_eq!(shown[8], 100);
+        assert_eq!(shown[9], 109);
+        assert_eq!(shown[19], 118);
     }
 
     #[test]

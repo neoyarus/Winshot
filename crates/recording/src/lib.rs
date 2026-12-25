@@ -10,6 +10,7 @@ mod clock;
 mod config;
 mod effects;
 mod engine;
+pub mod ffmpeg;
 mod gif;
 mod gpu;
 mod input;
@@ -25,6 +26,7 @@ mod screen;
 mod sidecar;
 mod webcam;
 mod writer;
+mod x264;
 
 #[cfg(test)]
 mod recorder_tests;

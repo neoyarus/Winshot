@@ -1,7 +1,7 @@
-//! FFmpeg as a child process: probing, frames, sound and thumbnails.
+//! Videos through FFmpeg: probing, frames, sound and thumbnails.
 //!
-//! Commands are built from argument lists, never through a shell, and file names only ever
-//! appear as whole `file:` arguments, so no name can be read as an option or a filter.
+//! File names only ever appear as whole `file:` arguments, so no name can be read as an option
+//! or a filter.
 
 use crate::raster::Image;
 use anyhow::{Context, Result, anyhow, bail};
@@ -9,51 +9,12 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-/// Finds a tool in `WINSHOT_FFMPEG_DIR`, then beside the app, then on the PATH.
-fn tool(name: &str) -> PathBuf {
-    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let app = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let places = [
-        std::env::var_os("WINSHOT_FFMPEG_DIR").map(PathBuf::from),
-        app.clone(),
-        app.map(|p| p.join("ffmpeg")),
-    ];
-    places
-        .into_iter()
-        .flatten()
-        .map(|directory| directory.join(&file))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| name.into())
-}
-
-fn command(name: &str) -> Command {
-    let mut command = Command::new(tool(name));
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
-}
-
-pub fn ffmpeg() -> Command {
-    let mut command = command("ffmpeg");
-    command.args(["-hide_banner", "-nostdin", "-nostats", "-v", "error"]);
-    command
-}
+pub use winshot_recording::ffmpeg::{Cancelled, Process, check, command, ffmpeg};
 
 pub(crate) fn probe(path: &Path) -> Result<serde_json::Value> {
     let output = command("ffprobe")
@@ -98,104 +59,6 @@ const HD: f64 = 720.0;
 /// Converts RGBA to the BT.709 video range every player expects.
 pub const YUV_FILTER: &str =
     "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p";
-
-/// A running tool. Dropping it ends the process.
-pub struct Process {
-    child: Child,
-    errors: Arc<Mutex<String>>,
-    reader: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Process {
-    pub fn spawn(mut command: Command) -> Result<Self> {
-        let name = command.get_program().to_string_lossy().into_owned();
-        let mut child = command.spawn().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                anyhow!("FFmpeg was not found. Install FFmpeg and make sure {name} is on the PATH.")
-            }
-            _ => anyhow!("Could not start {name}: {e}"),
-        })?;
-        let errors = Arc::new(Mutex::new(String::new()));
-        let mut pipe = child.stderr.take().context("no error pipe")?;
-        let sink = errors.clone();
-        // The pipe must be drained, or a chatty process would block on it.
-        let reader = std::thread::spawn(move || {
-            let mut buffer = [0; 4096];
-            while let Ok(count @ 1..) = pipe.read(&mut buffer) {
-                let mut text = sink.lock().unwrap();
-                if text.len() < 16_384 {
-                    text.push_str(&String::from_utf8_lossy(&buffer[..count]));
-                }
-            }
-        });
-        Ok(Self {
-            child,
-            errors,
-            reader: Some(reader),
-        })
-    }
-
-    pub fn stdin(&mut self) -> Result<std::process::ChildStdin> {
-        self.child.stdin.take().context("no input pipe")
-    }
-
-    /// Waits for the process to end, or ends it when `cancel` is set.
-    pub fn finish(mut self, cancel: &AtomicBool) -> Result<()> {
-        let status = loop {
-            if let Some(status) = self.child.try_wait()? {
-                break status;
-            }
-            check(cancel)?;
-            std::thread::sleep(Duration::from_millis(8));
-        };
-        if !status.success() {
-            bail!("FFmpeg failed: {}", self.message());
-        }
-        Ok(())
-    }
-
-    /// The last thing the process complained about.
-    fn message(&mut self) -> String {
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-        let errors = self.errors.lock().unwrap();
-        errors
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("no details were given")
-            .trim()
-            .to_owned()
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// The error a cancelled job ends with.
-#[derive(Debug)]
-pub struct Cancelled;
-
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("Cancelled")
-    }
-}
-
-impl std::error::Error for Cancelled {}
-
-pub fn check(cancel: &AtomicBool) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        Err(Cancelled.into())
-    } else {
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rate {
@@ -558,7 +421,7 @@ impl Media {
                 .args(["-threads", "1", "-f", "rawvideo", "pipe:1"])
                 .stdout(Stdio::piped());
             let mut process = Process::spawn(command)?;
-            let mut pipe = process.child.stdout.take().context("no output pipe")?;
+            let mut pipe = process.stdout()?;
             for i in 0..limit {
                 check(cancel)?;
                 let mut image = Image::new(width, height);
@@ -704,7 +567,7 @@ impl Stream {
             ])
             .stdout(Stdio::piped());
         let mut process = Process::spawn(command)?;
-        let mut pipe = process.child.stdout.take().context("no output pipe")?;
+        let mut pipe = process.stdout()?;
         let (sender, frames) = sync_channel(3);
         // Reading ahead lets FFmpeg decode while the previous frame is drawn. The thread ends
         // when the process does, or when nobody wants its frames.
@@ -868,7 +731,6 @@ impl Frames {
                 }
                 None => {
                     let mut stream = self.stream.take().unwrap();
-                    let _ = stream.process.child.wait();
                     if last.is_none() && at == 0 {
                         bail!(
                             "This video could not be decoded: {}",

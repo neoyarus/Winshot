@@ -69,7 +69,8 @@ pub struct Interrupted {
 impl fmt::Display for Interrupted {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let path = self.path.display();
-        write!(f, "{}. The recording was kept at {path}", self.reason)
+        let reason = self.reason.trim_end_matches('.');
+        write!(f, "{reason}. The recording was kept at {path}")
     }
 }
 
