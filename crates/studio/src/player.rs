@@ -8,6 +8,7 @@ use crate::timing::TimeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// A texture that egui draws under this id for as long as the box is kept.
@@ -39,6 +40,7 @@ struct Shared {
 
 pub struct Player {
     commands: Sender<Command>,
+    thread: JoinHandle<()>,
     shared: Arc<Shared>,
     /// Where the user last put the playhead. Playback reports its own position.
     seeked: f64,
@@ -60,7 +62,7 @@ impl Player {
         let seeked = project.trim_start;
         shared.time.store(seeked.to_bits(), Ordering::Relaxed);
         let state = shared.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("studio preview".into())
             .spawn(move || {
                 let errors = state.clone();
@@ -77,6 +79,7 @@ impl Player {
             .expect("a thread can start");
         Self {
             commands,
+            thread,
             shared,
             seeked,
             playing: false,
@@ -154,6 +157,19 @@ impl Player {
 
     pub fn take_error(&self) -> Option<String> {
         self.shared.error.lock().unwrap().take()
+    }
+}
+
+impl Drop for Player {
+    /// Waits until the decoder has closed the private copy of the recording. It would stay behind if
+    /// Winshot exits first.
+    fn drop(&mut self) {
+        // The thread ends when nobody can send it commands.
+        self.commands = channel().0;
+        let start = Instant::now();
+        while !self.thread.is_finished() && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 
@@ -403,7 +419,8 @@ mod tests {
     #[test]
     fn seeks_show_their_frame_and_playback_skips_cuts() {
         let file = testing::video(3);
-        let media = Media::open(&file.0).unwrap();
+        let media = Media::prepare(&file.0, |_| true).unwrap();
+        let copy = media.input_path().to_owned();
         let mut project = Project::new(media.duration, Look::default());
         project.cuts.push(Cut {
             start_time: 0.5,
@@ -444,5 +461,7 @@ mod tests {
         assert!(seen.iter().any(|n| *n < 16), "{seen:?}");
         assert!(player.time() > 2.9, "{}", player.time());
         assert!(player.take_error().is_none());
+        drop(player);
+        assert!(!copy.exists());
     }
 }
