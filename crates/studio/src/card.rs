@@ -1,4 +1,4 @@
-//! Decodes the preview's frames on the graphics card, where they are drawn, with Media Foundation.
+//! Decodes a recording on the graphics card, where its frames are drawn, with Media Foundation.
 
 use crate::gpu::Texture;
 use crate::media::Media;
@@ -16,8 +16,6 @@ use winshot_recording::mf::{self, MediaFoundation};
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 /// Media Foundation counts time in units of 100 ns.
 const SECOND: f64 = 1e7;
-/// The graphics memory, in bytes, to spend on recent frames.
-const BUDGET: usize = 96 << 20;
 
 /// The brightness and the colors of a frame: two views of one texture.
 pub(crate) type Planes = [Texture; 2];
@@ -43,10 +41,13 @@ impl Video {
         Ok(())
     }
 
-    /// Fails if Windows cannot decode this file on the card.
-    pub(crate) fn open(device: &ID3D11Device, media: &Media) -> Result<Self> {
+    /// Fails if Windows cannot decode this file on the card. `budget` is the graphics memory, in
+    /// bytes, to spend on recent frames.
+    pub(crate) fn open(device: &ID3D11Device, media: &Media, budget: usize) -> Result<Self> {
         let windows = MediaFoundation::new()?;
-        let mut stream = Stream::open(Card(device.clone()), media.clone())?;
+        let bytes = media.width as usize * media.height as usize * 3 / 2;
+        let capacity = (budget / bytes).clamp(1, 32);
+        let mut stream = Stream::open(Card(device.clone()), media.clone(), capacity)?;
         stream.start()?;
         Ok(Self {
             stream,
@@ -63,10 +64,11 @@ impl Video {
             return;
         }
         let (card, media) = (self.stream.card.clone(), self.stream.media.clone());
+        let capacity = self.stream.capacity;
         let unused = self.standby.take();
         let work = move || {
             drop(unused.map(|(_, standby)| standby.join()));
-            let mut stream = Stream::open(card, media)?;
+            let mut stream = Stream::open(card, media, capacity)?;
             // Leaves the card time to decode what is playing meanwhile.
             stream.pause = Duration::from_millis(4);
             stream.start()?;
@@ -141,7 +143,7 @@ struct Stream {
 unsafe impl Send for Stream {}
 
 impl Stream {
-    fn open(card: Card, media: Media) -> Result<Self> {
+    fn open(card: Card, media: Media, capacity: usize) -> Result<Self> {
         let attributes = mf::attributes(2)?;
         // SAFETY: Every pointer lives through its call.
         let (reader, context) = unsafe {
@@ -162,14 +164,13 @@ impl Stream {
             reader.SetCurrentMediaType(VIDEO, None, &nv12()?)?;
             (reader, context)
         };
-        let bytes = media.width as usize * media.height as usize * 3 / 2;
         Ok(Self {
             reader,
             card,
             context,
             next: None,
             recent: VecDeque::new(),
-            capacity: (BUDGET / bytes).clamp(1, 32),
+            capacity,
             corner: [0; 2],
             late: 0.0,
             pause: Duration::ZERO,
@@ -294,7 +295,7 @@ impl Stream {
             self.advance()?;
             let end = self.next.as_ref().map_or(i64::MAX, |(next, _)| *next);
             // The ones before it are for stepping back.
-            if end > index - self.capacity as i64 {
+            if end > index + 1 - self.capacity as i64 {
                 self.keep(start..end, &sample)?;
             }
             std::thread::sleep(self.pause);

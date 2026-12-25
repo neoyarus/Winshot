@@ -250,6 +250,8 @@ pub struct Media {
     /// When the first frame is shown, in seconds. Unset for turned videos and for edit lists that
     /// leave something out, which Windows shows as they are stored.
     pub first_frame: Option<f64>,
+    /// How many frames B-frames can move a frame by between decoding and showing it.
+    reordered: f64,
 }
 
 /// How strongly V changes red, U and V change green, and U changes blue.
@@ -484,6 +486,7 @@ impl Media {
             untagged_color: color.is_none(),
             yuv: matrix.filter(|_| plain),
             first_frame: (whole && !turned).then_some(first_frame),
+            reordered: number(&video["has_b_frames"]).unwrap_or(0.0),
         })
     }
 
@@ -504,7 +507,8 @@ impl Media {
         )
     }
 
-    /// An FFmpeg command that starts reading at `time`.
+    /// An FFmpeg command that starts reading at the last key frame before `time`. Frames keep
+    /// their times.
     fn read_from(&self, time: f64) -> Command {
         self.read(time, false)
     }
@@ -516,6 +520,8 @@ impl Media {
             command.args(["-skip_frame", "nokey", "-noaccurate_seek"]);
         } else {
             command.args(["-threads", "4", "-filter_threads", "4"]);
+            // An accurate seek would drop the frame on screen at `time` if it started earlier.
+            command.args(["-copyts", "-start_at_zero", "-noaccurate_seek"]);
         }
         if time > 0.0 {
             command.args(["-ss", &format!("{time:.6}")]);
@@ -671,8 +677,11 @@ impl Stream {
         } else {
             (media.to_rgba(w, h), w * h * 4)
         };
-        // A quarter frame early, so rounding in the file's timestamps cannot skip the frame.
-        let mut command = media.read_from((first as f64 - 0.25) / media.rate.fps());
+        // Fragmented files are searched by the time of decoding. The quarter frame finds a key
+        // frame at this very moment even if its time was rounded up.
+        let near = first as f64 + 0.25 - media.reordered;
+        let mut command = media.read_from(near / media.rate.fps());
+        let start = first as f64 / media.rate.fps();
         if planes {
             // By default eight more frames would wait in FFmpeg, 100 MB of them in 4K.
             command.args(["-thread_queue_size", "1"]);
@@ -680,7 +689,13 @@ impl Stream {
         command
             .args([
                 "-vf",
-                &format!("fps={}:start_time=0,{scale}", media.rate),
+                // The last frame passes even if it is shown for less than half a frame.
+                &format!(
+                    "fps={}:start_time={start:.6}:eof_action=pass,{scale}",
+                    media.rate
+                ),
+                "-fps_mode",
+                "passthrough",
                 "-threads",
                 "1",
                 "-f",
@@ -1032,6 +1047,21 @@ pub mod testing {
         out
     }
 
+    /// Encodes four seconds of that video again, with other frames or at another size.
+    pub fn encode(filter: &str, options: &str) -> Temp {
+        let input = video(4);
+        let file = Temp::new("encoded.mp4").unwrap();
+        let mut command = ffmpeg();
+        command
+            .arg("-i")
+            .arg(file_arg(&input.0))
+            .args(["-vf", filter, "-c:v", "libx264", "-preset", "veryfast"])
+            .args(options.split(' '))
+            .arg(file_arg(&file.0));
+        Process::spawn(command).unwrap().finish(&NEVER).unwrap();
+        file
+    }
+
     /// The frame number a picture spells.
     pub fn number(image: &Image) -> i64 {
         let digit = |x: usize| {
@@ -1110,6 +1140,56 @@ mod tests {
         for index in [44, 0, 12, 59, 30] {
             let image = frames.at(index as f64 / 30.0).unwrap();
             assert_eq!(image.px, decoded.stdout[index * bytes..][..bytes]);
+        }
+    }
+
+    #[test]
+    fn a_seek_shows_what_is_on_screen_at_that_moment() {
+        // The filter, the options and a frame with the number it spells. The start of the sound
+        // moves the frames of the last two.
+        let cases = [
+            // One frame a second from 1 s on.
+            (
+                "select='lt(t,1)+not(mod(n,30))'",
+                "-fps_mode vfr -bf 0 -g 30 -an",
+                (75, 60),
+            ),
+            // Every frame but the first is late.
+            (
+                "setpts='(N+0.28*gt(N,0))/30/TB'",
+                "-fps_mode passthrough -enc_time_base 1:90000 -bf 0 -g 30 -an",
+                (75, 75),
+            ),
+            // FFmpeg searches these fragments by the time of decoding.
+            (
+                "null",
+                "-bf 3 -g 50 -c:a copy -movflags +frag_keyframe+empty_moov",
+                (75, 73),
+            ),
+            (
+                "null",
+                "-bf 3 -g 50 -c:a copy -output_ts_offset 1.5 -f matroska",
+                (75, 74),
+            ),
+        ];
+        for (filter, options, (index, spelled)) in cases {
+            let file = encode(filter, options);
+            let media = Media::open(&file.0).unwrap();
+            let open = || Frames::new(media.clone(), 160, 90, 1);
+            let read = |frames: &mut Frames, i: i64| {
+                number(&frames.at((i as f64 + 0.1) / media.rate.fps()).unwrap())
+            };
+            let count = (media.duration * media.rate.fps()).round() as i64;
+            let mut frames = open();
+            let expected: Vec<_> = (0..count).map(|i| read(&mut frames, i)).collect();
+            assert_eq!(expected[index], spelled, "{filter} {options}");
+            for i in [0, 1, 29, 30, 48, 49, 50, 51, 52, 75, 89, 90, count - 1] {
+                let mut frames = open();
+                for i in i..count.min(i + 3) {
+                    let expected = expected[i as usize];
+                    assert_eq!(read(&mut frames, i), expected, "{filter} {options}: {i}");
+                }
+            }
         }
     }
 

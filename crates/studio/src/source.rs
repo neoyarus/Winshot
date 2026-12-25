@@ -290,9 +290,7 @@ impl Renderer {
             return;
         }
         let media = &self.source.media;
-        let decodes = self.quality == Quality::Preview
-            && self.frames.yuv.is_some()
-            && media.first_frame.is_some();
+        let decodes = self.frames.yuv.is_some() && media.first_frame.is_some();
         let start = || Gpu::new(D3D_DRIVER_TYPE_HARDWARE).ok();
         self.gpu = if decodes {
             std::thread::scope(|scope| {
@@ -306,7 +304,9 @@ impl Renderer {
         match &self.gpu {
             Some(gpu) if gpu.is_card() => {
                 if decodes {
-                    self.video = Video::open(&gpu.device, media).ok();
+                    // Graphics memory is scarcer.
+                    let budget = self.quality.budget() / 3;
+                    self.video = Video::open(&gpu.device, media, budget).ok();
                 }
             }
             _ => self.decode_to_rgba(),
@@ -422,27 +422,10 @@ fn a_frame_the_graphics_card_loses_is_drawn_on_the_cpu() {
 #[cfg(all(test, windows))]
 mod decoding {
     use super::*;
-    use crate::media::{Process, Temp, ffmpeg, file_arg, testing};
+    use crate::media::{Process, Temp, ffmpeg, file_arg, testing, testing::encode};
     use crate::model::Look;
 
-    /// Encodes the video that spells its frame numbers again, large enough for a card's decoder.
-    fn encode(filter: &str, options: &str) -> Temp {
-        let input = testing::video(4);
-        let file = Temp::new("decoding.mp4").unwrap();
-        let mut command = ffmpeg();
-        command
-            .arg("-i")
-            .arg(file_arg(&input.0))
-            .args(["-vf", filter, "-c:v", "libx264", "-preset", "veryfast"])
-            .args(options.split(' '))
-            .arg(file_arg(&file.0));
-        let process = Process::spawn(command).unwrap();
-        process.finish(&testing::NEVER).unwrap();
-        file
-    }
-
-    /// Draws a file as the preview does, on the card or with FFmpeg.
-    fn preview(media: &Media, card: bool) -> Renderer {
+    fn renderer(media: &Media, quality: Quality) -> Renderer {
         let source = Arc::new(Source {
             media: media.clone(),
             telemetry: Telemetry::default(),
@@ -450,8 +433,14 @@ mod decoding {
         });
         let project = Arc::new(Project::new(media.duration, Look::default()));
         let options = Options::export(480.0 / media.width);
-        let mut renderer = Renderer::new(source, project, options, Quality::Preview);
+        let mut renderer = Renderer::new(source, project, options, quality);
         renderer.picture(0.0);
+        renderer
+    }
+
+    /// Draws a file as the preview does, on the card or with FFmpeg.
+    fn preview(media: &Media, card: bool) -> Renderer {
+        let mut renderer = renderer(media, Quality::Preview);
         if !card {
             renderer.video = None;
         }
@@ -500,17 +489,23 @@ mod decoding {
                     let count = (media.duration * media.rate.fps()).round() as i64;
                     let mut reference = preview(&media, false);
                     let expected: Vec<_> = (0..count).map(|i| reference.picture(at(i))).collect();
-                    let forward = 0..count;
-                    let back = (count - 40..count).rev();
-                    let jumps = [7, 8, 9, 60, 59, 31, 34, 37, 95, 2, 1, 0, 45, 200].into_iter();
-                    for i in forward.chain(back).chain(jumps) {
-                        let picture = card.picture(at(i));
+                    let check = |by: &mut Renderer, i: i64| {
+                        let picture = by.picture(at(i));
                         let expected = &expected[i.min(count - 1) as usize];
                         let numbers = (testing::number(&picture), testing::number(expected));
                         assert_eq!(numbers.0, numbers.1, "{name}, frame {i}");
                         let off = picture.px.iter().zip(&expected.px);
                         let off = off.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
                         assert!(off <= 1, "{name}, frame {i}: colors are {off} levels off");
+                    };
+                    let jumps = [7, 8, 9, 60, 59, 31, 34, 37, 95, 2, 1, 0, 45, 200];
+                    for i in (0..count).chain((count - 40..count).rev()).chain(jumps) {
+                        check(&mut card, i);
+                    }
+                    for i in jumps {
+                        // Starts at this frame instead of reading up to it.
+                        reference.frames = decoder(&media, reference.size, Quality::Preview, true);
+                        check(&mut reference, i);
                     }
                     assert!(card.video.is_some(), "{name}");
                 });
@@ -553,6 +548,32 @@ mod decoding {
         assert!(copy.exists());
         drop(preview);
         assert!(!copy.exists());
+    }
+
+    #[test]
+    fn an_export_goes_on_at_the_same_frame_when_the_decoder_breaks() {
+        // From 2 s on, frames 87 and 116 are the only ones.
+        let filter = "select='lt(t,2)+not(mod(n,29))',scale=640:360:flags=neighbor";
+        let file = encode(filter, "-fps_mode vfr -bf 0 -g 30 -an");
+        let media = Media::open(&file.0).unwrap();
+        // While moving, and at a cut that leads to the middle of a still stretch.
+        for broken in [Some(20), Some(75), None] {
+            let mut export = renderer(&media, Quality::Export);
+            if export.video.is_none() {
+                eprintln!("Skipping: no card decodes it");
+                return;
+            }
+            for i in (0..50).chain(75..100) {
+                if broken == Some(i) {
+                    export.video.as_mut().unwrap().break_decoder();
+                }
+                let expected = [i, 59, 87][(i >= 60) as usize + (i >= 87) as usize];
+                let picture = export.picture((i as f64 + 0.1) / 30.0);
+                assert_eq!(testing::number(&picture), expected, "{broken:?}, frame {i}");
+            }
+            assert_eq!(export.video.is_none(), broken.is_some());
+            assert!(export.gpu.is_some());
+        }
     }
 
     #[test]

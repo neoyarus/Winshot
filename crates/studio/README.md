@@ -38,8 +38,8 @@ parent window.
 app, and on the `PATH`. MP4 export uses libx264, or the Media Foundation software encoder when FFmpeg was built
 without it. Hardware encoders are avoided on purpose, because a faulty driver would take the export down.
 
-The preview lets Windows decode ordinary 8-bit 4:2:0 videos on the graphics card. FFmpeg decodes everything
-else, takes over when Windows fails, and always decodes for exports, so both show the same frames and colors.
+Windows decodes ordinary 8-bit 4:2:0 videos on the graphics card, for the preview and for exports. FFmpeg decodes
+everything else and takes over at the same frame when Windows fails. Both give the same frames and colors.
 
 Captions use the speech recognizer built into Windows and need a speech language to be installed.
 Recognition works on local 50-second chunks. Edited MP4 exports preserve separate audio tracks.
