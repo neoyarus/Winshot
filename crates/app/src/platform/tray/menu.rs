@@ -539,7 +539,8 @@ mod tests {
         state.prefs.bind(Action::Area, &[]);
         let menu = items(&state);
         assert_eq!(menu[0].kind, Kind::Command(Run(Action::Scroll)));
-        assert_eq!(menu[0].shortcut, "Ctrl+V");
+        // The letter depends on the active keyboard layout.
+        assert_eq!(menu[0].shortcut, Chord::new(b'V', 2).label());
         assert_eq!(menu[1].shortcut, "");
         assert_eq!(find(&menu, Action::Clipboard).shortcut, "F1");
         let Kind::Submenu(delays) = &menu[6].kind else {
