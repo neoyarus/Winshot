@@ -10,6 +10,7 @@ mod clock;
 mod config;
 mod effects;
 mod engine;
+pub mod ffmpeg;
 mod gif;
 mod gpu;
 mod input;
