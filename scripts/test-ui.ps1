@@ -4,7 +4,7 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\test-ui.ps1
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\test-ui.ps1 -Binary dist\rust-1.0.0\publish\Winshot.exe
+  powershell -ExecutionPolicy Bypass -File scripts\test-ui.ps1 -Binary dist\1.1.0\publish\Winshot.exe
 #>
 [CmdletBinding()]
 param(

@@ -488,11 +488,9 @@ impl Settings {
     }
 
     fn import(&mut self, ctx: &Context, host: &mut Host, backup: Backup) -> Result<()> {
-        let starts = |host: &Host| host.prefs.flag("rustLaunchAtLogin", true);
+        let starts = |host: &Host| host.prefs.flag("launchAtLogin", true);
         let (startup, language) = (starts(host), host.prefs.language().to_owned());
         let applied = host.prefs.import(backup);
-        host.prefs
-            .init_startup(!host.isolated && platform::legacy_startup());
         migrate(&mut host.prefs);
         if language != host.prefs.language() {
             general::apply_language(ctx, host.prefs.language());
@@ -510,7 +508,7 @@ impl Settings {
             && !host.isolated
             && let Err(error) = platform::startup(starts(host))
         {
-            host.prefs.set("rustLaunchAtLogin", startup);
+            host.prefs.set("launchAtLogin", startup);
             return Err(error);
         }
         Ok(())

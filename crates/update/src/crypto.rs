@@ -11,14 +11,14 @@ use sha2::{Digest, Sha256};
 use crate::error::{IoContext, Result, invalid, untrusted};
 
 /// The release owner's public keys (base64 SubjectPublicKeyInfo, ECDSA P-256).
-/// The WPF edition trusts the same key. The Rust signature context keeps the two formats separate.
+/// Winshot up to 1.0.14 trusts the same key. The signature context keeps the two manifest formats separate.
 /// To rotate keys, ship both keys in one release, then sign later releases with the new key.
 pub const TRUSTED_PUBLIC_KEYS: &[&str] = &[
     "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkJ6eDUCyPKVk8gfZCrqxCkzutcsthrOdzm/BNC9yZWL/7ZR33lKSFJtohedywbGVGw9/7E463MixfcJXzgtKkw==",
 ];
 
 /// Signed in front of the manifest text.
-const SIGNATURE_CONTEXT: &[u8] = b"winshot-rust-update-manifest-v1\0";
+const SIGNATURE_CONTEXT: &[u8] = b"winshot-update-manifest-v2\0";
 
 const FILE_SHARE_READ: u32 = 1;
 
@@ -46,7 +46,7 @@ impl TrustedKeys {
             )
     }
 
-    /// `signature` is base64 r||s (IEEE P1363), as the WPF edition's tools write it.
+    /// `signature` is base64 r||s (IEEE P1363).
     pub(crate) fn verify(&self, text: &str, signature: &str) -> bool {
         let Some(signature) = STANDARD
             .decode(signature)
@@ -71,6 +71,16 @@ pub(crate) fn sign_text(text: &str, key: &p256::ecdsa::SigningKey) -> String {
     use p256::ecdsa::signature::Signer;
     let signature: Signature = key.sign(&signed_message(text));
     STANDARD.encode(signature.to_bytes())
+}
+
+/// The signature that Winshot up to 1.0.14 checks an installer with: over its bytes alone.
+#[cfg(any(test, feature = "signer"))]
+pub(crate) fn sign_file(path: &Path, key: &p256::ecdsa::SigningKey) -> Result<String> {
+    use p256::ecdsa::signature::DigestSigner;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut File::open(path).at("open", path)?, &mut digest).at("read", path)?;
+    let signature: Signature = key.sign_digest(digest);
+    Ok(STANDARD.encode(signature.to_bytes()))
 }
 
 pub(crate) fn hex(digest: &[u8]) -> String {

@@ -39,7 +39,7 @@
         leaves separately saved files in place.</p>
       <p>Recording can include system sound, microphone audio, camera video, pointer positions and icons,
         clicks and shortcut labels. Editable recordings can include separate pointer and camera
-        files. The Rust edition excludes ordinary typing from shortcut labels. Camera preview
+        files. Winshot excludes ordinary typing from shortcut labels. Camera preview
         starts when you request it in recording setup.</p>
       <p><strong>Run as administrator</strong> is optional. A separate Windows helper handles
         configured shortcuts and scroll capture in administrator windows. During a recording
@@ -52,7 +52,7 @@
       <p>Winshot checks the GitHub Releases API once a day while it is running if
         <strong>Check for updates automatically</strong> is enabled. You can also check manually.
         The check requests release metadata from <code>api.github.com/repos/neoyarus/Winshot/releases</code>
-        or its <code>/latest</code> endpoint. The Rust edition checks its own manifest.
+        or its <code>/latest</code> endpoint.
         When you choose to download an update, the release
         download comes from GitHub.</p>
       <p>When administrator access is enabled, Winshot also needs the signed release manifest
@@ -89,7 +89,7 @@
         (DPAPI) for your Windows user account. Google Drive files, account data, and
         credentials go directly between your device and Google. They are never sent
         to the Winshot authors or to any other service.</p>
-      <p>The Rust edition can import encrypted credentials from a previous installation and
+      <p>Winshot 1.1 and later import encrypted credentials from an earlier version and
         saves its copy in <code>%APPDATA%\Winshot\credentials.json</code>. Signing out removes
         its stored Drive credentials. The previous installation can retain its own copy. You can also
         revoke Winshot's access from your <a href="https://myaccount.google.com/permissions">Google Account permissions</a>.</p>

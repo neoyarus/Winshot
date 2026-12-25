@@ -140,14 +140,7 @@ mod tests {
     fn validates_paths_and_never_fetches_without_permission() {
         let root = tempfile::tempdir().unwrap();
         let work = root.path().join("work");
-        for version in [
-            "",
-            "v1.0.0",
-            "../1.0.0",
-            "1.0.0+test",
-            "rust-v1.2.3",
-            "1.2.3/x",
-        ] {
+        for version in ["", "v1.0.0", "../1.0.0", "1.0.0+test", "v1.2.3", "1.2.3/x"] {
             assert!(installed_manifest_path(&work, version).is_err());
             assert!(load(&work, version, &trusted(), true, offline).is_err());
         }
@@ -162,7 +155,7 @@ mod tests {
         let work = &fixture.work;
         let version = "1.2.3-beta.4";
         let signed = format!("{}\r\n", fixture.sign_as(version));
-        let url = "https://github.com/neoyarus/Winshot/releases/download/rust-v1.2.3-beta.4/winshot-rust-update.json";
+        let url = "https://github.com/neoyarus/Winshot/releases/download/v1.2.3-beta.4/winshot-manifest.json";
         fixture.transport.serve(url, signed.clone());
         let fetch = || Ok(fixture.transport.clone());
         assert_eq!(
@@ -171,10 +164,7 @@ mod tests {
         );
         assert_eq!(fixture.transport.requested(), [url]);
         let path = installed_manifest_path(work, version).unwrap();
-        assert_eq!(
-            path,
-            work.join("manifest-cache").join("rust-v1.2.3-beta.4.json")
-        );
+        assert_eq!(path, work.join("manifest-cache").join("v1.2.3-beta.4.json"));
         assert_eq!(fs::read_to_string(&path).unwrap(), signed);
         assert_eq!(
             load(work, version, &trusted(), true, offline).unwrap(),

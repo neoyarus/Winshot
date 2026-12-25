@@ -18,13 +18,13 @@ fn main() {
     println!("cargo:rerun-if-changed={manifest}");
     let manifest = std::fs::read_to_string(manifest)
         .unwrap()
-        .replace("Winshot.app", "WinshotRust.Elevated");
+        .replace("Winshot.app", "Winshot.Helper");
     // asInvoker is intentional. Only the consented setup verb and the
     // per-user scheduled task start this executable at high integrity.
     winresource::WindowsResource::new()
         .set("ProductName", "Winshot")
         .set("FileDescription", "Winshot administrator helper")
-        .set("OriginalFilename", "WinshotRust-Elevated.exe")
+        .set("OriginalFilename", "Winshot-Elevated.exe")
         .set("FileVersion", &version)
         .set("ProductVersion", &version)
         .set_version_info(winresource::VersionInfo::FILEVERSION, numeric)

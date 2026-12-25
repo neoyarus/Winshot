@@ -1,4 +1,4 @@
-//! WinshotRust-Apply.exe: puts a staged component update in place after Winshot has quit, then relaunches it.
+//! Winshot-Apply.exe: puts a staged component update in place after Winshot has quit, then relaunches it.
 //!
 //! It trusts only the signed manifest in the stage folder: it works out the changes itself, checks every staged file,
 //! and only then touches the install folder. If a file can't be replaced it puts everything back.

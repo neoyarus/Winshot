@@ -68,7 +68,7 @@ pub struct Config {
     pub current_version: String,
     /// The folder the running Winshot.exe is in.
     pub install_dir: PathBuf,
-    /// A folder only updates use, such as %LOCALAPPDATA%\WinshotRust\Updates. "update-*" folders in it get deleted.
+    /// A folder only updates use, such as %LOCALAPPDATA%\Winshot\Updates. "update-*" folders in it get deleted.
     pub work_dir: PathBuf,
 }
 
@@ -287,7 +287,7 @@ impl LastResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateKind {
-    /// Only the changed parts, put in place by WinshotRust-Apply.exe.
+    /// Only the changed parts, put in place by Winshot-Apply.exe.
     Components,
     /// The full installer, and why the changed parts alone weren't possible.
     Installer { fallback_reason: String },
@@ -413,7 +413,7 @@ mod tests {
         let fixture = Fixture::new();
         fixture.transport.releases_page(
             1,
-            json!([github_release("rust-v2.0.0"), github_release("v3.0.0")]),
+            json!([github_release("v2.0.0"), github_release("v3.0.0-beta.1")]),
         );
         let updater = fixture.updater();
         let release = updater
@@ -432,7 +432,7 @@ mod tests {
         );
         fixture
             .transport
-            .releases_page(1, json!([github_release("rust-v1.0.0")]));
+            .releases_page(1, json!([github_release("v1.0.0")]));
         assert!(
             updater
                 .check(Channel::Beta, CheckOrigin::Manual, None)
@@ -457,11 +457,7 @@ mod tests {
         assert_eq!(progress.last(), Some(&1.0));
         assert!(progress.is_sorted());
         let downloaded = fixture.transport.requested();
-        assert!(
-            downloaded
-                .iter()
-                .any(|url| url.ends_with("rust-app-2.0.0.pkg"))
-        );
+        assert!(downloaded.iter().any(|url| url.ends_with("app-2.0.0.pkg")));
         assert!(
             !downloaded
                 .iter()
@@ -474,10 +470,10 @@ mod tests {
         assert_eq!(
             staged,
             [
-                "WinshotRust-Apply.exe",
+                "Winshot-Apply.exe",
                 "files/Resources/new.txt",
                 "files/Winshot.exe",
-                "winshot-rust-update.json"
+                "winshot-manifest.json"
             ]
         );
         let arguments = update.arguments().unwrap();
@@ -515,7 +511,7 @@ mod tests {
                 fallback_reason(&update)
             );
             assert_eq!(std::fs::read(update.program()).unwrap(), fixture.installer);
-            assert!(update.program().ends_with("WinshotRust-Setup-2.0.0.exe"));
+            assert!(update.program().ends_with("Winshot-Setup-2.0.0.exe"));
 
             let arguments: Vec<_> = update
                 .arguments()
@@ -656,10 +652,7 @@ mod tests {
         let signed = crate::sign(&fixture.manifest, &crate::testing::signing_key(1)).unwrap();
         assert_eq!(
             files_in(&fixture.work),
-            [(
-                "manifest-cache/rust-v2.0.0.json".into(),
-                signed.into_bytes()
-            )]
+            [("manifest-cache/v2.0.0.json".into(), signed.into_bytes())]
         );
     }
 

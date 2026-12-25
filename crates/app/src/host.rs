@@ -28,7 +28,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows_sys::Win32::Foundation::HWND;
 use winshot_resources::select_language;
 use winshot_storage::History;
 use winshot_upload::{FileSecretStore, Uploader};
@@ -799,31 +799,6 @@ impl View for Notice {
     }
 }
 
-struct InstallerMutex(HANDLE);
-impl InstallerMutex {
-    fn acquire() -> Result<Self> {
-        use windows_sys::{Win32::System::Threading::CreateMutexW, core::w};
-        let handle = unsafe {
-            CreateMutexW(
-                std::ptr::null(),
-                0,
-                w!("Local\\WinshotRust.SingleInstance.{FA56405A-42EC-44BE-905F-99B8759F8AB6}"),
-            )
-        };
-        if handle.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(Self(handle))
-    }
-}
-impl Drop for InstallerMutex {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-
 pub fn launch(args: Vec<String>) -> Result<()> {
     let paths = Paths::for_user()?;
     let loaded = Prefs::load(&paths.settings);
@@ -851,9 +826,7 @@ pub fn launch(args: Vec<String>) -> Result<()> {
     crate::diagnostics::init(&paths.data);
     log::info!(target: "winshot_diagnostics", "Winshot {VERSION} starting");
     let prefs = loaded.unwrap_or_else(|error| Prefs::recover(&paths.settings, &error));
-    let _installer = InstallerMutex::acquire()?;
     let mut app = Host::create(paths, prefs, false)?;
-    app.prefs.init_startup(platform::legacy_startup());
     tray.promote_on_first_launch(&mut app.prefs);
     app.bus = bus;
     app.inbox = inbox;
@@ -861,16 +834,16 @@ pub fn launch(args: Vec<String>) -> Result<()> {
     crate::encoder_crashes::start(&mut app);
     app.start_administrator_if_enabled();
     app.refresh();
-    if !app.prefs.flag("rustUploadMigrated", false) {
+    if !app.prefs.flag("uploadMigrated", false) {
         match app.uploader.import_credentials(app.prefs.as_json()) {
-            Ok(_) => app.prefs.set("rustUploadMigrated", true),
+            Ok(_) => app.prefs.set("uploadMigrated", true),
             Err(error) => app.show_error(error.into()),
         }
     }
     let exe = std::env::current_exe()?;
     app.armed = exe.with_file_name(winshot_update::FILE_LIST_NAME).is_file();
     if app.armed {
-        if let Err(error) = platform::startup(app.prefs.flag("rustLaunchAtLogin", true)) {
+        if let Err(error) = platform::startup(app.prefs.flag("launchAtLogin", true)) {
             app.show_error(error);
         }
         app.update_cleanup();

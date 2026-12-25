@@ -1,4 +1,4 @@
-Winshot third-party notices (Rust edition)
+Winshot third-party notices
 
 What ships next to Winshot's own code, and under which terms. The licenses folder holds the licence files that came with
 each binary, and RUST-CRATES.txt there lists every Rust library compiled into the programs, with its licence texts.

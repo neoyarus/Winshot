@@ -3,7 +3,7 @@ name = "winshot-update"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "Signed updates for the Rust edition of Winshot"
+description = "Signed updates for Winshot"
 default-run = "winshot-update-signer"
 
 [features]
@@ -13,7 +13,7 @@ signer = []
 
 # Installed next to Winshot.exe: puts a staged component update in place once Winshot has quit.
 [[bin]]
-name = "WinshotRust-Apply"
+name = "Winshot-Apply"
 path = "src/bin/apply.rs"
 
 # Release PC only.

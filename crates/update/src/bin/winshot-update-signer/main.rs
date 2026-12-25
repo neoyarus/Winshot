@@ -1,4 +1,4 @@
-//! winshot-update-signer — the Rust edition's release files and their signature. See README.md.
+//! winshot-update-signer — a release's files and their signatures. See README.md.
 
 mod key_store;
 
@@ -21,9 +21,9 @@ usage: winshot-update-signer [--key-file <file>] <command>
   public-key                   print the public key (base64 SubjectPublicKeyInfo)
   export-backup                print the private key (base64 PKCS#8); pipe it straight into `gh secret set`
   import-backup <file>         restore the key from such a backup
-  files <publish> <version>    write winshot-rust-files.json into the publish folder, before building the installer
+  files <publish> <version>    write winshot-files.json into the publish folder, before building the installer
   release --publish <dir> --version <v> --installer <exe> --out <new dir> [--previous <manifest>]...
-                               package the changed parts and write the signed manifest
+                               package the changed parts, and write the signed manifest and the installer's .sig
   verify --manifest <file> [--installer <exe>] [--packages <dir>]...
                                check release files the way installed copies do
   stage --install <dir> --work <dir> --version <v> --files <dir>...
@@ -84,9 +84,6 @@ fn run(mut arguments: Vec<String>) -> Result<()> {
         ["release", ref options @ ..] => build_release(options, &store)?,
         ["verify", ref options @ ..] => verify(options)?,
         ["stage", ref options @ ..] => stage(options)?,
-        ["sign", ..] => bail!(
-            "This edition has no separate installer signature: `release` puts the installer's hash in the signed manifest."
-        ),
         _ => bail!(USAGE),
     }
     Ok(())
@@ -287,11 +284,11 @@ mod tests {
         let (key, publish, installer, out) = (
             path("test.dpapi"),
             path("publish"),
-            path("WinshotRust-Setup-1.0.0.exe"),
+            path("Winshot-Setup-1.0.0.exe"),
             path("out"),
         );
         std::fs::create_dir(&publish).unwrap();
-        for file in ["Winshot.exe", "WinshotRust-Apply.exe"] {
+        for file in ["Winshot.exe", "Winshot-Apply.exe"] {
             std::fs::write(Path::new(&publish).join(file), file).unwrap();
         }
         std::fs::write(&installer, "installer").unwrap();

@@ -90,17 +90,16 @@ mod tests {
     }
 
     #[test]
-    fn only_this_editions_tags_are_versions() {
-        assert_eq!(parse_tag("rust-v1.2.3-beta.1"), Some(v("1.2.3-beta.1")));
+    fn only_release_tags_are_versions() {
+        assert_eq!(parse_tag("v1.2.3-beta.1"), Some(v("1.2.3-beta.1")));
         for tag in [
-            "v1.2.3",
+            "rust-v1.2.3",
             "1.2.3",
-            "rust-1.2.3",
-            "rust-v1.2",
-            "rust-v1.2.3+abc",
-            "rust-v01.2.3",
-            "Rust-v1.2.3",
-            "rust-v1.2.3 ",
+            "v1.2",
+            "v1.2.3+abc",
+            "v01.2.3",
+            "V1.2.3",
+            "v1.2.3 ",
         ] {
             assert_eq!(parse_tag(tag), None, "{tag}");
         }

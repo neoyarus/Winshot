@@ -61,9 +61,7 @@ fn page_url(version: &Version) -> String {
     )
 }
 
-/// The newest published Rust-edition release on `channel`. GitHub's "latest" release is always the WPF edition's, so
-/// this goes through the list. The version decides the channel, not GitHub's pre-release mark, which every Rust
-/// release carries to stay out of "latest".
+/// The newest published release on `channel`. The version decides the channel, not GitHub's pre-release mark.
 pub(crate) fn newest_release(
     transport: &dyn Transport,
     channel: Channel,
@@ -127,20 +125,19 @@ mod tests {
     }
 
     #[test]
-    fn channels_come_from_the_version_and_other_editions_are_invisible() {
-        let mut draft = github_release("rust-v9.0.0");
+    fn channels_come_from_the_version() {
+        let mut draft = github_release("v9.0.0");
         draft["draft"] = json!(true);
-        let mut elsewhere = github_release("rust-v8.0.0");
-        elsewhere["html_url"] =
-            json!("https://github.com/someone/Winshot/releases/tag/rust-v8.0.0");
+        let mut elsewhere = github_release("v8.0.0");
+        elsewhere["html_url"] = json!("https://github.com/someone/Winshot/releases/tag/v8.0.0");
         let releases = json!([
-            github_release("v7.0.0"),
+            github_release("rust-v7.0.0"),
             draft,
             elsewhere,
-            github_release("rust-v1.1.0"),
-            github_release("rust-v1.2.0-beta.2"),
-            github_release("rust-v1.2.0-beta.10"),
-            github_release("rust-v1.0.0"),
+            github_release("v1.1.0"),
+            github_release("v1.2.0-beta.2"),
+            github_release("v1.2.0-beta.10"),
+            github_release("v1.0.0"),
         ]);
         assert_eq!(
             newest(releases.clone(), Channel::Stable).unwrap().version,
@@ -150,34 +147,18 @@ mod tests {
             newest(releases, Channel::Beta).unwrap().version,
             v("1.2.0-beta.10")
         );
-        assert!(
-            newest(
-                json!([github_release("v7.0.0"), github_release("v7.1.0-beta.1")]),
-                Channel::Beta
-            )
-            .is_none()
-        );
-        assert!(
-            newest(
-                json!([github_release("rust-v1.2.0-beta.1")]),
-                Channel::Stable
-            )
-            .is_none()
-        );
+        assert!(newest(json!([github_release("v1.2.0-beta.1")]), Channel::Stable).is_none());
     }
 
     #[test]
     fn beta_offers_a_newer_stable_release() {
-        let releases = json!([
-            github_release("rust-v1.2.0-beta.1"),
-            github_release("rust-v1.2.0")
-        ]);
+        let releases = json!([github_release("v1.2.0-beta.1"), github_release("v1.2.0")]);
         assert_eq!(newest(releases, Channel::Beta).unwrap().version, v("1.2.0"));
     }
 
     #[test]
     fn a_release_is_installable_only_with_its_own_signed_files() {
-        let good = github_release("rust-v1.0.0");
+        let good = github_release("v1.0.0");
         assert!(
             newest(json!([good]), Channel::Stable)
                 .unwrap()
@@ -188,14 +169,14 @@ mod tests {
             (
                 0,
                 "browser_download_url",
-                "https://example.com/winshot-rust-update.json",
+                "https://example.com/winshot-manifest.json",
             ),
             (
                 0,
                 "browser_download_url",
-                "https://github.com/neoyarus/Winshot/releases/download/v1.0.0/winshot-rust-update.json",
+                "https://github.com/neoyarus/Winshot/releases/download/v1.0.1/winshot-manifest.json",
             ),
-            (1, "name", "Winshot-Setup-1.0.0.exe"),
+            (1, "name", "Winshot-Setup-1.0.1.exe"),
         ] {
             let mut bad = good.clone();
             bad["assets"][index][field] = json!(value);
@@ -210,20 +191,20 @@ mod tests {
 
     #[test]
     fn later_pages_are_read_and_a_broken_list_fails() {
-        let wpf: Vec<Value> = (0..PAGE_SIZE)
+        let full: Vec<Value> = (0..PAGE_SIZE)
             .map(|i| github_release(&format!("v1.0.{i}")))
             .collect();
-        let transport = FakeTransport::with_releases(json!(wpf));
-        transport.releases_page(2, json!([github_release("rust-v1.0.0")]));
+        let transport = FakeTransport::with_releases(json!(full));
+        transport.releases_page(2, json!([github_release("v1.1.0")]));
         assert_eq!(
             newest_release(&transport, Channel::Stable)
                 .unwrap()
                 .unwrap()
                 .version,
-            v("1.0.0")
+            v("1.1.0")
         );
 
-        let missing_page = FakeTransport::with_releases(json!(wpf));
+        let missing_page = FakeTransport::with_releases(json!(full));
         assert!(newest_release(&missing_page, Channel::Stable).is_err());
         let not_a_list = FakeTransport::with_releases(json!({"message": "rate limited"}));
         assert!(newest_release(&not_a_list, Channel::Stable).is_err());

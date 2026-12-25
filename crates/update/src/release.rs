@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use p256::ecdsa::SigningKey;
 
-use crate::crypto::{TrustedKeys, hash_file};
+use crate::crypto::{TrustedKeys, hash_file, sign_file};
 use crate::error::{IoContext, Result, invalid};
 use crate::manifest::{
     Component, FORMAT, FileEntry, FileList, Installer, Manifest, by_component, component_id,
@@ -100,7 +100,7 @@ pub struct ReleaseOptions {
     /// The folder the installer was made from, with its [`FILE_LIST_NAME`].
     pub publish: PathBuf,
     pub version: String,
-    /// `WinshotRust-Setup-<version>.exe`.
+    /// `Winshot-Setup-<version>.exe`.
     pub installer: PathBuf,
     /// A folder that doesn't exist yet. Everything written there is to be uploaded.
     pub output: PathBuf,
@@ -108,8 +108,8 @@ pub struct ReleaseOptions {
     pub previous: Vec<PathBuf>,
 }
 
-/// Packages the parts no previous manifest has and writes the signed manifest. The result is read back with `trusted`,
-/// so a key that installed copies would refuse fails here.
+/// Packages the parts no previous manifest has, and writes the signed manifest and the installer's signature. The
+/// manifest is read back with `trusted`, so a key that installed copies would refuse fails here.
 pub fn build(
     options: &ReleaseOptions,
     key: &SigningKey,
@@ -179,6 +179,10 @@ pub fn build(
     read_signed(&signed, trusted)?;
     let path = options.output.join(MANIFEST_NAME);
     std::fs::write(&path, signed).at("write", &path)?;
+    let path = options
+        .output
+        .join(format!("{}.sig", manifest.installer.name));
+    std::fs::write(&path, sign_file(&options.installer, key)?).at("write", &path)?;
     Ok(manifest)
 }
 
@@ -188,7 +192,7 @@ fn package(
     name: &str,
     files: &[&FileEntry],
 ) -> Result<Component> {
-    let file_name = format!("rust-{name}-{version}.pkg");
+    let file_name = format!("{name}-{version}.pkg");
     let path = options.output.join(&file_name);
     crate::write_package(&options.publish, files, &path)?;
     // Unpack it with the app's own checks.
@@ -255,7 +259,7 @@ mod tests {
             let build = Self(tempfile::tempdir().unwrap());
             for (path, text) in [
                 ("Winshot.exe", "app"),
-                ("WinshotRust-Apply.exe", "applier"),
+                ("Winshot-Apply.exe", "applier"),
                 ("onnxruntime.dll", "onnx"),
                 ("Resources/Models/yunet_2023.onnx", "faces"),
                 ("LICENSE.txt", "GPL"),
@@ -274,10 +278,7 @@ mod tests {
         }
 
         fn options(&self, version: &str, previous: &[&str]) -> ReleaseOptions {
-            let installer = self
-                .0
-                .path()
-                .join(format!("WinshotRust-Setup-{version}.exe"));
+            let installer = self.0.path().join(format!("Winshot-Setup-{version}.exe"));
             std::fs::write(&installer, "installer").unwrap();
             ReleaseOptions {
                 publish: self.publish(),
@@ -317,10 +318,19 @@ mod tests {
         let names: Vec<_> = first.components.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["app", "libraries", "model-yunet-2023", "updater"]);
         assert_eq!(build.packages("1.0.0").len(), 4);
+        // What Winshot up to 1.0.14 checks: 64 bytes over the installer's own.
+        let signature = build.output("1.0.0").join("Winshot-Setup-1.0.0.exe.sig");
+        let signature = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            std::fs::read(signature).unwrap(),
+        );
+        let signature = p256::ecdsa::Signature::from_slice(&signature.unwrap()).unwrap();
+        let public = p256::ecdsa::VerifyingKey::from(&signing_key(1));
+        p256::ecdsa::signature::Verifier::verify(&public, b"installer", &signature).unwrap();
 
         std::fs::write(build.publish().join("Winshot.exe"), "app 2").unwrap();
         let second = build.release("1.1.0", &["1.0.0"]);
-        assert_eq!(build.packages("1.1.0"), ["rust-app-1.1.0.pkg"]);
+        assert_eq!(build.packages("1.1.0"), ["app-1.1.0.pkg"]);
         assert_eq!(second.components[1..], first.components[1..]);
     }
 
@@ -328,7 +338,7 @@ mod tests {
     fn adding_the_administrator_helper_only_replaces_the_app_package() {
         let build = Build::new();
         let first = build.release("1.0.0", &[]);
-        let helper = "WinshotRust-Elevated.exe";
+        let helper = "Winshot-Elevated.exe";
         write_file(&build.publish(), helper, "", "administrator helper");
         let second = build.release("1.1.0", &["1.0.0"]);
         let entry = second
@@ -337,7 +347,7 @@ mod tests {
             .find(|file| file.path == helper)
             .unwrap();
         assert_eq!(entry.component, "app");
-        assert_eq!(build.packages("1.1.0"), ["rust-app-1.1.0.pkg"]);
+        assert_eq!(build.packages("1.1.0"), ["app-1.1.0.pkg"]);
         assert_eq!(second.components[1..], first.components[1..]);
     }
 
@@ -348,12 +358,7 @@ mod tests {
         build.release("1.0.0-beta.2", &["1.0.0-beta.1"]);
         assert!(build.packages("1.0.0-beta.2").is_empty());
         let stable = build.release("1.0.0", &["1.0.0-beta.2"]);
-        assert!(
-            stable
-                .components
-                .iter()
-                .all(|c| c.url.contains("/rust-v1.0.0/"))
-        );
+        assert!(stable.components.iter().all(|c| c.url.contains("/v1.0.0/")));
     }
 
     #[test]
@@ -387,7 +392,7 @@ mod tests {
             .is_err()
         );
         assert!(build_one(|_, o| o.version = "1.0.1".into(), 1).is_err());
-        assert!(build_one(|_, o| o.installer = "Winshot-Setup-1.0.0.exe".into(), 1).is_err());
+        assert!(build_one(|_, o| o.installer = "Setup-1.0.0.exe".into(), 1).is_err());
 
         let build = Build::new();
         build.release("1.1.0", &[]);

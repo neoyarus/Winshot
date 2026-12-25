@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
-  Builds, signs and publishes a release of the Rust edition from this PC (no CI runners), one explicit step at a time.
+  Builds, signs and publishes a release from this PC (no CI runners), one explicit step at a time.
 .DESCRIPTION
   Without -Build, -Sign or -Publish it only reports how far the release is. The steps can run in one call or separately:
-    -Build    scripts\build-installer.ps1 with all tests, into dist\rust-<version>.
+    -Build    scripts\build-installer.ps1 with all tests, into dist\<version>.
     -Sign     Uses the update key: packages the parts earlier releases don't have and writes the signed
-              winshot-rust-update.json, into dist\rust-<version>\update. Uploads nothing.
-    -Publish  Tags rust-v<version>, pushes the branch and the tag, and creates the GitHub release.
+              winshot-manifest.json and the installer's .sig, into dist\<version>\update. Uploads nothing.
+    -Publish  Tags v<version>, pushes the branch and the tag, and creates the GitHub release.
   -Sign and -Publish need a tested, complete build of the current commit with a clean working tree. Nothing that exists
-  is overwritten. Every Rust release is marked as a pre-release on GitHub; see docs\development\RELEASING.md.
+  is overwritten. Betas become pre-releases on GitHub; see docs\development\RELEASING.md.
 .PARAMETER Previous
   Signed manifests of earlier releases to reuse parts from, in place of looking them up on GitHub.
 .PARAMETER NoPrevious
@@ -35,14 +35,14 @@ $ProgressPreference = "SilentlyContinue"
 . (Join-Path $PSScriptRoot "packaging\common.ps1")
 
 $repo = "neoyarus/Winshot"
-$manifestName = "winshot-rust-update.json"
+$manifestName = "winshot-manifest.json"
 if (-not $Version) { $Version = Get-CargoVersion }
 Assert-Version $Version
-$tag = "rust-v$Version"
+$tag = "v$Version"
 $prerelease = $Version.Contains("-")
-if (-not $BuildDir) { $BuildDir = Join-Path $RepositoryRoot "dist\rust-$Version" }
+if (-not $BuildDir) { $BuildDir = Join-Path $RepositoryRoot "dist\$Version" }
 $BuildDir = Resolve-FullPath $BuildDir
-$setup = Join-Path $BuildDir "WinshotRust-Setup-$Version.exe"
+$setup = Join-Path $BuildDir "Winshot-Setup-$Version.exe"
 $updateDir = Join-Path $BuildDir "update"
 $manifest = Join-Path $updateDir $manifestName
 
@@ -64,13 +64,14 @@ function Assert-Build {
 }
 
 # The newest earlier stable release's manifest and, for a beta, the newest earlier beta's too. A stable release only
-# points at stable ones, so betas can be deleted later. GitHub marks them all as pre-releases: the tag decides.
+# points at stable ones, so betas can be deleted later. Releases before 1.1.0-beta.1 have parts of another kind.
 function Get-PreviousManifests {
     $releases = (Get-Native "gh" @("release", "list", "--repo", $repo, "--limit", "1000", "--exclude-drafts", "--json", "tagName")) -join "`n" | ConvertFrom-Json
     $key = Get-VersionKey $Version
-    $older = @($releases | ForEach-Object { $_.tagName } | Where-Object { $_ -cmatch '^rust-v' } |
-        ForEach-Object { $_.Substring(6) } | Where-Object { $_ -cmatch $VersionPattern } |
-        Where-Object { [string]::CompareOrdinal((Get-VersionKey $_), $key) -lt 0 })
+    $first = Get-VersionKey "1.1.0-beta.1"
+    $older = @($releases | ForEach-Object { $_.tagName } | Where-Object { $_ -cmatch '^v' } |
+        ForEach-Object { $_.Substring(1) } | Where-Object { $_ -cmatch $VersionPattern } |
+        Where-Object { [string]::CompareOrdinal((Get-VersionKey $_), $key) -lt 0 -and [string]::CompareOrdinal((Get-VersionKey $_), $first) -ge 0 })
     $folder = Join-Path $BuildDir "previous-$(Get-Date -Format yyyyMMdd-HHmmss)"
     foreach ($beta in $(if ($prerelease) { $false, $true } else { , $false })) {
         $newest = $null
@@ -79,7 +80,7 @@ function Get-PreviousManifests {
         }
         if (-not $newest) { continue }
         $target = Join-Path $folder $newest
-        Invoke-Native "gh" @("release", "download", "rust-v$newest", "--repo", $repo, "--pattern", $manifestName, "--dir", $target)
+        Invoke-Native "gh" @("release", "download", "v$newest", "--repo", $repo, "--pattern", $manifestName, "--dir", $target)
         Join-Path $target $manifestName
     }
 }
@@ -90,7 +91,7 @@ function Assert-Download($Component) {
 }
 
 if (-not ($Build -or $Sign -or $Publish)) {
-    Write-Host "Winshot Rust $Version ($tag)"
+    Write-Host "Winshot $Version ($tag)"
     Write-Host "  built:  $(if (Test-Path -LiteralPath $setup) { $setup } else { 'no (-Build)' })"
     Write-Host "  signed: $(if (Test-Path -LiteralPath $manifest) { $manifest } else { 'no (-Sign)' })"
     Write-Host "Nothing was built, signed or published."
@@ -136,17 +137,16 @@ if ($Publish) {
     foreach ($component in $components | Where-Object { -not $_.url.Contains($here) }) { Assert-Download $component }
 
     Write-Step "Tagging $tag and pushing"
-    Invoke-Native "git" @("-C", $RepositoryRoot, "tag", "-a", $tag, "-m", "Winshot Rust $Version")
+    Invoke-Native "git" @("-C", $RepositoryRoot, "tag", "-a", $tag, "-m", "Winshot $Version")
     Invoke-Native "git" @("-C", $RepositoryRoot, "push", "origin", "refs/heads/${branch}:refs/heads/$branch", "refs/tags/$tag")
 
     Write-Step "Creating the GitHub release"
     $files = @($setup) + @(Get-ChildItem -LiteralPath $updateDir -File | ForEach-Object { $_.FullName })
-    # Always a pre-release, stable versions too: WPF copies ask GitHub for the latest release, which skips those.
-    $arguments = @("release", "create", $tag) + $files + @("--repo", $repo, "--title", "Winshot Rust $Version", "--verify-tag",
-        "--prerelease", "--notes-file", $NotesFile)
+    $arguments = @("release", "create", $tag) + $files + @("--repo", $repo, "--title", "Winshot $Version", "--verify-tag",
+        "--notes-file", $NotesFile, $(if ($prerelease) { "--prerelease" } else { "--latest" }))
     if ($Draft) { $arguments += "--draft" }
     try { Invoke-Native "gh" $arguments }
-    catch { throw "gh release create failed. The tag is pushed, so finish by hand: gh release create $tag <files in $BuildDir> --prerelease --verify-tag --notes-file $NotesFile" }
+    catch { throw "gh release create failed. The tag is pushed, so finish by hand: gh release create $tag <files in $BuildDir> --verify-tag --notes-file $NotesFile" }
 
     if (-not $Draft) {
         Write-Step "Checking the downloads"

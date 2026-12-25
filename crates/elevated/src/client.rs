@@ -96,7 +96,7 @@ fn run(
     let app = std::env::current_exe()?;
     ensure!(
         app.with_file_name(HELPER).is_file(),
-        "Winshot's administrator helper is missing. Reinstall a signed Rust release."
+        "Winshot's administrator helper is missing. Reinstall a signed release."
     );
     let installed = if task::installed(&me, Some(&app))? {
         Installed::read(&installed_path()?).ok()
@@ -108,7 +108,7 @@ fn run(
         "The administrator task or its signed helper is missing. Use Retry in Settings to reinstall it."
     );
     let signed = installed_manifest(work, version, true).context(
-        "Administrator mode needs the signed manifest for this exact Winshot Rust release. Check the network connection or install a published release.",
+        "Administrator mode needs the signed manifest for this exact release. Check the network connection or install a published release.",
     )?;
     let verified = Verified::verify(&app, &signed, Some(version))?;
     if needs_consent(installed.as_ref(), &verified) {

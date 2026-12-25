@@ -198,7 +198,7 @@ mod tests {
         ] {
             write_file(temp.path(), path, "", text);
         }
-        write_file(temp.path(), "WinshotRust-Apply.exe", "", "applier");
+        write_file(temp.path(), "Winshot-Apply.exe", "", "applier");
 
         let new = entry("Resources/Models/new.onnx", "models", "new model");
         let manifest = manifest(
@@ -235,7 +235,7 @@ mod tests {
         let list = temp.path().join(crate::FILE_LIST_NAME);
         let text = std::fs::read_to_string(&list)
             .unwrap()
-            .replace("winshot-rust", "winshot");
+            .replace("\"winshot\"", "\"other\"");
         std::fs::write(&list, text).unwrap();
         assert!(plan(&new, temp.path(), &Cancel::new()).is_err());
     }

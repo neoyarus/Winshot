@@ -1,4 +1,4 @@
-//! Updates for the Rust edition of Winshot: check GitHub, verify, stage, install, relaunch.
+//! Updates: check GitHub, verify, stage, install, relaunch.
 //!
 //! ```no_run
 //! use winshot_update::*;
@@ -7,8 +7,8 @@
 //! // On a background thread: every call here blocks.
 //! let updater = Updater::new(Config {
 //!     current_version: "1.0.0".into(),
-//!     install_dir: r"C:\Users\me\AppData\Local\Programs\Winshot Rust".into(),
-//!     work_dir: r"C:\Users\me\AppData\Local\WinshotRust\Updates".into(),
+//!     install_dir: r"C:\Users\me\AppData\Local\Programs\Winshot".into(),
+//!     work_dir: r"C:\Users\me\AppData\Local\Winshot\Updates".into(),
 //! })?;
 //! if let Some(release) = updater.check(Channel::Stable, CheckOrigin::Manual, None)? {
 //!     // Show release.version() and release.notes(), let the person decide, then:
@@ -57,23 +57,23 @@ pub use updater::{
 };
 pub use version::{Channel, CheckOrigin, should_offer};
 
-/// The Rust edition's identity. The WPF edition uses `v<version>` tags, `Winshot-Setup-*.exe` and
-/// `winshot-update.json`; every name here differs, so neither edition can pick up the other's files.
-pub const PRODUCT: &str = "winshot-rust";
+/// Winshot up to 1.0.14 finds the same releases and installs them with the installer, whose name it knows and whose
+/// `.sig` it checks. It must not find a `winshot-update.json`: the parts it would download from there are its own kind.
+pub const PRODUCT: &str = "winshot";
 pub const REPOSITORY: &str = "neoyarus/Winshot";
-pub const TAG_PREFIX: &str = "rust-v";
+pub const TAG_PREFIX: &str = "v";
 /// The signed manifest attached to every release.
-pub const MANIFEST_NAME: &str = "winshot-rust-update.json";
+pub const MANIFEST_NAME: &str = "winshot-manifest.json";
 /// The installed files, written into the publish folder by `winshot-update-signer files`.
-pub const FILE_LIST_NAME: &str = "winshot-rust-files.json";
+pub const FILE_LIST_NAME: &str = "winshot-files.json";
 pub const APP_EXE: &str = "Winshot.exe";
-pub const APPLIER_NAME: &str = "WinshotRust-Apply.exe";
-/// Inno Setup's AppId for this edition (the WPF edition's is {9C4B2E71-3F0A-4F6B-8E2D-5A1C7B9D0E42}).
-pub const INSTALLER_APP_ID: &str = "{FA56405A-42EC-44BE-905F-99B8759F8AB6}";
+pub const APPLIER_NAME: &str = "Winshot-Apply.exe";
+/// Inno Setup's AppId, the same since the first release, so that every version replaces the one before.
+pub const INSTALLER_APP_ID: &str = "{9C4B2E71-3F0A-4F6B-8E2D-5A1C7B9D0E42}";
 
 /// The installer's asset name for `version`.
 pub fn installer_name(version: &semver::Version) -> String {
-    format!("WinshotRust-Setup-{version}.exe")
+    format!("Winshot-Setup-{version}.exe")
 }
 
 /// The Git tag, and GitHub release, of `version`.

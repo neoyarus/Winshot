@@ -275,20 +275,6 @@ pub fn reveal(path: &Path) -> Result<()> {
 
 const RUN_KEY: windows_sys::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
-pub fn legacy_startup() -> bool {
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            RUN_KEY,
-            w!("Winshot"),
-            RRF_RT_ANY,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-        ) == ERROR_SUCCESS
-    }
-}
-
 pub fn startup(enable: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
     unsafe {
@@ -309,14 +295,14 @@ pub fn startup(enable: bool) -> Result<()> {
             let command = wide(format!("\"{}\"", exe.display()));
             RegSetValueExW(
                 key,
-                w!("WinshotRust"),
+                w!("Winshot"),
                 0,
                 REG_SZ,
                 command.as_ptr().cast(),
                 (command.len() * 2) as u32,
             )
         } else {
-            RegDeleteValueW(key, w!("WinshotRust"))
+            RegDeleteValueW(key, w!("Winshot"))
         };
         RegCloseKey(key);
         ensure!(

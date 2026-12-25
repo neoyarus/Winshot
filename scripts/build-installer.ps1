@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-  Tests and builds the Rust edition of Winshot and packages it with Inno Setup.
+  Tests and builds Winshot and packages it with Inno Setup.
 .DESCRIPTION
-  Writes only into a new folder, dist\rust-<version> by default, and never into an existing one:
-    publish\                          exactly the installed files, winshot-rust-files.json included
-    WinshotRust-Setup-<version>.exe   the installer
+  Writes only into a new folder, dist\<version> by default, and never into an existing one:
+    publish\                          exactly the installed files, winshot-files.json included
+    Winshot-Setup-<version>.exe   the installer
     build.json                        commit, tests and hashes, which release.ps1 checks before signing
   It signs, installs and uploads nothing and doesn't use the update key. See docs\development\RELEASING.md.
 .PARAMETER Version
@@ -20,7 +20,7 @@
   Stops after filling the publish folder.
 .PARAMETER SyntheticPayload
   Packages tiny placeholder files to check the scripts: no app build, models or FFmpeg. The result is
-  WinshotRust-Test-Setup-<version>.exe, with a separate app id.
+  Winshot-Test-Setup-<version>.exe, with a separate app id.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -FfmpegDir C:\ffmpeg\bin
 #>
@@ -157,7 +157,7 @@ function Assert-Dependencies {
         $output = @(Get-Native $dumpbin @("/nologo", "/headers", "/dependents", $file.FullName))
         if (-not ($output -match '^\s+8664 machine')) { throw "$($file.Name) isn't an x64 program." }
         # The applier and the protected administrator helper run outside the app folder.
-        $standalone = $file.Name -in "WinshotRust-Apply.exe", $ElevatedFileName
+        $standalone = $file.Name -in "Winshot-Apply.exe", $ElevatedFileName
         foreach ($line in $output -match '^    \S+\.dll\s*$') {
             $name = $line.Trim()
             if (-not $standalone -and (Test-Path -LiteralPath (Join-Path $file.DirectoryName $name))) { continue }
@@ -187,7 +187,7 @@ function Assert-ProgramVersion([string]$Program) {
 
 if (-not $Version) { $Version = Get-CargoVersion }
 Assert-Version $Version
-if (-not $OutDir) { $OutDir = Join-Path $RepositoryRoot "dist\rust-$Version$(if ($SyntheticPayload) { '-synthetic' })" }
+if (-not $OutDir) { $OutDir = Join-Path $RepositoryRoot "dist\$Version$(if ($SyntheticPayload) { '-synthetic' })" }
 $OutDir = Resolve-FullPath $OutDir
 if (Test-Path -LiteralPath $OutDir) { throw "$OutDir already exists. Earlier builds are never overwritten: move it away or pass another -OutDir." }
 if (-not $StageOnly) { [void](Find-InnoSetup) }
@@ -230,7 +230,7 @@ $publish = Join-Path $OutDir "publish"
 New-EmptyFolder $publish
 $ffmpegVersion = $null
 if ($SyntheticPayload) {
-    $placeholders = @("Winshot.exe", "WinshotRust-Apply.exe", $ElevatedFileName, "onnxruntime.dll", "DirectML.dll") +
+    $placeholders = @("Winshot.exe", "Winshot-Apply.exe", $ElevatedFileName, "onnxruntime.dll", "DirectML.dll") +
         $VisualCRuntime + @($VisionModels | ForEach-Object { "Resources\Models\$_" })
     if (-not $WithoutFfmpeg) { $placeholders += "ffmpeg\ffmpeg.exe", "ffmpeg\ffprobe.exe" }
     foreach ($name in $placeholders) {
@@ -241,7 +241,7 @@ if ($SyntheticPayload) {
 }
 else {
     Copy-New $app (Join-Path $publish "Winshot.exe")
-    Copy-New $applier (Join-Path $publish "WinshotRust-Apply.exe")
+    Copy-New $applier (Join-Path $publish "Winshot-Apply.exe")
     Copy-New $elevated (Join-Path $publish $ElevatedFileName)
     foreach ($model in $VisionModels) {
         Copy-New (Join-Path $RepositoryRoot "src\Winshot\Resources\Models\$model") (Join-Path $publish "Resources\Models\$model")
@@ -267,7 +267,7 @@ Copy-New (Join-Path $PSScriptRoot "packaging\THIRD-PARTY-NOTICES.txt") (Join-Pat
 
 Write-Step "Listing files for component updates"
 Invoke-Native $signer @("files", $publish, $Version)
-$inventory = Get-Content -LiteralPath (Join-Path $publish "winshot-rust-files.json") -Encoding UTF8 -Raw | ConvertFrom-Json
+$inventory = Get-Content -LiteralPath (Join-Path $publish "winshot-files.json") -Encoding UTF8 -Raw | ConvertFrom-Json
 Assert-PayloadComponents $inventory.files -WithoutFfmpeg:$WithoutFfmpeg
 if ($StageOnly) { Write-Step "Done: $publish"; return }
 

@@ -76,10 +76,7 @@ pub fn manifest(version: &str, files: &[FileEntry]) -> Manifest {
             components.push(Component {
                 name: file.component.clone(),
                 id: component_id(&by_component(&all)[file.component.as_str()]),
-                url: download_url(
-                    &v(version),
-                    &format!("rust-{}-{version}.pkg", file.component),
-                ),
+                url: download_url(&v(version), &format!("{}-{version}.pkg", file.component)),
                 size: 1,
                 sha256: hash_bytes(b""),
             });
@@ -134,7 +131,7 @@ pub fn junction(link: &Path, target: &Path) {
 }
 
 pub fn github_release(tag: &str) -> Value {
-    let version = tag.trim_start_matches("rust-v");
+    let version = tag.trim_start_matches('v');
     let asset = |name: String| json!({"name": name, "browser_download_url": format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}")});
     json!({
         "tag_name": tag,
@@ -142,7 +139,7 @@ pub fn github_release(tag: &str) -> Value {
         "draft": false,
         "prerelease": true,
         "body": "### New\n- Notes",
-        "assets": [asset(MANIFEST_NAME.into()), asset(format!("WinshotRust-Setup-{version}.exe"))],
+        "assets": [asset(MANIFEST_NAME.into()), asset(format!("Winshot-Setup-{version}.exe"))],
     })
 }
 

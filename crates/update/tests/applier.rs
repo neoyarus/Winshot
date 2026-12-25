@@ -1,4 +1,4 @@
-//! The real WinshotRust-Apply.exe, which trusts only the embedded release key.
+//! The real Winshot-Apply.exe, which trusts only the embedded release key.
 
 use std::path::Path;
 use std::process::Command;
@@ -14,13 +14,13 @@ fn the_applier_refuses_an_unsigned_stage_and_records_why() {
     std::fs::create_dir(&install).unwrap();
     std::fs::write(install.join("Winshot.exe"), "old").unwrap();
     std::fs::write(
-        stage.join("winshot-rust-update.json"),
+        stage.join("winshot-manifest.json"),
         r#"{"manifest": "{}", "signature": "AAAA"}"#,
     )
     .unwrap();
 
     let apply = |arguments: &[(&str, &Path)]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_WinshotRust-Apply"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_Winshot-Apply"));
         for (name, value) in arguments {
             command.arg(name).arg(value);
         }

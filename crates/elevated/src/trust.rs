@@ -104,7 +104,7 @@ pub(crate) fn receipt(exe: &Path, digest: &str) -> Result<PathBuf> {
         digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid helper digest"
     );
-    Ok(exe.with_file_name(format!("WinshotRust-{digest}.json")))
+    Ok(exe.with_file_name(format!("Winshot-{digest}.json")))
 }
 pub(crate) struct Installed {
     pub version: Version,
@@ -217,7 +217,7 @@ pub(crate) mod tests {
         pub fn build(package: Option<&Path>, version: &str, helper: &[u8]) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
-            let publish = root.join("Winshot Rust");
+            let publish = root.join("Winshot");
             fs::create_dir(&publish).unwrap();
             let app = publish.join(APP_EXE);
             if let Some(source) = package {
@@ -297,7 +297,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn task_paths_reject_redirection_and_argument_expansion() {
-        assert!(path_text(Path::new(r"C:\Program Files\Winshot Rust\Winshot.exe")).is_ok());
+        assert!(path_text(Path::new(r"C:\Program Files\Winshot\Winshot.exe")).is_ok());
         for path in [
             r"\\server\app\Winshot.exe",
             r"\\?\GLOBALROOT\app.exe",

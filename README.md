@@ -2,7 +2,7 @@
 
 <p align="center"><img src="assets/winshot-icon.svg" width="106" alt="Winshot"></p>
 
-**This branch contains the Rust edition of Winshot.** Capture a region, annotate it in place, and press Ctrl+C to copy the result. Use the same tools in a separate editor, reopen a capture from history, or record a screen and edit it in Studio. Winshot is based on [macshot](https://github.com/sw33tLie/macshot) by sw33tLie.
+Capture a region, annotate it in place, and press Ctrl+C to copy the result. Use the same tools in a separate editor, reopen a capture from history, or record a screen and edit it in Studio. Winshot is based on [macshot](https://github.com/sw33tLie/macshot) by sw33tLie.
 
 [Build and run](#build-and-run) · [Keyboard shortcuts](#keyboard-shortcuts) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Development](docs/development/PORTING.md)
 
@@ -18,7 +18,7 @@ cargo build --locked --release -p winshot
 .\target\release\Winshot.exe --settings
 ```
 
-Winshot lives in the notification area. Launching it again opens Settings. Quit a running copy of the previous Windows edition before trying this one. Both use the same single-instance message window, settings and capture history. A second launch can forward its arguments to the already running copy.
+Winshot lives in the notification area. Launching it again opens Settings. Quit the installed copy before trying your own build: both use the same settings and capture history, and a second launch only forwards its arguments to the copy that is running.
 
 For a complete build with Studio, model files and the native inference libraries, install Inno Setup 6 and use an FFmpeg distribution with `ffmpeg.exe`, `ffprobe.exe` and its license.
 
@@ -27,7 +27,7 @@ $env:WINSHOT_FFMPEG_DIR = 'C:\ffmpeg\bin'
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
-The script runs the tests, builds the app and update helper, fetches the five models and runtime libraries, and writes a per-user installer and a runnable `publish` directory under `dist\rust-<version>`. Keep the packaged files together. The build does not install, sign or publish anything. See [packaging and releases](docs/development/RELEASING.md) for the available switches. The Rust installer, update manifests and release tags are distinct from the earlier Windows releases.
+The script runs the tests, builds the app and update helper, fetches the five models and runtime libraries, and writes a per-user installer and a runnable `publish` directory under `dist\<version>`. Keep the packaged files together. The build does not install, sign or publish anything. See [packaging and releases](docs/development/RELEASING.md) for the available switches. The installer replaces any earlier Winshot and keeps its settings and history.
 
 ## Keyboard shortcuts
 
@@ -73,13 +73,13 @@ Studio supports cuts, speed changes, freezes, zooms, titles, blur, camera placem
 
 ### Windows integration
 
-The Rust app uses Win32, Windows Graphics Capture, Media Foundation, DirectWrite and an egui interface rendered through Direct3D 12 or a software fallback. The original icons and 40 language tables are embedded.
+Winshot is written in Rust with Win32, Windows Graphics Capture, Media Foundation, DirectWrite and an egui interface rendered through Direct3D 11 or a software fallback. Versions up to 1.0.14 were .NET programs. The original icons and 40 language tables are embedded.
 
 To use shortcuts, recording effects and scrolling capture over administrator windows, turn on **Settings → General → Run as administrator**. The option appears for accounts that can approve elevation for themselves while Winshot runs with normal permissions. Windows asks once to install a separate helper. Winshot itself keeps its normal permissions. Secure desktops such as the UAC prompt remain outside capture.
 
-The helper requires a [signed Rust release](docs/development/RELEASING.md#optional-administrator-helper). Winshot verifies the installed files before requesting consent. The Rust edition has its own opt-in, separate from older Winshot installations. If the helper disconnects, ordinary shortcuts return automatically. Use **Retry** to reconnect. Turning the option off stops the helper. Uninstalling Winshot offers to remove its scheduled task.
+The helper requires a [signed release](docs/development/RELEASING.md#optional-administrator-helper). Winshot verifies the installed files before requesting consent. If you used the option in version 1.0.14 or earlier, turn it on again once. If the helper disconnects, ordinary shortcuts return automatically. Use **Retry** to reconnect. Turning the option off stops the helper. Uninstalling Winshot offers to remove its scheduled task.
 
-The app accepts local image, video and `.winshot` paths and the commands `--capture`, `--fullscreen`, `--history`, `--record`, `--stop-recording` and `--settings`. The installer offers `winshot://` link handling. File associations and the Rust login entry are managed separately from the previous edition.
+The app accepts local image, video and `.winshot` paths and the commands `--capture`, `--fullscreen`, `--history`, `--record`, `--stop-recording` and `--settings`. The installer registers `winshot://` links and `.winshot` projects.
 
 ## Verify a build
 

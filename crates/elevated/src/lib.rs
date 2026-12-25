@@ -12,7 +12,7 @@ mod task;
 mod trust;
 mod wire;
 
-const HELPER: &str = "WinshotRust-Elevated.exe";
+const HELPER: &str = "Winshot-Elevated.exe";
 const VERSION: &str = env!("WINSHOT_VERSION");
 pub const MAX_HOTKEYS: usize = wire::MAX_KEYS;
 pub use bridge::{

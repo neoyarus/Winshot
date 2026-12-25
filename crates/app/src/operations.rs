@@ -42,7 +42,7 @@ impl Schedule {
         }
         let deadline = self.next.get_or_insert_with(|| {
             let last = prefs
-                .get("rustUpdateCheckTime")
+                .get("updateCheckTime")
                 .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
             now + updates::until_next_check(last, now)
         });
@@ -51,7 +51,7 @@ impl Schedule {
 
     fn completed(&mut self, prefs: &mut Prefs, now: SystemTime) -> bool {
         prefs.set(
-            "rustUpdateCheckTime",
+            "updateCheckTime",
             now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
         );
         self.next = None;
@@ -379,7 +379,7 @@ impl Host {
                 .parent()
                 .context("Missing application directory")?
                 .to_owned(),
-            work_dir: self.paths.data.join("RustUpdates"),
+            work_dir: self.paths.data.join("Updates"),
         })
     }
     pub fn update_cleanup(&mut self) {
@@ -443,7 +443,7 @@ impl Host {
                 }
                 let skipped = app
                     .prefs
-                    .text("rustSkippedVersion", "")
+                    .text("skippedVersion", "")
                     .parse::<updates::Version>()
                     .ok();
                 match result {
@@ -517,7 +517,7 @@ mod tests {
         timer.interactive = true;
         assert!(timer.completed(&mut prefs, after(86_464)));
         assert!(!timer.interactive);
-        assert_eq!(prefs.get::<u64>("rustUpdateCheckTime"), Some(1_086_464));
+        assert_eq!(prefs.get::<u64>("updateCheckTime"), Some(1_086_464));
         let mut resumed = Schedule::default();
         assert!(!resumed.due(&prefs, after(86_600)));
         assert!(resumed.due(&prefs, after(86_464 + 86_400)));
@@ -527,17 +527,17 @@ mod tests {
     fn disabling_checks_clears_deadlines_and_clock_skew_recovers() {
         let mut prefs = Prefs::default();
         let mut timer = Schedule::default();
-        prefs.set("rustUpdateCheckTime", u64::MAX);
+        prefs.set("updateCheckTime", u64::MAX);
         let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
         assert!(!timer.due(&prefs, now));
         prefs.set("SUEnableAutomaticChecks", false);
         assert!(!timer.due(&prefs, now + Duration::from_secs(120)));
         assert!(timer.next.is_none());
         prefs.set("SUEnableAutomaticChecks", true);
-        prefs.set("rustUpdateCheckTime", 1_100_000);
+        prefs.set("updateCheckTime", 1_100_000);
         assert!(!timer.due(&prefs, now));
         assert!(timer.due(&prefs, now + Duration::from_secs(60)));
-        prefs.set("rustUpdateCheckTime", 1);
+        prefs.set("updateCheckTime", 1);
         assert!(!Schedule::default().due(&prefs, now));
     }
 

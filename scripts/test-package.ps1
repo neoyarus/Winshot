@@ -8,19 +8,19 @@
   models and FFmpeg. This needs the English OCR language pack and Windows face analysis.
   Only use this on your own local builds. File hashes are consistency checks, not authentication.
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\test-package.ps1 -BuildDir dist\rust-1.0.0 -Native
+  powershell -ExecutionPolicy Bypass -File scripts\test-package.ps1 -BuildDir dist\1.1.0 -Native
 #>
 [CmdletBinding()]
 param([string]$BuildDir, [switch]$Native, [switch]$InventoryOnly)
 $ErrorActionPreference = "Stop"
 if ($InventoryOnly -and $Native) { throw "Choose either -InventoryOnly or -Native." }
 . (Join-Path $PSScriptRoot "packaging\common.ps1")
-if (-not $BuildDir) { $BuildDir = Join-Path $RepositoryRoot ("dist\rust-" + (Get-CargoVersion)) }
+if (-not $BuildDir) { $BuildDir = Join-Path $RepositoryRoot ("dist\" + (Get-CargoVersion)) }
 $BuildDir = (Resolve-Path -LiteralPath $BuildDir).ProviderPath
 $publish = Join-Path $BuildDir "publish"
-$fileList = "winshot-rust-files.json"
+$fileList = "winshot-files.json"
 $list = Get-Content -LiteralPath (Join-Path $publish $fileList) -Encoding UTF8 -Raw | ConvertFrom-Json
-if ($list.format -ne 1 -or $list.product -cne "winshot-rust") { throw "Unrecognized file list." }
+if ($list.format -ne 1 -or $list.product -cne "winshot") { throw "Unrecognized file list." }
 Assert-Version $list.version
 Write-Step "Verifying Winshot $($list.version) in $publish"
 # Compare against the directory listing before interpreting any path in the manifest.
@@ -47,7 +47,7 @@ $hasFfmpeg = Test-Path -LiteralPath (Join-Path $publish "ffmpeg") -PathType Cont
 if (Test-Path -LiteralPath $metadata -PathType Leaf) {
     $build = Get-Content -LiteralPath $metadata -Encoding UTF8 -Raw | ConvertFrom-Json
     $hasFfmpeg = [bool]$build.ffmpeg
-    $name = "WinshotRust-Setup-$($list.version).exe"
+    $name = "Winshot-Setup-$($list.version).exe"
     if ($build.synthetic -or $build.version -cne $list.version -or $build.installer -cne $name) { throw "Inconsistent build information." }
     if ((Get-FileHash -LiteralPath (Join-Path $BuildDir $name) -Algorithm SHA256).Hash -ne $build.sha256) {
         throw "Installer SHA-256 mismatch."

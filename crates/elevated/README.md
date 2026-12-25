@@ -4,13 +4,13 @@
 
 ## Lifecycle
 
-1. A direct request in Settings looks up the installed Rust release's signed update manifest. The updater caches verified manifests under `RustUpdates\manifest-cache`. A cache miss requests that exact version from GitHub. Both executables must match the signed file list before Winshot can request consent. An offline first installation needs that cache.
-2. Windows asks for consent when the task is missing or needs repair. Setup verifies the account, app, helper and release again. It copies the helper into `%ProgramFiles%\Winshot Rust` and registers a visible task under `\Winshot Rust` for this user's SID. The task has one fixed action, no triggers and no stored password. Its arguments pin the app path and SID.
+1. A direct request in Settings looks up the installed release's signed update manifest. The updater caches verified manifests under `Updates\manifest-cache`. A cache miss requests that exact version from GitHub. Both executables must match the signed file list before Winshot can request consent. An offline first installation needs that cache.
+2. Windows asks for consent when the task is missing or needs repair. Setup verifies the account, app, helper and release again. It copies the helper into `%ProgramFiles%\Winshot Helper` and registers a visible task under `\Winshot Helper` for this user's SID. The task has one fixed action, no triggers and no stored password. Its arguments pin the app path and SID.
 3. The desktop app creates a local pipe for its SID and session, then requests a task run for that session. The helper opens the pipe with anonymous impersonation level. It checks the app's Windows identity, executable path and signed release. The app checks the helper's process, protected path, session and file hash.
 4. On a signed update, the protected helper verifies the newer bundled copy, stages it from the checked file handle and exits after replacement. Winshot reconnects. Failed installation restores the previous copy. A signed manifest beside the protected helper lets another account with an older app verify and use the newer helper offline. The helper refuses an unattended downgrade.
 5. On disconnect the tray falls back to local hotkeys. Brief failures retry in the background. Disabling the option or quitting Winshot cancels the connection and releases the hooks. The task remains available for a later opt-in. The uninstaller asks to remove only the current account's task. The last account's removal also retires the protected copy. Windows may finish deleting a running image at reboot.
 
-The Rust task, executable, pipe and preference are separate from the earlier WPF implementation. Portable settings omit both administrator preferences. Importing settings cannot install the helper or grant consent.
+The task, protected copy, pipe and preference are separate from the ones of versions up to 1.0.14, whose helper speaks another protocol. That one stays until Winshot is uninstalled, so it still works after going back. Portable settings omit both administrator preferences. Importing settings cannot install the helper or grant consent.
 
 ## Requests and privacy
 

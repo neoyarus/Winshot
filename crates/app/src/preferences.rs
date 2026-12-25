@@ -177,15 +177,6 @@ impl Prefs {
             self.fields_mut().remove(k);
         }
     }
-    /// Do not register a second login item alongside an older installation.
-    pub fn init_startup(&mut self, legacy: bool) {
-        if self.0.get("rustLaunchAtLogin").is_none() {
-            self.set(
-                "rustLaunchAtLogin",
-                !legacy && self.flag("launchAtLogin", true),
-            );
-        }
-    }
     pub fn get<T: DeserializeOwned>(&self, k: &str) -> Option<T> {
         T::deserialize(self.0.get(k)?).ok()
     }
@@ -392,10 +383,6 @@ impl Prefs {
             };
             settings.insert(key.clone(), exported);
         }
-        if let Some(value) = self.0.get("rustLaunchAtLogin") {
-            // Older Windows versions only understand the original key.
-            settings.insert("launchAtLogin".into(), value.clone());
-        }
         let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
         unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTime(&mut now) };
         let exported_at = format!(
@@ -496,17 +483,17 @@ fn portable(k: &str) -> bool {
                 | "selectedCameraDeviceUID"
                 | "selectedMicDeviceUID"
                 | "runAsAdministrator"
-                | "rustAdminHelperEnabled"
+                | "administratorHelper"
                 | "knownToolRawValues"
                 | "knownActionTags"
                 | "gdriveUserEmail"
                 | "imgbbUploads"
                 | "lastUpdateCheck"
-                | "rustUpdateCheckTime"
-                | "rustSkippedVersion"
+                | "updateCheckTime"
+                | "skippedVersion"
                 | "trayIconPromotedOnce"
                 | "uploadConfig"
-                | "rustUploadMigrated"
+                | "uploadMigrated"
         )
         && ![
             "apikey",
@@ -595,36 +582,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rust_export_conveys_the_effective_login_setting_to_older_versions() {
-        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        let mut prefs = Prefs::default();
-        prefs.set("launchAtLogin", true);
-        prefs.set("rustLaunchAtLogin", false);
-        prefs.export(&path).unwrap();
-        let mut other = Prefs::default();
-        other.import(Backup::load(&path).unwrap());
-        assert!(!other.flag("launchAtLogin", true));
-        assert!(!other.flag("rustLaunchAtLogin", true));
-        assert!(prefs.flag("launchAtLogin", false));
-    }
-    #[test]
-    fn startup_does_not_replace_legacy_login_item() {
-        for (legacy, enabled, register) in [
-            (true, true, false),
-            (false, false, false),
-            (false, true, true),
-        ] {
-            let mut prefs = Prefs::default();
-            prefs.set("launchAtLogin", enabled);
-            prefs.init_startup(legacy);
-            assert_eq!(prefs.flag("rustLaunchAtLogin", !register), register);
-            prefs.set("rustLaunchAtLogin", !register);
-            prefs.init_startup(legacy);
-            assert_eq!(prefs.flag("rustLaunchAtLogin", register), !register);
-            assert_eq!(prefs.flag("launchAtLogin", !enabled), enabled);
-        }
-    }
-    #[test]
     fn compatible_sparse_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -668,8 +625,8 @@ mod tests {
     fn update_skips_and_last_check_stay_local_across_backup_and_restore() {
         let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         let mut local = Prefs::default();
-        local.set("rustSkippedVersion", "1.0.2");
-        local.set("rustUpdateCheckTime", 1234);
+        local.set("skippedVersion", "1.0.2");
+        local.set("updateCheckTime", 1234);
         local.set("SUEnableAutomaticChecks", true);
         local.export(&path).unwrap();
         let exported = read_map(&path, BACKUP_LIMIT).unwrap();
@@ -682,15 +639,15 @@ mod tests {
             &json!({
                 "type": "macshot-settings", "schemaVersion": 1,
                 "settings": {
-                    "rustSkippedVersion":"1.0.3", "rustUpdateCheckTime":7777,
+                    "skippedVersion":"1.0.3", "updateCheckTime":7777,
                     "SUEnableAutomaticChecks":false
                 }
             }),
         )
         .unwrap();
         assert_eq!(local.import(Backup::load(&path).unwrap()), 1);
-        assert_eq!(local.text("rustSkippedVersion", ""), "1.0.2");
-        assert_eq!(local.int("rustUpdateCheckTime", 0), 1234);
+        assert_eq!(local.text("skippedVersion", ""), "1.0.2");
+        assert_eq!(local.int("updateCheckTime", 0), 1234);
         assert!(!local.flag("SUEnableAutomaticChecks", true));
     }
 
@@ -699,27 +656,31 @@ mod tests {
         let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         let mut local = Prefs::default();
         local.set("runAsAdministrator", true);
-        local.set("rustAdminHelperEnabled", false);
+        local.set("administratorHelper", false);
         local.export(&path).unwrap();
         let exported = read_map(&path, BACKUP_LIMIT).unwrap();
         assert!(exported["settings"].get("runAsAdministrator").is_none());
-        assert!(exported["settings"].get("rustAdminHelperEnabled").is_none());
+        assert!(exported["settings"].get("administratorHelper").is_none());
 
-        write_json(&path, &json!({
-            "type": "macshot-settings", "schemaVersion": 1,
-            "settings": {
-                "runAsAdministrator": false, "rustAdminHelperEnabled": true, "captureCursor": true
-            }
-        })).unwrap();
+        write_json(
+            &path,
+            &json!({
+                "type": "macshot-settings", "schemaVersion": 1,
+                "settings": {
+                    "runAsAdministrator": false, "administratorHelper": true, "captureCursor": true
+                }
+            }),
+        )
+        .unwrap();
         assert_eq!(local.import(Backup::load(&path).unwrap()), 1);
         assert!(local.flag("captureCursor", false));
         assert!(local.flag("runAsAdministrator", false));
-        assert!(!local.flag("rustAdminHelperEnabled", true));
+        assert!(!local.flag("administratorHelper", true));
 
         let mut fresh = Prefs::default();
         fresh.import(Backup::load(&path).unwrap());
         assert!(fresh.0.get("runAsAdministrator").is_none());
-        assert!(fresh.0.get("rustAdminHelperEnabled").is_none());
+        assert!(fresh.0.get("administratorHelper").is_none());
     }
     #[test]
     fn invalid_import_does_not_erase() {
@@ -782,7 +743,7 @@ mod tests {
             "useWindowTitleInFilename",
             "relaunchHandoffDate",
             "relaunchHandoffPID",
-            "rustUpdateCheckTime",
+            "updateCheckTime",
             "gdriveUserEmail",
             "imgbbUploads",
             "com.apple.Files",

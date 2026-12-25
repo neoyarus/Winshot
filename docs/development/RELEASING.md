@@ -1,10 +1,10 @@
-# Releasing Winshot (Rust edition)
+# Releasing Winshot
 
 Releases are built, signed and published from the release PC by hand. There is no CI build and no runner.
 `crates/update/README.md` describes the update format and how installed copies use it.
 
-The WPF edition's release scripts are in the Git history before the Rust rewrite. Releases of the two editions live
-side by side in the same repository; see [Kept apart from the WPF edition](#kept-apart-from-the-wpf-edition).
+Versions up to 1.0.14 were .NET programs. Their release scripts are in the Git history. Their copies update to these
+releases; [crates/update/README.md](../../crates/update/README.md#updating-from-1014-and-earlier) says how.
 
 ## What the release PC needs
 
@@ -17,11 +17,11 @@ side by side in the same repository; see [Kept apart from the WPF edition](#kept
 
 ```powershell
 # Tests, build and installer. Uses no key and uploads nothing.
-powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0 -Build -FfmpegDir C:\ffmpeg\bin
+powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.1.0-beta.1 -Build -FfmpegDir C:\ffmpeg\bin
 # Uses the update key; uploads nothing.
-powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0 -Sign
+powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.1.0-beta.1 -Sign
 # Pushes the branch and the tag, and creates the GitHub release.
-powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.0 -Publish -NotesFile notes.md
+powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.1.0-beta.1 -Publish -NotesFile notes.md
 ```
 
 The switches can be combined in one call. Without any of them, `release.ps1` only reports how far the version is.
@@ -29,16 +29,16 @@ Without `-Version` it takes the one in `crates/app/Cargo.toml`. Versions look li
 
 | Step | What it does |
 |---|---|
-| `-Build` | Runs `scripts\build-installer.ps1` into `dist\rust-<version>`. |
-| `-Sign` | Downloads the manifests of the newest earlier stable release and, for a beta, the newest earlier beta; packages the parts they don't have; writes the signed `winshot-rust-update.json`. All into `dist\rust-<version>\update`. `-Previous <files>` uses local manifests instead, `-NoPrevious` packages everything. |
-| `-Publish` | Checks the signature, that the parts reused from earlier releases are still online, and that the branch (`main` or `rustshot`) isn't behind. Then tags `rust-v<version>`, pushes and uploads. `-Draft` leaves the GitHub release as a draft. |
+| `-Build` | Runs `scripts\build-installer.ps1` into `dist\<version>`. |
+| `-Sign` | Downloads the manifests of the newest earlier stable release and, for a beta, the newest earlier beta; packages the parts they don't have; writes the signed `winshot-manifest.json` and the installer's `.sig`. All into `dist\<version>\update`. `-Previous <files>` uses local manifests instead, `-NoPrevious` packages everything. |
+| `-Publish` | Checks the signature, that the parts reused from earlier releases are still online, and that the branch (`main` or `rustshot`) isn't behind. Then tags `v<version>`, pushes and uploads. `-Draft` leaves the GitHub release as a draft. |
 
 `-Sign` and `-Publish` refuse a build that skipped tests or FFmpeg, was made from another commit or from uncommitted
 changes, or whose installer changed since. No step overwrites or deletes an earlier build: to build a version again,
 move its folder away or pass another `-BuildDir`.
 
-**Every Rust release is marked as a pre-release on GitHub, stable ones too.** The script does this. WPF copies ask
-GitHub for the "latest" release, which skips pre-releases; a Rust release there would break their update check.
+Betas become pre-releases on GitHub, and stable versions become its "latest" release, which copies without beta updates
+follow. To go back from a beta, people run the stable version's installer: settings and history stay.
 
 **Never delete a stable release or its assets**: later manifests point at the parts in it. Betas can be deleted.
 
@@ -48,20 +48,20 @@ that helps.
 
 ## What is in the installer
 
-`build-installer.ps1` fills `dist\rust-<version>\publish` with exactly the installed files:
+`build-installer.ps1` fills `dist\<version>\publish` with exactly the installed files:
 
 | Files | From |
 |---|---|
 | `Winshot.exe` | `crates/app`, built with `WINSHOT_VERSION=<version>` |
-| `WinshotRust-Apply.exe` | `crates/update`, with the C runtime linked in, because it runs from a folder without DLLs |
-| `WinshotRust-Elevated.exe` | `crates/elevated`, with the C runtime linked in so the protected copy can run on its own |
+| `Winshot-Apply.exe` | `crates/update`, with the C runtime linked in, because it runs from a folder without DLLs |
+| `Winshot-Elevated.exe` | `crates/elevated`, with the C runtime linked in so the protected copy can run on its own |
 | `onnxruntime.dll` | NuGet package Microsoft.ML.OnnxRuntime.DirectML 1.24.4 |
 | `DirectML.dll` | NuGet package Microsoft.AI.DirectML 1.15.4 |
 | `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` | The Visual Studio build tools' redistributable folder. ONNX Runtime needs all four. |
 | `Resources\Models\*.onnx` | The five models from `scripts\fetch-models.ps1` |
 | `ffmpeg\ffmpeg.exe`, `ffmpeg\ffprobe.exe` | `-FfmpegDir` |
 | `LICENSE.txt`, `NOTICE.md`, `THIRD-PARTY-NOTICES.txt`, `licenses\` | See [Licences](#licences) |
-| `winshot-rust-files.json` | `winshot-update-signer files`: size, hash and part of every file above |
+| `winshot-files.json` | `winshot-update-signer files`: size, hash and part of every file above |
 
 - `crates/app/build.rs` must put `WINSHOT_VERSION` into the program's ProductVersion as well as into the app. The build
   stops if `Winshot.exe` reports another version.
@@ -100,40 +100,29 @@ download with its publisher's checksum. `licenses\ffmpeg\BUILD.txt` records the 
 
 ## What the installer does
 
-`installer\Winshot.iss` makes `WinshotRust-Setup-<version>.exe`.
+`installer\Winshot.iss` makes `Winshot-Setup-<version>.exe`.
 
-- It installs per user, without administrator rights, into `%LOCALAPPDATA%\Programs\Winshot Rust`.
-- It waits for the running Rust Winshot, found by the mutex
-  `Local\WinshotRust.SingleInstance.{FA56405A-42EC-44BE-905F-99B8759F8AB6}`: two minutes in a silent update; otherwise it
-  asks to quit it. The app must hold that mutex next to the one it shares with the WPF edition. Setup and the
-  uninstaller never kill a process.
+- It installs per user, without administrator rights, into `%LOCALAPPDATA%\Programs\Winshot`.
+- It replaces any earlier version, in the same folder and with the same shortcuts and file types, and then removes the
+  files that versions up to 1.0.14 had.
+- It waits for the running Winshot, found by its single-instance mutex: two minutes in a silent update; otherwise it asks
+  to quit it. Setup and the uninstaller never kill a process.
 - It refuses a folder that holds anything else, because uninstalling deletes the whole folder.
 - `/RELAUNCH=1` starts Winshot afterwards. The in-app updater passes it.
-- Uninstalling keeps settings, history and recordings. It removes the launch-at-login entry only if that entry starts
-  this copy.
+- Uninstalling keeps settings, history and recordings. It removes the launch-at-login entry.
 
 ### Optional administrator helper
 
-The app component includes `WinshotRust-Elevated.exe`, so component updates can add it to older installations.
+The app component includes `Winshot-Elevated.exe`, so component updates can add it to older installations.
 Setup only copies the file. Enabling the feature in Settings requires a signed release manifest for the installed
 version and UAC consent. An unsigned local build can test packaging without installing the helper.
 The native package check uses copies of the shipped executables and a temporary test signature to exercise the
 Windows pipe and file verification. Follow the [interactive checks](../../crates/elevated/README.md#interactive-verification)
 on a signed release to cover consent, recording over elevated apps, upgrades and removal.
 
-The protected copy lives at `%ProgramFiles%\Winshot Rust\WinshotRust-Elevated.exe`. During uninstall, that copy
+The protected copy lives at `%ProgramFiles%\Winshot Helper\Winshot-Elevated.exe`. During uninstall, that copy
 checks for the current user's scheduled task with `--is-installed`. Only a successful check triggers `--uninstall`,
 which asks for UAC consent to remove the task. The test installer skips both commands.
-
-### Kept apart from the WPF edition
-
-Both can be installed. The Rust edition has its own AppId, folder, shortcuts ("Winshot Rust") and file types.
-
-Two things can only belong to one of them: `winshot://` links and the default program for `.winshot` projects. Setup
-takes them if no other Winshot has them. Otherwise it leaves them alone unless "Open winshot:// links and .winshot
-projects with Winshot Rust" is ticked. Uninstalling gives them back to the WPF edition if that is still installed.
-
-The WPF edition's own uninstaller runs `taskkill /IM Winshot.exe`, which closes either edition.
 
 ## Trying things out safely
 
@@ -143,13 +132,13 @@ None of these signs, installs or uploads anything:
 # The scripts and the installer source, with placeholder files, in about a minute
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -SyntheticPayload
 # A real payload without tests, FFmpeg or an installer. release.ps1 refuses to sign it.
-powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -SkipTests -WithoutFfmpeg -StageOnly -OutDir dist\rust-try
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -SkipTests -WithoutFfmpeg -StageOnly -OutDir dist\try
 # File lists, the applier's refusal of an unsigned update, and the test installer
 powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1
 ```
 
 `test-component-update.ps1` has two switches that go further. Use them before a release with
-`-Payload dist\rust-<version>\publish`:
+`-Payload dist\<version>\publish`:
 
 - `-RunSetup` installs a test copy with its own app id and no shortcuts or file types, compares every file, and
   uninstalls it.
@@ -159,11 +148,10 @@ powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1
 
 ## The update-signing key
 
-- ECDSA P-256, the same key for both editions. The private key is in
+- ECDSA P-256, the same key since the first release. The private key is in
   `%APPDATA%\WinshotRelease\update-signing-key.dpapi`, encrypted with Windows DPAPI for the release account on the
   release PC. The public key is in `TRUSTED_PUBLIC_KEYS` in `crates/update/src/crypto.rs`.
-- The Rust installer has no `.sig` file: its hash is in the signed manifest. **Never sign it with the old
-  `UpdateSigner sign`**, because WPF copies would accept that signature.
+- It signs two things: the manifest, and the installer itself in a `.sig` file for copies up to 1.0.14.
 - Backup: the GitHub Actions secret `WINSHOT_UPDATE_SIGNING_KEY` (base64 PKCS#8). Secrets can be written but never read
   back from outside a workflow. To refresh it:
   `winshot-update-signer export-backup | gh secret set WINSHOT_UPDATE_SIGNING_KEY --repo neoyarus/Winshot`.
@@ -188,7 +176,7 @@ If the release PC's key is lost (new PC, reinstalled Windows):
 
 Move the old key file away and run `winshot-update-signer init`. Add the new public key to `TRUSTED_PUBLIC_KEYS` next to
 the old one and release that version signed with the **old** key. Then sign later releases with the new key and update
-the backup secret. While the WPF edition still gets updates, its `UpdateVerification.TrustedPublicKeys` needs the same.
+the backup secret. Copies up to 1.0.14 only trust the old key, so the `.sig` has to stay signed with it for them.
 
 ## GitHub Pages and Google OAuth
 

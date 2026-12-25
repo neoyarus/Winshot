@@ -14,7 +14,7 @@ use windows::{
     core::{BSTR, Interface},
 };
 
-const FOLDER: &str = r"\Winshot Rust";
+const FOLDER: &str = r"\Winshot Helper";
 const FOLDER_SECURITY: &str = "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)";
 
 fn task_name(sid: &str) -> BSTR {
@@ -202,10 +202,10 @@ mod tests {
     #[test]
     fn names_and_arguments_pin_one_user_and_one_local_app() {
         let sid = "S-1-5-21-123";
-        let app = Path::new(r"C:\Local Programs\Winshot Rust\Winshot.exe");
+        let app = Path::new(r"C:\Local Programs\Winshot\Winshot.exe");
         assert_eq!(
             arguments(app, sid).unwrap(),
-            r#"--serve "C:\Local Programs\Winshot Rust\Winshot.exe" S-1-5-21-123"#
+            r#"--serve "C:\Local Programs\Winshot\Winshot.exe" S-1-5-21-123"#
         );
         assert!(!security(sid).contains(";;;AU)"));
         assert!(security(sid).contains(&format!("(A;;GRGX;;;{sid})")));
@@ -216,7 +216,7 @@ mod tests {
     #[ignore = "requires Windows Task Scheduler service"]
     fn in_memory_task_has_no_triggers_and_pins_the_installation() {
         let me = Identity::current().unwrap();
-        let app = Path::new(r"C:\Users\Alice\Local Programs\Winshot Rust\Winshot.exe");
+        let app = Path::new(r"C:\Users\Alice\Local Programs\Winshot\Winshot.exe");
         scheduler(|service| {
             let d = definition(service, &me, app)?;
             assert!(matches(&d, &me, Some(app))?);

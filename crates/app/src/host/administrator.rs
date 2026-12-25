@@ -4,7 +4,7 @@ use super::{Host, VERSION};
 use crate::preferences::Prefs;
 use winshot_elevated::{Client, Status};
 
-const ENABLED: &str = "rustAdminHelperEnabled";
+const ENABLED: &str = "administratorHelper";
 
 pub struct Admin {
     supported: bool,
@@ -100,7 +100,7 @@ impl Host {
         self.admin.busy = true;
         let generation = self.admin.generation;
         let bus = self.bus.clone();
-        let work = self.paths.data.join("RustUpdates");
+        let work = self.paths.data.join("Updates");
         let launch = Client::begin(work, VERSION, prompt, move |status| {
             bus.send(move |app| {
                 if generation == app.admin.generation {

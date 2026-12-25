@@ -305,7 +305,7 @@ pub(crate) mod tests {
     fn listening() -> (String, Pipe) {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let name = format!(
-            r"\\.\pipe\WinshotRust.test.{}.{}",
+            r"\\.\pipe\Winshot.test.{}.{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );

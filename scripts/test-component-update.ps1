@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-  Checks the installer and component updates of the Rust edition without touching an installed Winshot.
+  Checks the installer and component updates without touching an installed Winshot.
 .DESCRIPTION
   Makes two versions of a payload, A and B: B changes a file, adds one in a subfolder and drops one. By default it only
   checks the file lists, that the applier refuses an unsigned update, and that the test installer compiles.
-  It writes to a new folder, dist\rust-component-test-<time> by default, and uploads nothing. The versions are 0.0.1-test.*, older
+  It writes to a new folder, dist\component-test-<time> by default, and uploads nothing. The versions are 0.0.1-test.*, older
   than any release, so no installed copy would ever take them.
 .PARAMETER Payload
-  The publish folder of a real build (dist\rust-<version>\publish). The default is a small placeholder payload.
+  The publish folder of a real build (dist\<version>\publish). The default is a small placeholder payload.
 .PARAMETER OutDir
   A new folder in which to create the test files.
 .PARAMETER RunSetup
@@ -19,7 +19,7 @@
   the same steps with throwaway keys.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1
-  powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1 -Payload dist\rust-1.0.0\publish -RunSetup -UseReleaseKey
+  powershell -ExecutionPolicy Bypass -File scripts\test-component-update.ps1 -Payload dist\1.1.0\publish -RunSetup -UseReleaseKey
 #>
 param([string]$Payload, [switch]$RunSetup, [switch]$UseReleaseKey, [string]$OutDir)
 
@@ -28,10 +28,10 @@ $ErrorActionPreference = "Stop"
 
 $versionA = "0.0.1-test.1"
 $versionB = "0.0.1-test.2"
-$fileList = "winshot-rust-files.json"
-$manifestName = "winshot-rust-update.json"
+$fileList = "winshot-files.json"
+$manifestName = "winshot-manifest.json"
 $testKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D0B6E0B4-6F0C-4C57-9C1B-3E1B7A5D2F68}_is1"
-if (-not $OutDir) { $OutDir = Join-Path $RepositoryRoot "dist\rust-component-test-$(Get-Date -Format yyyyMMdd-HHmmss)" }
+if (-not $OutDir) { $OutDir = Join-Path $RepositoryRoot "dist\component-test-$(Get-Date -Format yyyyMMdd-HHmmss)" }
 $work = Resolve-FullPath $OutDir
 $a = Join-Path $work "A"
 $b = Join-Path $work "B"
@@ -117,13 +117,22 @@ Check (Test-Path -LiteralPath $setup) "$([IO.Path]::GetFileName($setup)) was bui
 
 if ($RunSetup) {
     Write-Step "Installing A with the test installer"
-    if (Test-Path $testKey) { throw "An earlier test copy is still installed. Uninstall 'Winshot Rust (installer test)' first." }
+    if (Test-Path $testKey) { throw "An earlier test copy is still installed. Uninstall 'Winshot (installer test)' first." }
     $install = Join-Path $work "install"
+    # As if 1.0.14 were there: files that are gone now, one that stayed and one that isn't Winshot's.
+    $old = "Winshot.dll", "Resources\old.txt", "onnxruntime.dll"
+    New-Item -ItemType Directory -Force (Join-Path $install "Resources") | Out-Null
+    foreach ($name in $old) { [IO.File]::WriteAllText((Join-Path $install $name), "old") }
+    [IO.File]::WriteAllText((Join-Path $install "mine.txt"), "not Winshot's")
+    @{ format = 1; version = "1.0.14"; files = @($old | ForEach-Object { [ordered]@{ path = $_.Replace("\", "/"); size = 3 } }) } |
+        ConvertTo-Json -Depth 4 | ForEach-Object { $_ -replace '":  ', '": ' } | Set-Content -LiteralPath (Join-Path $install "update-files.json") -Encoding ascii
     $exit = Start-AndWait $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER `"/DIR=$install`" `"/LOG=$(Join-Path $work 'install.log')`""
     try {
         Check ($exit -eq 0) "the test installer finished"
         Check ((Get-ItemProperty $testKey).DisplayVersion -eq $versionA) "Windows lists A's version"
-        Compare-Tree $install $a "every installed file matches A"
+        Check (Test-Path -LiteralPath (Join-Path $install "mine.txt")) "a file that isn't Winshot's is still there"
+        Remove-Item -LiteralPath (Join-Path $install "mine.txt")
+        Compare-Tree $install $a "the old version is gone and every installed file matches A"
     }
     finally {
         Write-Step "Uninstalling the test copy"
@@ -150,7 +159,7 @@ if ($UseReleaseKey) {
     $releaseB = Join-Path $work "release-B"
     # Only their size and hash count here: an update bigger than the installer would download the installer.
     $installers = foreach ($version in $versionA, $versionB) {
-        $path = Join-Path $work "WinshotRust-Setup-$version.exe"
+        $path = Join-Path $work "Winshot-Setup-$version.exe"
         Copy-Item -LiteralPath $setup -Destination $path
         $path
     }
@@ -158,7 +167,7 @@ if ($UseReleaseKey) {
     Invoke-Native $signer @("release", "--publish", $b, "--version", $versionB, "--installer", $installers[1], "--out", $releaseB,
         "--previous", (Join-Path $releaseA $manifestName))
     $packages = @(Get-ChildItem -LiteralPath $releaseB -Filter *.pkg | ForEach-Object { $_.Name })
-    Check (($packages -join ",") -eq "rust-app-$versionB.pkg") "B uploads only its changed part (got: $($packages -join ', '))"
+    Check (($packages -join ",") -eq "app-$versionB.pkg") "B uploads only its changed part (got: $($packages -join ', '))"
 
     Write-Step "Updating a damaged copy of A"
     $install = Join-Path $work "updated"

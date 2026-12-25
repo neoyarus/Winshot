@@ -188,13 +188,11 @@ impl Settings {
 
         section(ui, "Application");
         let mut startup = Ok(());
-        if indented_toggle(ui, prefs, "Launch at login", "rustLaunchAtLogin", true)
-            && !host.isolated
-        {
-            let on = prefs.flag("rustLaunchAtLogin", true);
+        if indented_toggle(ui, prefs, "Launch at login", "launchAtLogin", true) && !host.isolated {
+            let on = prefs.flag("launchAtLogin", true);
             startup = platform::startup(on);
             if startup.is_err() {
-                prefs.set("rustLaunchAtLogin", !on);
+                prefs.set("launchAtLogin", !on);
             }
         }
         if host.admin.supported()

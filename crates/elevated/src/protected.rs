@@ -25,7 +25,7 @@ use windows_sys::Win32::{
 
 const DIR_SECURITY: &str = "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 const FILE_SECURITY: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)";
-const RETIRED: &str = "WinshotRust-Elevated.exe.retired-";
+const RETIRED: &str = "Winshot-Elevated.exe.retired-";
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
 impl Drop for Descriptor {
@@ -232,7 +232,7 @@ fn prune_receipts(dir: &Path, keep: Option<&Path>) {
             let name = file.file_name();
             let Some(digest) = name
                 .to_str()
-                .and_then(|s| s.strip_prefix("WinshotRust-"))
+                .and_then(|s| s.strip_prefix("Winshot-"))
                 .and_then(|s| s.strip_suffix(".json"))
             else {
                 continue;
@@ -498,6 +498,6 @@ mod tests {
         fs::write(receipt(&exe, &current.sha256).unwrap(), &f.signed).unwrap();
         assert!(Installed::using(&exe, &f.keys).is_err());
         assert!(receipt(&exe, "../other.json").is_err());
-        assert!(!retired_name("WinshotRust-Elevated.exe.retired-my-file"));
+        assert!(!retired_name("Winshot-Elevated.exe.retired-my-file"));
     }
 }

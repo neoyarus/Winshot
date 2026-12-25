@@ -14,7 +14,7 @@ use crate::{
 pub(crate) const FORMAT: u32 = 1;
 pub(crate) const MAX_MANIFEST_BYTES: u64 = 8 << 20;
 /// Names the applier's own folders inside the install folder.
-pub(crate) const RESERVED_PREFIX: &str = ".winshot-rust-update";
+pub(crate) const RESERVED_PREFIX: &str = ".winshot-update";
 
 /// An installed file: a relative path with '/' separators and the part it ships in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,14 +226,14 @@ pub(crate) fn component_id(files: &[&FileEntry]) -> String {
     )
 }
 
-/// The release a package URL belongs to, or None if it isn't a package of this edition.
+/// The release a package URL belongs to, or None if it isn't a package of a release.
 pub(crate) fn package_version(url: &str) -> Option<Version> {
     let rest = url.strip_prefix(&format!(
         "https://github.com/{REPOSITORY}/releases/download/"
     ))?;
     let (tag, name) = rest.split_once('/')?;
     let plain = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
-    if !name.starts_with("rust-") || !name.ends_with(".pkg") || !name.bytes().all(plain) {
+    if !name.ends_with(".pkg") || !name.bytes().all(plain) {
         return None;
     }
     parse_tag(tag)
@@ -355,9 +355,9 @@ mod tests {
     }
 
     #[test]
-    fn a_signature_without_this_editions_context_is_rejected() {
+    fn a_signature_without_the_context_is_rejected() {
         use p256::ecdsa::{Signature, signature::Signer};
-        // How the WPF edition signs, with the very key this edition trusts.
+        // How releases up to 1.0.14 were signed, with the very key that is trusted here.
         let text = to_json(&manifest("2.0.0", &[]));
         let signature: Signature = signing_key(1).sign(text.as_bytes());
         let signature = base64::Engine::encode(
@@ -376,9 +376,9 @@ mod tests {
 
     #[test]
     fn a_dotnet_signature_verifies() {
-        // Made by .NET's ECDsa with a throwaway key, as the WPF edition's tools sign.
-        let key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEmexI6uHii28rMz+V84WYvw/3EF0mNXiGVZ8ritWmJMB916F+hUVOD6gxMXErqEXHr+GNU0Zj/1RcpDR30qLQZA==";
-        let signature = "YgMTC8fGclm6fBpoZX8sxNOe5HlkauVuXdWJuOn8v2TYQRxWQYkxb/f04qYChi7t7y40jLUsyLO1jG1gPQeg0g==";
+        // Made by .NET's ECDsa with a throwaway key, as releases up to 1.0.14 were signed.
+        let key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkLo0ML1MQsoJ0K15bh23AtsNNF9pdcrbG2mF/0xNDpRCwB1E3SHaRgEpFMjaUslNQICfQG6kXN9u3REdiPYfJA==";
+        let signature = "FLRKv6QuI6P3GYjjjasTuOw9FhCItWTiQ4lbTcK6M3p6criXyPpvntJpbbkdS2vP9bc7oUx7yZmWNtdEr0tQIA==";
         let keys = TrustedKeys::from_base64(&[key]).unwrap();
         assert!(keys.verify("fixture", signature));
         assert!(!keys.verify("fixture2", signature));
@@ -403,9 +403,9 @@ mod tests {
             "a:b",
             "a\nb",
             "caf\u{e9}",
-            "winshot-rust-files.json",
-            "Winshot-Rust-Files.JSON",
-            ".winshot-rust-update-1/x",
+            "winshot-files.json",
+            "Winshot-Files.JSON",
+            ".winshot-update-1/x",
         ] {
             rejected(|m| {
                 m.files[2].path = path.into();
@@ -417,11 +417,11 @@ mod tests {
 
     #[test]
     fn inconsistent_manifests_are_rejected() {
-        rejected(|m| m.product = "winshot".into());
+        rejected(|m| m.product = "other".into());
         rejected(|m| m.format = 2);
         rejected(|m| m.version = "2.0".into());
         rejected(|m| m.version = "2.0.1".into());
-        rejected(|m| m.installer.name = "Winshot-Setup-2.0.0.exe".into());
+        rejected(|m| m.installer.name = "Setup-2.0.0.exe".into());
         rejected(|m| m.installer.sha256 = "abcdef".into());
         rejected(|m| m.installer.size = 0);
         rejected(|m| m.files.push(entry("LIB/A.dll", "libraries", "b")));
@@ -446,16 +446,21 @@ mod tests {
     }
 
     #[test]
-    fn packages_must_come_from_this_editions_releases() {
-        assert!(package_version("https://github.com/neoyarus/Winshot/releases/download/rust-v1.0.0/rust-app-1.0.0.pkg").is_some());
+    fn packages_must_come_from_a_release() {
+        assert!(
+            package_version(
+                "https://github.com/neoyarus/Winshot/releases/download/v1.0.0/app-1.0.0.pkg"
+            )
+            .is_some()
+        );
         for url in [
-            "https://example.com/neoyarus/Winshot/releases/download/rust-v1.0.0/rust-app-1.0.0.pkg",
-            "https://github.com/someone/Winshot/releases/download/rust-v1.0.0/rust-app-1.0.0.pkg",
-            "http://github.com/neoyarus/Winshot/releases/download/rust-v1.0.0/rust-app-1.0.0.pkg",
-            "https://github.com/neoyarus/Winshot/releases/download/v1.0.0/rust-app-1.0.0.pkg",
+            "https://example.com/neoyarus/Winshot/releases/download/v1.0.0/app-1.0.0.pkg",
+            "https://github.com/someone/Winshot/releases/download/v1.0.0/app-1.0.0.pkg",
+            "http://github.com/neoyarus/Winshot/releases/download/v1.0.0/app-1.0.0.pkg",
             "https://github.com/neoyarus/Winshot/releases/download/rust-v1.0.0/app-1.0.0.pkg",
-            "https://github.com/neoyarus/Winshot/releases/download/rust-v1.0.0/rust-x/../../v1.0.0/app.pkg",
-            "https://github.com/neoyarus/Winshot/releases/download/rust-v1.0.0/rust-app.pkg?x=.pkg",
+            "https://github.com/neoyarus/Winshot/releases/download/v1.0.0/app-1.0.0.exe",
+            "https://github.com/neoyarus/Winshot/releases/download/v1.0.0/x/../../v1.0.0/app.pkg",
+            "https://github.com/neoyarus/Winshot/releases/download/v1.0.0/app.pkg?x=.pkg",
         ] {
             assert!(package_version(url).is_none(), "{url}");
             rejected(|m| m.components[0].url = url.into());

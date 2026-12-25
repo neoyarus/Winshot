@@ -40,7 +40,7 @@ impl View for UpdatePrompt {
             }
             Choice::Skip => app
                 .prefs
-                .set("rustSkippedVersion", self.release.version().to_string()),
+                .set("skippedVersion", self.release.version().to_string()),
             Choice::Later => {}
             Choice::Accept if self.dialog.install => app.install_update(self.release.clone())?,
             Choice::Accept => platform::open_web(&self.release.page_url())?,

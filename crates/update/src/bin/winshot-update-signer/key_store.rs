@@ -1,4 +1,4 @@
-//! The update signing key: PKCS#8 encrypted with Windows DPAPI for the current user, in the file the WPF edition's
+//! The update signing key: PKCS#8 encrypted with Windows DPAPI for the current user, in the file the first releases'
 //! UpdateSigner uses, so both tools share one key.
 
 use std::fs::OpenOptions;

@@ -7,7 +7,7 @@ publish = false
 description = "Winshot's opt-in helper for administrator windows"
 
 [[bin]]
-name = "WinshotRust-Elevated"
+name = "Winshot-Elevated"
 path = "src/main.rs"
 
 [dependencies]

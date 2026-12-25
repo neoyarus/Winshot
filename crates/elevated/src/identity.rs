@@ -57,7 +57,7 @@ pub(crate) fn installed_path() -> Result<PathBuf> {
         );
         let base = PathBuf::from(from_wide(path));
         CoTaskMemFree(path.cast());
-        Ok(base.join("Winshot Rust").join(HELPER))
+        Ok(base.join("Winshot Helper").join(HELPER))
     }
 }
 
@@ -110,10 +110,7 @@ impl Identity {
     }
 
     pub(crate) fn pipe_name(&self) -> String {
-        format!(
-            r"\\.\pipe\WinshotRust.Elevated.{}.{}",
-            self.sid, self.session
-        )
+        format!(r"\\.\pipe\Winshot.Helper.{}.{}", self.sid, self.session)
     }
     pub(crate) fn require_admin(&self, sid: &str) -> Result<()> {
         ensure!(

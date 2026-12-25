@@ -3,7 +3,7 @@
 
 $RepositoryRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $Triple = "x86_64-pc-windows-msvc"
-$ElevatedProgram = "WinshotRust-Elevated"
+$ElevatedProgram = "Winshot-Elevated"
 $ElevatedFileName = "$ElevatedProgram.exe"
 $VisionModels = "isnet-general-use.onnx", "ppocr_v5_mobile_det.onnx", "retinaface_mv2.onnx", "yolox_s.onnx", "yunet_n_dynamic.onnx"
 $VisualCRuntime = "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"
@@ -44,7 +44,7 @@ function Assert-PayloadComponents([object[]]$Files, [switch]$WithoutFfmpeg) {
     $required = @{
         "Winshot.exe" = "app"
         $ElevatedFileName = "app"
-        "WinshotRust-Apply.exe" = "updater"
+        "Winshot-Apply.exe" = "updater"
         "onnxruntime.dll" = "libraries"
         "DirectML.dll" = "libraries"
     }
@@ -97,7 +97,7 @@ function Build-Setup([string]$Version, [string]$Publish, [string]$Output, [switc
     $arguments = @("/Q", "/DAppVersion=$Version", "/DNumericVersion=$($Version.Split('-')[0])", "/DPublishDir=$Publish", "/DOutputDir=$Output")
     if ($Test) { $arguments += "/DWinshotTest" }
     Invoke-Native (Find-InnoSetup) ($arguments + (Join-Path $RepositoryRoot "installer\Winshot.iss"))
-    $name = if ($Test) { "WinshotRust-Test-Setup-$Version.exe" } else { "WinshotRust-Setup-$Version.exe" }
+    $name = if ($Test) { "Winshot-Test-Setup-$Version.exe" } else { "Winshot-Setup-$Version.exe" }
     $setup = Join-Path $Output $name
     if (-not (Test-Path -LiteralPath $setup)) { throw "Inno Setup didn't write $setup" }
     $setup
@@ -131,7 +131,7 @@ function Build-Program([string]$Package, [string]$Program, [switch]$StaticRuntim
 }
 
 function Build-Signer { Build-Program "winshot-update" "winshot-update-signer" }
-function Build-Applier { Build-Program "winshot-update" "WinshotRust-Apply" -StaticRuntime }
+function Build-Applier { Build-Program "winshot-update" "Winshot-Apply" -StaticRuntime }
 
 # A file or folder inside a Visual Studio installation, from a vswhere pattern.
 function Find-VisualStudioFile([string]$Pattern, [string]$Exclude = '\\(onecore|debug_nonredist)\\') {
