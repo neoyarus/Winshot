@@ -709,7 +709,11 @@ impl Selection {
         let (pos, press, release, mods, space, tab, full, move_pressed, move_held) =
             ui.input(|i| {
                 (
-                    i.pointer.interact_pos(),
+                    // The pointer can move on before the frame that shows the press.
+                    i.pointer
+                        .press_origin()
+                        .filter(|_| i.pointer.primary_pressed())
+                        .or(i.pointer.interact_pos()),
                     i.pointer.primary_pressed(),
                     i.pointer.primary_released(),
                     i.modifiers,
@@ -1458,6 +1462,20 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn a_quick_drag_starts_where_the_button_went_down() {
+        let ctx = Context::default();
+        let mut s = Selection::new(2, false);
+        let start = pos2(18., 42.);
+        input(&ctx, &mut s, false, vec![Event::PointerMoved(start)]);
+        let moved = Event::PointerMoved(pos2(90., 80.));
+        input(&ctx, &mut s, false, vec![mouse(start, true), moved]);
+        let end = pos2(160., 102.);
+        input(&ctx, &mut s, false, vec![Event::PointerMoved(end)]);
+        input(&ctx, &mut s, false, vec![mouse(end, false)]);
+        assert_eq!(s.rect, Some(Region::new(18, 42, 142, 60)));
     }
 
     #[test]
