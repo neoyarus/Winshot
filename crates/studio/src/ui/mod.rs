@@ -689,10 +689,11 @@ impl Studio {
             match &self.player {
                 Some(player) => player.show(project, options),
                 None => {
-                    let repaint = ui.ctx().clone();
+                    let ctx = ui.ctx().clone();
                     let source = self.doc.source.clone();
-                    let player =
-                        Player::new(source, project, options, move || repaint.request_repaint());
+                    // Without a delay, egui draws twice for every picture.
+                    let repaint = move || ctx.request_repaint_after(Duration::from_millis(1));
+                    let player = Player::new(source, project, options, repaint);
                     if let Some(track) = &self.track {
                         player.set_sound(track.clone());
                     }
