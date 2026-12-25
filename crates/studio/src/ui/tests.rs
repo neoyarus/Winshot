@@ -911,7 +911,7 @@ fn studio_localizes_controls_and_preserves_user_content() {
                 let egui::Shape::Text(t) = &s.shape else {
                     return None;
                 };
-                Some((t.galley.text(), Rect::from_min_size(t.pos, t.galley.size())))
+                Some((t.galley.text(), t.galley.rect.translate(t.pos.to_vec2())))
             })
             .collect();
         for key in [
@@ -948,6 +948,60 @@ fn studio_localizes_controls_and_preserves_user_content() {
             }
         }
         assert_eq!(studio.doc.project, saved);
+    }
+}
+
+#[test]
+fn a_message_is_beside_the_buttons() {
+    let fixture = Fixture::new(1);
+    let mut studio = Studio::open_in(fixture.video.0.clone(), &fixture.root).unwrap();
+    for message in ["Copied to clipboard!", &"A long message. ".repeat(20)] {
+        for width in [900., 1209., 1900.] {
+            studio.say(message);
+            let ctx = egui::Context::default();
+            let mut draw = || {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 52.));
+                let input = RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            apply(ui);
+                            studio.show_top_bar(ui, screen, true);
+                        });
+                })
+            };
+            draw();
+            let output = draw();
+            let texts: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        let text = t
+                            .galley
+                            .rows
+                            .iter()
+                            .map(|row| row.text())
+                            .collect::<String>();
+                        Some((text, t.galley.rect.translate(t.pos.to_vec2())))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let find = |start: &str| {
+                let found = texts.iter().find(|(text, _)| text.starts_with(start));
+                found.unwrap_or_else(|| panic!("no {start} in {texts:?}")).1
+            };
+            let (shown, copy) = (find(&message[..5]), find("Copy"));
+            assert!(
+                shown.right() < copy.left() - 20. && shown.left() > 84.,
+                "{width}: {shown:?} {copy:?}"
+            );
+        }
     }
 }
 

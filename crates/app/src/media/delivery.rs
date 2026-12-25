@@ -447,10 +447,10 @@ impl Processing {
                             ["Microphone:", "System audio:"].into_iter().enumerate()
                         {
                             ui.label(egui::RichText::new(tr(label)).size(12.));
-                            ui.add(
-                                egui::Slider::new(&mut self.volumes[index], 0.0..=1.)
-                                    .show_value(false),
-                            );
+                            let mut volume = f64::from(self.volumes[index]);
+                            if crate::style::slider(ui, &mut volume, 0. ..=1., 0.).changed() {
+                                self.volumes[index] = volume as f32;
+                            }
                             ui.end_row();
                         }
                     });

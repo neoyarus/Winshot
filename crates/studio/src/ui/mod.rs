@@ -1252,16 +1252,23 @@ impl Studio {
             } else {
                 ui.ctx().request_repaint_after(left);
                 let color = if status.error { DANGER } else { SECONDARY };
-                right.set_max_width(
-                    (area.width() * 0.3)
-                        .max(120.0)
-                        .min(right.available_width().max(1.)),
+                // Left of the buttons.
+                let mut place = right.available_rect_before_wrap();
+                place.min.x = place
+                    .min
+                    .x
+                    .max(place.max.x - (area.width() * 0.3).max(120.));
+                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                right.scope_builder(
+                    egui::UiBuilder::new().max_rect(place).layout(layout),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&status.text).color(color))
+                                .truncate(),
+                        )
+                        .on_hover_text(&status.text);
+                    },
                 );
-                right
-                    .add(
-                        egui::Label::new(egui::RichText::new(&status.text).color(color)).truncate(),
-                    )
-                    .on_hover_text(&status.text);
             }
         }
 

@@ -169,6 +169,61 @@ pub const UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
 
 /// Upload large desktops as independent blocks without resampling pixels.
 /// A span across multiple 4K monitors often exceeds the GPU texture limit.
+/// The original's slider, as wide as `slider_width`. Changes in steps of `step`, or freely for 0.
+pub fn slider(
+    ui: &mut egui::Ui,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    step: f64,
+) -> egui::Response {
+    let (min, max) = range.into_inner();
+    let size = vec2(ui.spacing().slider_width, 20.);
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let track = rect.shrink2(vec2(6., 8.));
+    let mut next = *value;
+    if let Some(p) = response.interact_pointer_pos()
+        && response.is_pointer_button_down_on()
+    {
+        let along = ((p.x - track.left()) / track.width()).clamp(0., 1.);
+        next = min + f64::from(along) * (max - min);
+    }
+    if response.clicked() {
+        response.request_focus();
+    }
+    if response.has_focus() {
+        let filter = egui::EventFilter {
+            horizontal_arrows: true,
+            ..Default::default()
+        };
+        ui.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
+        let presses = |key| ui.input(|i| i.num_presses(key) as f64);
+        let keys = presses(egui::Key::ArrowRight) - presses(egui::Key::ArrowLeft);
+        next += keys * step.max((max - min) / 50.);
+    }
+    if step > 0. {
+        next = (next / step).round() * step;
+    }
+    let next = next.clamp(min, max);
+    if (next - *value).abs() > 1e-9
+        && (response.is_pointer_button_down_on() || response.has_focus())
+    {
+        *value = next;
+        response.mark_changed();
+    }
+    let along = ((*value - min) / (max - min)).clamp(0., 1.) as f32;
+    let knob = pos2(track.left() + track.width() * along, track.center().y);
+    let visuals = ui.visuals();
+    let (ink, accent) = (visuals.text_color(), visuals.selection.bg_fill);
+    let painter = ui.painter();
+    painter.rect_filled(track, 2, ink.gamma_multiply(0.23));
+    let filled = Rect::from_min_max(track.min, pos2(knob.x, track.bottom()));
+    painter.rect_filled(filled, 2, accent);
+    let edge = Stroke::new(0.5_f32, Color32::from_black_alpha(48));
+    painter.circle(knob, 6., Color32::from_gray(248), edge);
+    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), *value, ""));
+    response
+}
+
 pub struct Tiles(Vec<(Rect, Tile)>);
 enum Tile {
     Egui(TextureHandle),

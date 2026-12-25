@@ -165,14 +165,7 @@ impl Settings {
         let mut size = config::webcam_size(prefs).round();
         row(ui, "Size:", |ui| {
             ui.spacing_mut().slider_width = 220.;
-            if ui
-                .add(
-                    Slider::new(&mut size, 80. ..=480.)
-                        .step_by(1.)
-                        .show_value(false),
-                )
-                .changed()
-            {
+            if crate::style::slider(ui, &mut size, 80. ..=480., 1.).changed() {
                 prefs.set("webcamSizePoints", size);
             }
             ui.add_space(12.);

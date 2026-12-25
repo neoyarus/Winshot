@@ -169,6 +169,7 @@ impl Surface {
         }
         platform::dark_title(hwnd);
         if let Some(r) = spec.placement {
+            platform::appear_at_once(hwnd);
             unsafe {
                 if spec.exclude {
                     SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);

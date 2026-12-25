@@ -267,14 +267,8 @@ impl Settings {
                 .round()
                 .clamp(10., 100.);
             row(ui, "Quality:", |ui| {
-                if ui
-                    .add(
-                        Slider::new(&mut quality, 10. ..=100.)
-                            .step_by(1.)
-                            .show_value(false),
-                    )
-                    .changed()
-                {
+                ui.spacing_mut().slider_width = 160.;
+                if crate::style::slider(ui, &mut quality, 10. ..=100., 1.).changed() {
                     prefs.set("imageQuality", quality / 100.);
                 }
                 ui.label(percent(quality));
@@ -438,10 +432,7 @@ fn thumbnail(ui: &mut Ui, prefs: &mut Prefs) {
     choice(ui, prefs, "  Position:", "thumbnailCorner", &CORNERS);
     let mut scale = prefs.num("thumbnailScale", 1.).clamp(0.5, 2.);
     row(ui, "  Preview size:", |ui| {
-        if ui
-            .add(Slider::new(&mut scale, 0.5..=2.).show_value(false))
-            .changed()
-        {
+        if crate::style::slider(ui, &mut scale, 0.5..=2., 0.).changed() {
             prefs.set("thumbnailScale", scale);
         }
         ui.label(

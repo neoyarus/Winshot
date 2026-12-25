@@ -142,13 +142,10 @@ impl Options {
                             ui.label(tr("Cam size:"));
                             let mut size = super::recording_config(prefs, false)
                                 .webcam
-                                .map_or(120, |w| w.size);
+                                .map_or(120., |w| f64::from(w.size));
                             ui.spacing_mut().slider_width = 148.;
-                            if ui
-                                .add(egui::Slider::new(&mut size, 80..=480).show_value(false))
-                                .changed()
-                            {
-                                prefs.set("webcamSizePoints", size);
+                            if crate::style::slider(ui, &mut size, 80. ..=480., 1.).changed() {
+                                prefs.set("webcamSizePoints", size as u32);
                             }
                             ui.end_row();
                             ui.label(tr("Cam shape:"));

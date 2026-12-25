@@ -380,6 +380,22 @@ pub fn dark_title(hwnd: HWND) {
     }
 }
 
+/// Windows would zoom and fade a window that opens or closes, and a capture is a picture of the whole screen.
+pub fn appear_at_once(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+    };
+    let disabled = 1i32;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            (&raw const disabled).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
 pub fn desktop_sync() {
     unsafe {
         windows_sys::Win32::Graphics::Dwm::DwmFlush();

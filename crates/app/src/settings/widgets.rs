@@ -424,15 +424,23 @@ pub fn color_well(
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.strong(tr(name));
-            for (channel, label) in [
+            let mut channels = vec![
                 (&mut color.r, "Red"),
                 (&mut color.g, "Green"),
                 (&mut color.b, "Blue"),
-            ] {
-                ui.add(Slider::new(channel, 0..=255).text(tr(label)));
-            }
+            ];
             if !opaque {
-                ui.add(Slider::new(&mut color.a, 0..=255).text(tr("Opacity")));
+                channels.push((&mut color.a, "Opacity"));
+            }
+            for (channel, label) in channels {
+                ui.horizontal(|ui| {
+                    let mut value = f64::from(*channel);
+                    if crate::style::slider(ui, &mut value, 0. ..=255., 1.).changed() {
+                        *channel = value as u8;
+                    }
+                    ui.add(DragValue::new(channel));
+                    ui.label(tr(label));
+                });
             }
             ui.horizontal(|ui| {
                 ui.label(tr("Hex"));
