@@ -191,7 +191,7 @@ float2 cubic(float2 x) {
 
 // A plane's value around `at`. Shrinking by `ratio` averages that many more pixels, as swscale does,
 // which keeps small text readable.
-float resample(Texture2D<float4> plane, float2 at, float2 ratio) {
+float resample(Texture2D<float4> plane, float2 at, float2 ratio, bool second = false) {
     float2 size;
     plane.GetDimensions(size.x, size.y);
     float2 reach = max(ratio, 1);
@@ -203,7 +203,9 @@ float resample(Texture2D<float4> plane, float2 at, float2 ratio) {
             float2 columns = cubic((float2(0.5, 1.5) + x - at.x) / reach.x);
             // The order in which a gather returns its four pixels.
             float4 weight = columns.xyyx * rows.yyxx;
-            float4 pixels = plane.GatherRed(linear_clamp, (float2(x, y) + 1) / size);
+            float2 uv = (float2(x, y) + 1) / size;
+            float4 pixels = second ? plane.GatherGreen(linear_clamp, uv)
+                                   : plane.GatherRed(linear_clamp, uv);
             sum += float2(dot(pixels, weight), dot(weight, 1));
         }
     }
@@ -215,6 +217,13 @@ float4 convert(float4 pixel : SV_Position) : SV_Target {
     float2 at = pixel.xy * ratio;
     float y = (resample(planes[0], at, ratio) * 255 - 16) / 219;
     float u = resample(planes[1], at / 2, ratio / 2) - 128.0 / 255;
-    float v = resample(planes[2], at / 2, ratio / 2) - 128.0 / 255;
+    // The graphics card's decoder puts both colors into one texture.
+    float v;
+    [branch] if (args[0].z != 0) {
+        v = resample(planes[1], at / 2, ratio / 2, true);
+    } else {
+        v = resample(planes[2], at / 2, ratio / 2);
+    }
+    v -= 128.0 / 255;
     return float4(y + args[1].x * v, y - args[1].y * u - args[1].z * v, y + args[1].w * u, 1);
 }

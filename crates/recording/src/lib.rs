@@ -15,7 +15,7 @@ mod gpu;
 mod input;
 mod live_effects;
 mod media;
-mod mf;
+pub mod mf;
 mod pcm;
 mod pixels;
 mod policy;

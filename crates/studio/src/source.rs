@@ -1,6 +1,8 @@
 //! Everything read from disk about the recording being edited, shared between threads.
 
 #[cfg(windows)]
+use crate::card::Video;
+#[cfg(windows)]
 use crate::gpu::{Content, Gpu};
 use crate::media::{Frames, Media};
 use crate::model::{BackgroundKind, Project};
@@ -51,6 +53,9 @@ pub struct Renderer {
     camera: Option<(PathBuf, Option<Frames>)>,
     options: Options,
     quality: Quality,
+    /// Decodes instead of `frames` where it can.
+    #[cfg(windows)]
+    video: Option<Video>,
     #[cfg(windows)]
     gpu: Option<Gpu>,
     #[cfg(windows)]
@@ -135,6 +140,8 @@ impl Renderer {
             options,
             quality,
             #[cfg(windows)]
+            video: None,
+            #[cfg(windows)]
             gpu: None,
             #[cfg(windows)]
             tried_gpu: !gpu,
@@ -175,6 +182,10 @@ impl Renderer {
 
     /// Gets ready to jump to a moment of the recording.
     pub fn prepare(&mut self, time: f64) {
+        #[cfg(windows)]
+        if let Some(video) = &mut self.video {
+            return video.prepare(time);
+        }
         self.frames.prepare(time);
     }
 
@@ -191,10 +202,14 @@ impl Renderer {
         let time = time.clamp(0.0, (self.source.media.duration - 1e-4).max(0.0));
         #[cfg(windows)]
         self.start_gpu(time);
-        let content = self.frames.at(time)?;
-        let yuv = self.frames.yuv;
         let webcam = self.webcam(time);
         let webcam = webcam.as_deref();
+        #[cfg(windows)]
+        if let Some(rgb) = self.render_decoded(webcam, time) {
+            return Ok(rgb);
+        }
+        let content = self.frames.at(time)?;
+        let yuv = self.frames.yuv;
         #[cfg(windows)]
         if let Some(gpu) = &mut self.gpu {
             let content = match yuv {
@@ -213,6 +228,21 @@ impl Renderer {
         Ok(image.to_rgb())
     }
 
+    /// Draws a frame that the graphics card decodes. If that fails, FFmpeg takes over.
+    #[cfg(windows)]
+    fn render_decoded(&mut self, webcam: Option<&Image>, time: f64) -> Option<Vec<u8>> {
+        let (gpu, video) = (self.gpu.as_mut()?, self.video.as_mut()?);
+        let matrix = self.source.media.yuv?;
+        let drawn = video.at(time).and_then(|planes| {
+            let content = Content::Decoded(&planes, matrix, self.size.into());
+            gpu.render(&self.scene, &mut self.cache, content, webcam, time)
+        });
+        if drawn.is_err() {
+            self.video = None;
+        }
+        drawn.ok()
+    }
+
     /// Starts Direct3D while FFmpeg already works on the first frame.
     #[cfg(windows)]
     fn start_gpu(&mut self, time: f64) {
@@ -220,10 +250,19 @@ impl Renderer {
         if std::mem::replace(&mut self.tried_gpu, true) {
             return;
         }
-        self.frames.prepare(time);
+        let media = &self.source.media;
+        let decodes = self.quality == Quality::Preview && media.first_frame.is_some();
+        if !decodes || self.frames.yuv.is_none() {
+            self.frames.prepare(time);
+        }
         self.gpu = Gpu::new(D3D_DRIVER_TYPE_HARDWARE).ok();
-        if !self.gpu.as_ref().is_some_and(Gpu::is_card) {
-            self.decode_to_rgba();
+        match &self.gpu {
+            Some(gpu) if gpu.is_card() => {
+                if decodes && self.frames.yuv.is_some() {
+                    self.video = Video::open(&gpu.device, media).ok();
+                }
+            }
+            _ => self.decode_to_rgba(),
         }
     }
 
@@ -330,5 +369,156 @@ fn a_frame_the_graphics_card_loses_is_drawn_on_the_cpu() {
         }
         // The decoder goes on in RGBA from the next frame.
         assert_eq!(testing::number(&renderer.picture(0.7)), 21);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod decoding {
+    use super::*;
+    use crate::media::{Process, Temp, ffmpeg, file_arg, testing};
+    use crate::model::Look;
+
+    /// Encodes the video that spells its frame numbers again, large enough for a card's decoder.
+    fn encode(filter: &str, options: &str) -> Temp {
+        let input = testing::video(4);
+        let file = Temp::new("decoding.mp4").unwrap();
+        let mut command = ffmpeg();
+        command
+            .arg("-i")
+            .arg(file_arg(&input.0))
+            .args(["-vf", filter, "-c:v", "libx264", "-preset", "veryfast"])
+            .args(options.split(' '))
+            .arg(file_arg(&file.0));
+        let process = Process::spawn(command).unwrap();
+        process.finish(&testing::NEVER).unwrap();
+        file
+    }
+
+    /// Draws a file as the preview does, on the card or with FFmpeg.
+    fn preview(media: &Media, card: bool) -> Renderer {
+        let source = Arc::new(Source {
+            media: media.clone(),
+            telemetry: Telemetry::default(),
+            directory: PathBuf::new(),
+        });
+        let project = Arc::new(Project::new(media.duration, Look::default()));
+        let options = Options::export(480.0 / media.width);
+        let mut renderer = Renderer::new(source, project, options, Quality::Preview);
+        renderer.picture(0.0);
+        if !card {
+            renderer.video = None;
+        }
+        renderer
+    }
+
+    #[test]
+    fn the_card_and_ffmpeg_show_the_same_frames() {
+        let large = "scale=640:360:flags=neighbor";
+        let still = format!("select='lt(t,1)+not(mod(n,29))',{large}");
+        let uneven = format!("setpts='(N+0.4*mod(N,3))/30/TB',{large}");
+        let cases = [
+            // The edit list of files with B-frames hides that they start late.
+            ("B-frames", large, "-bf 3 -g 50 -c:a copy"),
+            ("one key frame", large, "-bf 2 -g 500 -an"),
+            ("still screen", &still, "-fps_mode vfr -bf 0 -g 30 -an"),
+            (
+                "uneven",
+                &uneven,
+                "-fps_mode passthrough -enc_time_base 1:90000 -an",
+            ),
+            // As Winshot records.
+            (
+                "fragments",
+                large,
+                "-bf 0 -g 30 -c:a copy -movflags +frag_keyframe+empty_moov",
+            ),
+            (
+                "1088 rows",
+                "scale=1920:1080:flags=neighbor",
+                "-colorspace bt709 -color_range tv -g 30 -an",
+            ),
+            ("BT.601", large, "-colorspace smpte170m -g 30 -an"),
+        ];
+        std::thread::scope(|scope| {
+            for (name, filter, options) in cases {
+                scope.spawn(move || {
+                    let file = encode(filter, options);
+                    let media = Media::open(&file.0).unwrap();
+                    let mut card = preview(&media, true);
+                    if card.video.is_none() {
+                        eprintln!("Skipping {name}: no card decodes it");
+                        return;
+                    }
+                    let at = |i: i64| (i as f64 + 0.1) / media.rate.fps();
+                    let count = (media.duration * media.rate.fps()).round() as i64;
+                    let mut reference = preview(&media, false);
+                    let expected: Vec<_> = (0..count).map(|i| reference.picture(at(i))).collect();
+                    let forward = 0..count;
+                    let back = (count - 40..count).rev();
+                    let jumps = [7, 8, 9, 60, 59, 31, 34, 37, 95, 2, 1, 0, 45, 200].into_iter();
+                    for i in forward.chain(back).chain(jumps) {
+                        let picture = card.picture(at(i));
+                        let expected = &expected[i.min(count - 1) as usize];
+                        let numbers = (testing::number(&picture), testing::number(expected));
+                        assert_eq!(numbers.0, numbers.1, "{name}, frame {i}");
+                        let off = picture.px.iter().zip(&expected.px);
+                        let off = off.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                        assert!(off <= 1, "{name}, frame {i}: colors are {off} levels off");
+                    }
+                    assert!(card.video.is_some(), "{name}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_cut_is_ready_and_a_broken_decoder_hands_over_to_ffmpeg() {
+        let file = encode("scale=640:360:flags=neighbor", "-bf 2 -g 60 -an");
+        let media = Media::prepare(&file.0, |_| true).unwrap();
+        let copy = media.input_path().to_owned();
+        let mut preview = preview(&media, true);
+        drop(media);
+        if preview.video.is_none() {
+            eprintln!("Skipping: no card decodes it");
+            return;
+        }
+        let number = |preview: &mut Renderer, i: i64| {
+            testing::number(&preview.picture((i as f64 + 0.1) / 30.0))
+        };
+        assert_eq!(number(&mut preview, 12), 12);
+        preview.prepare(3.0);
+        for i in [13, 14, 91, 92, 95, 13] {
+            assert_eq!(number(&mut preview, i), i);
+        }
+        preview.video.as_mut().unwrap().break_decoder();
+        assert_eq!(number(&mut preview, 70), 70);
+        assert!(preview.video.is_none() && preview.gpu.is_some());
+        assert_eq!(number(&mut preview, 71), 71);
+        // Nothing keeps the private copy open.
+        assert!(copy.exists());
+        drop(preview);
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn turned_and_trimmed_files_are_left_to_ffmpeg() {
+        let whole = encode("scale=640:360:flags=neighbor", "-bf 2 -g 60 -an");
+        for (before, after) in [("-display_rotation 180", ""), ("-ss 1.3", ""), ("", "-t 2")] {
+            let file = Temp::new("changed.mp4").unwrap();
+            let mut command = ffmpeg();
+            command
+                .args(before.split_whitespace())
+                .arg("-i")
+                .arg(file_arg(&whole.0))
+                .args(after.split_whitespace())
+                .args(["-c", "copy"])
+                .arg(file_arg(&file.0));
+            let process = Process::spawn(command).unwrap();
+            process.finish(&testing::NEVER).unwrap();
+            let media = Media::open(&file.0).unwrap();
+            let left = media.first_frame.is_none();
+            // Cutting the end off leaves nothing hidden.
+            assert_eq!(left, after.is_empty(), "{before}{after}");
+        }
     }
 }

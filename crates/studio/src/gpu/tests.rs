@@ -255,7 +255,8 @@ fn hardware_and_warp_match_the_cpu_scene() {
 }
 
 fn converted(gpu: &mut Gpu, planes: &Image, matrix: Matrix, size: [usize; 2]) -> Image {
-    let video = gpu.convert(planes, matrix, size).unwrap();
+    let planes = gpu.upload_planes(planes).unwrap();
+    let video = gpu.convert(&planes, matrix, size).unwrap();
     Image {
         w: size[0],
         h: size[1],

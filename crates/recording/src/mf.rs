@@ -9,7 +9,7 @@ use windows::Win32::{
 use windows::core::{GUID, HSTRING, Interface, PWSTR};
 
 /// Keeps COM ready on this thread.
-pub struct Com {
+pub(crate) struct Com {
     owned: bool,
     // COM must be released on the thread that initialized it.
     _thread: PhantomData<*const ()>,
