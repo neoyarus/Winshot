@@ -6,6 +6,7 @@ use anyhow::{Context as _, Result, ensure};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::thread::JoinHandle;
+use std::time::Duration;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -26,6 +27,7 @@ pub(crate) struct Video {
     stream: Stream,
     /// A second decoder that goes to the start of the next piece, and the frame there.
     standby: Option<(i64, JoinHandle<Result<Stream>>)>,
+    closing: Option<JoinHandle<()>>,
     _windows: MediaFoundation,
 }
 
@@ -33,11 +35,12 @@ impl Video {
     /// Fails if Windows cannot decode this file on the card.
     pub(crate) fn open(device: &ID3D11Device, media: &Media) -> Result<Self> {
         let windows = MediaFoundation::new()?;
-        let mut stream = Stream::open(device, media)?;
+        let mut stream = Stream::open(Card(device.clone()), media.clone())?;
         stream.start()?;
         Ok(Self {
             stream,
             standby: None,
+            closing: None,
             _windows: windows,
         })
     }
@@ -48,14 +51,19 @@ impl Video {
         if self.standby.as_ref().is_some_and(|(at, _)| *at == index) {
             return;
         }
-        if let Ok(mut stream) = Stream::open(&self.stream.device, &self.stream.media) {
-            let work = move || {
-                stream.start()?;
-                stream.at(index)?;
-                Ok(stream)
-            };
-            self.standby = Some((index, std::thread::spawn(work)));
-        }
+        let (card, media) = (self.stream.card.clone(), self.stream.media.clone());
+        let unused = self.standby.take();
+        let work = move || {
+            drop(unused.map(|(_, standby)| standby.join()));
+            let mut stream = Stream::open(card, media)?;
+            // Leaves the card time to decode what is playing meanwhile.
+            stream.pause = Duration::from_millis(4);
+            stream.start()?;
+            stream.at(index)?;
+            stream.pause = Duration::ZERO;
+            Ok(stream)
+        };
+        self.standby = Some((index, std::thread::spawn(work)));
     }
 
     /// The frame shown at `time`. Past the end, the last frame stays.
@@ -65,16 +73,33 @@ impl Video {
         if let Some((_, standby)) = self.standby.take_if(ready)
             && let Ok(Ok(stream)) = standby.join()
         {
-            self.stream = stream;
+            let old = std::mem::replace(&mut self.stream, stream);
+            // Closing a decoder can take longer than a frame is shown.
+            self.closing = Some(std::thread::spawn(move || drop(old)));
         }
         self.stream.at(index)
     }
 }
 
+impl Drop for Video {
+    /// Media Foundation must not shut down while a thread uses it.
+    fn drop(&mut self) {
+        drop(self.standby.take().map(|(_, standby)| standby.join()));
+        drop(self.closing.take().map(JoinHandle::join));
+    }
+}
+
+/// The device that decodes and draws.
+#[derive(Clone)]
+struct Card(ID3D11Device);
+
+// SAFETY: Devices can be used from any thread.
+unsafe impl Send for Card {}
+
 /// A decoder, and the last frames it read.
 struct Stream {
     reader: IMFSourceReader,
-    device: ID3D11Device,
+    card: Card,
     context: ID3D11DeviceContext,
     /// The frame that comes after the recent ones.
     next: Option<(i64, IMFSample)>,
@@ -85,28 +110,29 @@ struct Stream {
     corner: [u32; 2],
     /// How much later Windows shows frames than FFmpeg, in seconds. It ignores edit lists.
     late: f64,
+    /// The time to wait after each frame.
+    pause: Duration,
     // The reader closes the file before the last lease on it is dropped.
     media: Media,
 }
 
-// SAFETY: Direct3D devices and source readers can be used from any thread. So can this context,
-// which is protected.
+// SAFETY: Source readers can be used from any thread. So can this context, which is protected.
 unsafe impl Send for Stream {}
 
 impl Stream {
-    fn open(device: &ID3D11Device, media: &Media) -> Result<Self> {
+    fn open(card: Card, media: Media) -> Result<Self> {
         let attributes = mf::attributes(2)?;
         // SAFETY: Every pointer lives through its call.
         let (reader, context) = unsafe {
             // The decoder uses the context from threads of its own.
-            let context = device.GetImmediateContext()?;
+            let context = card.0.GetImmediateContext()?;
             let _ = context
                 .cast::<ID3D11Multithread>()?
                 .SetMultithreadProtected(true);
             let (mut token, mut manager) = (0, None);
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager = manager.context("Windows returned no device manager")?;
-            manager.ResetDevice(device, token)?;
+            manager.ResetDevice(&card.0, token)?;
             attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
             attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             let reader = MFCreateSourceReaderFromURL(&mf::path(media.input_path()), &attributes)?;
@@ -121,14 +147,15 @@ impl Stream {
         let bytes = media.width as usize * media.height as usize * 3 / 2;
         Ok(Self {
             reader,
-            device: device.clone(),
+            card,
             context,
             next: None,
             recent: VecDeque::new(),
             capacity: (BUDGET / bytes).clamp(1, 32),
             corner: [0; 2],
             late: 0.0,
-            media: media.clone(),
+            pause: Duration::ZERO,
+            media,
         })
     }
 
@@ -252,6 +279,7 @@ impl Stream {
             if end > index - self.capacity as i64 {
                 self.keep(start..end, &sample)?;
             }
+            std::thread::sleep(self.pause);
         }
         Ok(())
     }
@@ -260,7 +288,7 @@ impl Stream {
     fn keep(&mut self, shown: Range<i64>, sample: &IMFSample) -> Result<()> {
         let [w, h] = [self.media.width as usize, self.media.height as usize];
         let planes = if self.recent.len() < self.capacity {
-            Texture::planes(&self.device, [w, h])?
+            Texture::planes(&self.card.0, [w, h])?
         } else {
             self.recent.pop_front().unwrap().1
         };

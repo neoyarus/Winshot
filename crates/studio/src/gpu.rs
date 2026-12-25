@@ -3,6 +3,7 @@
 use crate::card::Planes;
 use crate::media::Matrix;
 use crate::model::{CensorStyle, CursorAppearance, Rect};
+use crate::player::{OpenTexture, Shown};
 use crate::raster::{Image, Pixel, blur_factor, bounds, box_radii, grown, round_box};
 use crate::render::{Cache, Mask, Overlay, Picture, Scene};
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -14,7 +15,7 @@ use windows::Win32::{
     Graphics::{
         Direct3D::{Fxc::D3DCompile, *},
         Direct3D11::*,
-        Dxgi::{Common::*, IDXGIDevice},
+        Dxgi::{Common::*, IDXGIDevice, IDXGIResource},
     },
 };
 use windows::core::{Interface, PCSTR, s};
@@ -63,6 +64,7 @@ enum Use {
     Upload,
     Readback,
     Decoded,
+    Share,
 }
 
 #[derive(Clone)]
@@ -83,7 +85,9 @@ impl Texture {
     ) -> Result<Self> {
         let sampled = D3D11_BIND_SHADER_RESOURCE.0;
         let (usage, bind, access) = match purpose {
-            Use::Draw => (D3D11_USAGE_DEFAULT, sampled | D3D11_BIND_RENDER_TARGET.0, 0),
+            Use::Draw | Use::Share => {
+                (D3D11_USAGE_DEFAULT, sampled | D3D11_BIND_RENDER_TARGET.0, 0)
+            }
             Use::Upload => (D3D11_USAGE_DYNAMIC, sampled, D3D11_CPU_ACCESS_WRITE.0),
             Use::Readback => (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0),
             Use::Decoded => (D3D11_USAGE_DEFAULT, sampled, 0),
@@ -101,18 +105,22 @@ impl Texture {
             Usage: usage,
             BindFlags: bind as u32,
             CPUAccessFlags: access as u32,
-            ..Default::default()
+            MiscFlags: if purpose == Use::Share {
+                D3D11_RESOURCE_MISC_SHARED.0 as u32
+            } else {
+                0
+            },
         };
         // SAFETY: The descriptor lives through the call, and the views are of this new texture.
         unsafe {
             let raw = create(|out| device.CreateTexture2D(&desc, None, out))?;
             let (mut view, mut target) = (None, None);
-            if matches!(purpose, Use::Draw | Use::Upload) {
+            if matches!(purpose, Use::Draw | Use::Upload | Use::Share) {
                 view = Some(create(|out| {
                     device.CreateShaderResourceView(&raw, None, out)
                 })?);
             }
-            if purpose == Use::Draw {
+            if matches!(purpose, Use::Draw | Use::Share) {
                 target = Some(create(|out| {
                     device.CreateRenderTargetView(&raw, None, out)
                 })?);
@@ -246,6 +254,8 @@ pub(crate) struct Gpu {
     /// Pictures that stay the same from frame to frame, by address. The weak reference keeps an
     /// address from being used again.
     sprites: HashMap<*const Image, (Weak<Image>, Texture)>,
+    /// Pictures the window can draw, the one shown longest ago first.
+    shown: Vec<(Texture, Arc<Shown>)>,
 }
 
 impl Gpu {
@@ -310,6 +320,7 @@ impl Gpu {
                 over,
                 textures: HashMap::new(),
                 sprites: HashMap::new(),
+                shown: vec![],
             })
         }
     }
@@ -628,6 +639,76 @@ impl Gpu {
         webcam: Option<&Image>,
         time: f64,
     ) -> Result<Vec<u8>> {
+        let [w, h] = [scene.layout.width as usize, scene.layout.height as usize];
+        let output = self.texture(Slot::Output, [w, h])?;
+        self.draw(scene, cache, content, webcam, time, &output)?;
+        let packed = self.texture(Slot::Packed, [(w * 3).div_ceil(4), h])?;
+        let args = Args::default();
+        self.pass(&packed, packed.area(), Shader::PackRgb, &args, &[&output]);
+        self.read(&packed, w * 3)
+    }
+
+    /// Room for a picture that the window can draw, but does not at the moment.
+    pub(crate) fn share(
+        &mut self,
+        scene: &Scene,
+        open: &OpenTexture,
+    ) -> Result<(Texture, Arc<Shown>)> {
+        let size = [scene.layout.width as usize, scene.layout.height as usize];
+        self.shown.retain(|(texture, _)| texture.size == size);
+        let free = |(_, shown): &(_, Arc<Shown>)| Arc::strong_count(shown) == 1;
+        // The window can still be drawing the one it has just let go of, so there is a third.
+        if self.shown.len() > 2
+            && let Some(i) = self.shown.iter().position(free)
+        {
+            return Ok(self.shown.remove(i));
+        }
+        let texture = Texture::new(&self.device, size, RGBA, Use::Share)?;
+        // SAFETY: The texture is alive, and was made to be shared.
+        let handle = unsafe { texture.raw.cast::<IDXGIResource>()?.GetSharedHandle()? };
+        let shown = open(handle.0 as isize).context("The window cannot draw this texture")?;
+        Ok((texture, Arc::new(shown)))
+    }
+
+    /// Draws the finished picture where the window can use it.
+    pub(crate) fn show(
+        &mut self,
+        scene: &Scene,
+        cache: &mut Cache,
+        content: Content<'_>,
+        webcam: Option<&Image>,
+        time: f64,
+        (texture, shown): (Texture, Arc<Shown>),
+    ) -> Result<Arc<Shown>> {
+        self.draw(scene, cache, content, webcam, time, &texture)?;
+        // The window's device does not wait for this one. Reading a pixel does.
+        let pixel = self.texture(Slot::Packed, [1, 1])?;
+        let area = D3D11_BOX {
+            right: 1,
+            bottom: 1,
+            back: 1,
+            ..Default::default()
+        };
+        // SAFETY: Both are unbound RGBA textures with at least this pixel.
+        unsafe {
+            let from = Some(&raw const area);
+            self.context
+                .CopySubresourceRegion(&pixel.raw, 0, 0, 0, 0, &texture.raw, 0, from)
+        };
+        self.read(&pixel, 4)?;
+        self.shown.push((texture, shown.clone()));
+        Ok(shown)
+    }
+
+    fn draw(
+        &mut self,
+        scene: &Scene,
+        cache: &mut Cache,
+        content: Content<'_>,
+        webcam: Option<&Image>,
+        time: f64,
+        output: &Texture,
+    ) -> Result<()> {
         let video = match content {
             Content::Rgba(image) => {
                 let size = [image.w, image.h];
@@ -646,16 +727,11 @@ impl Gpu {
         for mask in scene.masks(video.size[0], video.size[1], time) {
             self.censor(&video, mask)?;
         }
-        let [w, h] = [scene.layout.width as usize, scene.layout.height as usize];
-        let output = self.texture(Slot::Output, [w, h])?;
-        self.compose(scene, cache, &video, &output, time)?;
+        self.compose(scene, cache, &video, output, time)?;
         for overlay in scene.overlays(cache, webcam, time) {
-            self.overlay(&output, overlay)?;
+            self.overlay(output, overlay)?;
         }
-        let packed = self.texture(Slot::Packed, [(w * 3).div_ceil(4), h])?;
-        let args = Args::default();
-        self.pass(&packed, packed.area(), Shader::PackRgb, &args, &[&output]);
-        self.read(&packed, w * 3)
+        Ok(())
     }
 
     /// The first `stride` bytes of each row.

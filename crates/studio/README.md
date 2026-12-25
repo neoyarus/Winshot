@@ -19,6 +19,8 @@ studio.is_dirty();   // edited since it was opened or last exported
   project-save and cancellation checks as a native close, and forward Menu to the Windows system menu.
 - `configure` reads Studio defaults and the recording destination from the app. Merge the changed keys
   from `take_preferences` back into the user's current settings. Use `set_command_keys` for editor undo and redo.
+- `draw_textures` lets the preview stay on the graphics card when the window is drawn with Direct3D 11.
+  Without it, or when it fails, pictures arrive as ordinary egui textures.
 - `take_export` reports finished saves. `take_action` delivers clipboard and upload files individually.
   Hold the `StudioFile` until the upload finishes, or call `keep_for_clipboard` after a successful copy.
 - Dropping a `Studio` cancels an export, ends its child processes and saves the project. Its threads can hold the

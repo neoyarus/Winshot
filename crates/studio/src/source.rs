@@ -6,11 +6,12 @@ use crate::card::Video;
 use crate::gpu::{Content, Gpu};
 use crate::media::{Frames, Media};
 use crate::model::{BackgroundKind, Project};
+use crate::player::{OpenTexture, Shown};
 use crate::raster::Image;
 use crate::render::{Cache, Options, Scene};
 use crate::scene::even;
 use crate::telemetry::{Telemetry, session_directory, valid_file_name};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,6 +42,12 @@ impl Source {
     }
 }
 
+/// A finished picture: packed RGB, or a texture for the window.
+pub enum Picture {
+    Rgb(Vec<u8>),
+    Shown(Arc<Shown>),
+}
+
 /// Decodes and draws a project's frames. Preview and export each own one.
 pub struct Renderer {
     source: Arc<Source>,
@@ -53,6 +60,8 @@ pub struct Renderer {
     camera: Option<(PathBuf, Option<Frames>)>,
     options: Options,
     quality: Quality,
+    /// Where pictures are shown without leaving the graphics card.
+    pub window: Option<OpenTexture>,
     /// Decodes instead of `frames` where it can.
     #[cfg(windows)]
     video: Option<Video>,
@@ -139,6 +148,7 @@ impl Renderer {
             camera: None,
             options,
             quality,
+            window: None,
             #[cfg(windows)]
             video: None,
             #[cfg(windows)]
@@ -198,6 +208,13 @@ impl Renderer {
 
     /// Draws the finished picture for a moment of the recording, as packed RGB.
     pub fn render(&mut self, time: f64) -> Result<Vec<u8>> {
+        match self.draw(time)? {
+            Picture::Rgb(rgb) => Ok(rgb),
+            Picture::Shown(_) => unreachable!("only the player has a window"),
+        }
+    }
+
+    pub fn draw(&mut self, time: f64) -> Result<Picture> {
         // The end of the recording is after its last frame.
         let time = time.clamp(0.0, (self.source.media.duration - 1e-4).max(0.0));
         #[cfg(windows)]
@@ -205,19 +222,19 @@ impl Renderer {
         let webcam = self.webcam(time);
         let webcam = webcam.as_deref();
         #[cfg(windows)]
-        if let Some(rgb) = self.render_decoded(webcam, time) {
-            return Ok(rgb);
+        if let Some(picture) = self.draw_decoded(webcam, time) {
+            return Ok(picture);
         }
         let content = self.frames.at(time)?;
         let yuv = self.frames.yuv;
         #[cfg(windows)]
-        if let Some(gpu) = &mut self.gpu {
+        if self.gpu.is_some() {
             let content = match yuv {
                 Some(matrix) => Content::Yuv(&content, matrix, self.size.into()),
                 None => Content::Rgba(&content),
             };
-            if let Ok(rgb) = gpu.render(&self.scene, &mut self.cache, content, webcam, time) {
-                return Ok(rgb);
+            if let Ok(picture) = self.draw_on_card(content, webcam, time) {
+                return Ok(picture);
             }
             self.gpu = None;
             self.decode_to_rgba();
@@ -225,17 +242,39 @@ impl Renderer {
         let converted = yuv.map(|matrix| Image::from_yuv(&content, matrix));
         let content = converted.as_ref().unwrap_or(&content);
         let image = self.scene.render(&mut self.cache, content, webcam, time);
-        Ok(image.to_rgb())
+        Ok(Picture::Rgb(image.to_rgb()))
+    }
+
+    #[cfg(windows)]
+    fn draw_on_card(
+        &mut self,
+        content: Content<'_>,
+        webcam: Option<&Image>,
+        time: f64,
+    ) -> Result<Picture> {
+        let gpu = self.gpu.as_mut().context("No graphics card")?;
+        if let Some(open) = &self.window {
+            match gpu.share(&self.scene, open) {
+                Ok(room) => {
+                    let (scene, cache) = (&self.scene, &mut self.cache);
+                    let shown = gpu.show(scene, cache, content, webcam, time, room)?;
+                    return Ok(Picture::Shown(shown));
+                }
+                // It is drawn by the processor or by another card.
+                Err(_) => self.window = None,
+            }
+        }
+        let rgb = gpu.render(&self.scene, &mut self.cache, content, webcam, time)?;
+        Ok(Picture::Rgb(rgb))
     }
 
     /// Draws a frame that the graphics card decodes. If that fails, FFmpeg takes over.
     #[cfg(windows)]
-    fn render_decoded(&mut self, webcam: Option<&Image>, time: f64) -> Option<Vec<u8>> {
-        let (gpu, video) = (self.gpu.as_mut()?, self.video.as_mut()?);
+    fn draw_decoded(&mut self, webcam: Option<&Image>, time: f64) -> Option<Picture> {
         let matrix = self.source.media.yuv?;
-        let drawn = video.at(time).and_then(|planes| {
+        let drawn = self.video.as_mut()?.at(time).and_then(|planes| {
             let content = Content::Decoded(&planes, matrix, self.size.into());
-            gpu.render(&self.scene, &mut self.cache, content, webcam, time)
+            self.draw_on_card(content, webcam, time)
         });
         if drawn.is_err() {
             self.video = None;
@@ -476,16 +515,24 @@ mod decoding {
         let file = encode("scale=640:360:flags=neighbor", "-bf 2 -g 60 -an");
         let media = Media::prepare(&file.0, |_| true).unwrap();
         let copy = media.input_path().to_owned();
+        let mut closed = preview(&media, true);
         let mut preview = preview(&media, true);
         drop(media);
         if preview.video.is_none() {
             eprintln!("Skipping: no card decodes it");
             return;
         }
+        // On the way to two cuts.
+        closed.prepare(3.0);
+        closed.prepare(2.0);
+        drop(closed);
         let number = |preview: &mut Renderer, i: i64| {
             testing::number(&preview.picture((i as f64 + 0.1) / 30.0))
         };
+        // Pixels are handed to a window that cannot draw textures.
+        preview.window = Some(Box::new(|_| None));
         assert_eq!(number(&mut preview, 12), 12);
+        assert!(preview.window.is_none());
         preview.prepare(3.0);
         for i in [13, 14, 91, 92, 95, 13] {
             assert_eq!(number(&mut preview, i), i);

@@ -3,12 +3,17 @@
 use crate::audio::{Mixer, Speaker, Track};
 use crate::model::Project;
 use crate::render::Options;
-use crate::source::{Quality, Renderer, Source};
+use crate::source::{Picture, Quality, Renderer, Source};
 use crate::timing::TimeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// A texture that egui draws under this id for as long as the box is kept.
+pub type Shown = (egui::TextureId, Box<dyn Send + Sync>);
+/// Opens a shared Direct3D texture, given by its handle, in the device that draws the window.
+pub type OpenTexture = Box<dyn Fn(isize) -> Option<Shown> + Send>;
 
 enum Command {
     Show(Arc<Project>, Options),
@@ -23,6 +28,8 @@ enum Command {
 #[derive(Default)]
 struct Shared {
     picture: Mutex<Option<egui::ColorImage>>,
+    /// Takes the place of `picture` when the window can draw Studio's textures.
+    shown: Mutex<Option<Arc<Shown>>>,
     error: Mutex<Option<String>>,
     /// The moment of the recording being played, as the bits of an `f64`.
     time: AtomicU64,
@@ -45,6 +52,7 @@ impl Player {
         source: Arc<Source>,
         project: Arc<Project>,
         options: Options,
+        window: Option<OpenTexture>,
         repaint: impl Fn() + Send + 'static,
     ) -> Self {
         let (commands, receiver) = channel();
@@ -57,7 +65,8 @@ impl Player {
             .spawn(move || {
                 let errors = state.clone();
                 let work = std::panic::AssertUnwindSafe(|| {
-                    let renderer = Renderer::new(source, project, options, Quality::Preview);
+                    let mut renderer = Renderer::new(source, project, options, Quality::Preview);
+                    renderer.window = window;
                     Worker::new(renderer, state, repaint).run(receiver);
                 });
                 if std::panic::catch_unwind(work).is_err() {
@@ -128,6 +137,10 @@ impl Player {
 
     pub fn take_picture(&self) -> Option<egui::ColorImage> {
         self.shared.picture.lock().unwrap().take()
+    }
+
+    pub fn take_shown(&self) -> Option<Arc<Shown>> {
+        self.shared.shown.lock().unwrap().take()
     }
 
     #[cfg(test)]
@@ -336,8 +349,9 @@ impl<R: Fn()> Worker<R> {
     }
 
     fn draw(&mut self) {
-        match self.renderer.render(self.time) {
-            Ok(rgb) => {
+        match self.renderer.draw(self.time) {
+            Ok(Picture::Shown(shown)) => *self.shared.shown.lock().unwrap() = Some(shown),
+            Ok(Picture::Rgb(rgb)) => {
                 let layout = &self.renderer.scene.layout;
                 let size = [layout.width as usize, layout.height as usize];
                 let picture = egui::ColorImage::from_rgb(size, &rgb);
@@ -401,7 +415,7 @@ mod tests {
             telemetry: Telemetry::default(),
             directory: "".into(),
         });
-        let mut player = Player::new(source, Arc::new(project), Options::export(1.0), || {});
+        let mut player = Player::new(source, Arc::new(project), Options::export(1.0), None, || {});
         wait("the first frame", || {
             player.take_picture().filter(|p| number(p) == 0)
         });

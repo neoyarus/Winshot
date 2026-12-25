@@ -314,7 +314,7 @@ impl Stage {
         ui: &mut Ui,
         area: Rect,
         document: &mut Document,
-        picture: Option<&egui::TextureHandle>,
+        picture: Option<egui::TextureId>,
         playing: bool,
         camera_time: Option<f64>,
     ) -> Option<Request> {
@@ -326,7 +326,7 @@ impl Stage {
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
             painter.add(
                 egui::epaint::RectShape::filled(canvas, 3, Color32::WHITE)
-                    .with_texture(texture.id(), uv),
+                    .with_texture(texture, uv),
             );
         } else {
             painter.rect_filled(canvas, 3, Color32::BLACK);
