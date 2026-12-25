@@ -175,6 +175,7 @@ impl Engine {
             width,
             height,
             fps: config.fps,
+            quality: config.quality,
             bitrate: config
                 .bitrate
                 .unwrap_or_else(|| config.quality.bitrate(width, height, config.fps)),
@@ -410,7 +411,7 @@ impl Engine {
         }
         let duration = lock(&self.shared.timeline).duration(clock::now());
         let info = self.info(duration, live.filter(|_| matches!(camera, Some(Ok(true)))));
-        self.writer.finish(duration)?;
+        let written = self.writer.finish(duration);
         if let Some(tracker) = tracker {
             let saved = tracker.stop().and_then(|sidecar| sidecar.finish(&info));
             if let Err(error) = saved {
@@ -418,6 +419,7 @@ impl Engine {
                     .warn(format!("The pointer data was not saved: {error:#}"));
             }
         }
+        written?;
         Ok(Outcome::Saved {
             audio_tracks: self.tracks.len(),
         })

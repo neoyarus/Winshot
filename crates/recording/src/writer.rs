@@ -1,23 +1,27 @@
 //! Writes H.264 and AAC to an MP4 with Media Foundation. All times are media time in ticks.
+//!
+//! The graphics card encodes the video if its driver is safe, otherwise x264, and otherwise Windows' own encoder.
 
 use crate::{
     clock::SECOND,
+    config::Quality,
     gpu::{Converter, Gpu, Readback},
     mf::{self, MediaFoundation},
     pcm::{self, Pcm},
     pixels::{self, Area},
     policy,
+    x264::{self, Encoder, Nv12},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::path::Path;
+use std::{path::Path, sync::Arc, time::Duration};
 use windows::Win32::{
     Graphics::{Direct3D11::ID3D11Texture2D, Dxgi::Common::*},
     Media::MediaFoundation::*,
 };
 use windows::core::Interface;
 
-/// Encoded and raw video that may wait for the encoder before frames are dropped.
-const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
+/// Raw video that may wait for the encoder before frames are dropped. FFmpeg can hold a copy of all of it.
+const MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
 /// Smaller timing errors in sound are ignored, so jitter is not heard. Larger ones are corrected.
 const AUDIO_TOLERANCE: i64 = SECOND / 50;
 
@@ -27,10 +31,13 @@ pub enum Track {
     System,
 }
 
+#[derive(Clone, Copy)]
 pub struct Options {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub quality: Quality,
+    /// The highest bitrate, which only encoders without constant quality always use.
     pub bitrate: u32,
     pub hardware: bool,
     pub microphone: bool,
@@ -51,7 +58,7 @@ impl AudioStream {
 }
 
 enum Picture {
-    Memory(IMFMediaBuffer),
+    Memory(Nv12),
     Texture(ID3D11Texture2D),
 }
 
@@ -68,8 +75,9 @@ pub struct Mp4Writer {
     readback: Readback,
     /// The converted texture that software encoding reuses.
     converted: Option<ID3D11Texture2D>,
-    /// The converted picture that pushes from memory reuse.
+    /// The memory of a frame that was encoded.
     spare: Vec<u8>,
+    x264: Option<Encoder>,
     /// Video samples written so far, including repeats of a still picture.
     frames: u64,
     // Last, so Media Foundation outlives the sink.
@@ -78,6 +86,15 @@ pub struct Mp4Writer {
 
 impl Mp4Writer {
     pub fn new(path: &Path, options: &Options, gpu: Option<&Gpu>) -> Result<Self> {
+        Self::with(path, options, gpu, Encoder::start)
+    }
+
+    pub fn with(
+        path: &Path,
+        options: &Options,
+        gpu: Option<&Gpu>,
+        x264: impl FnOnce(&Options) -> Result<Encoder>,
+    ) -> Result<Self> {
         ensure!(
             options.width >= 2
                 && options.height >= 2
@@ -100,19 +117,38 @@ impl Mp4Writer {
         let hardware = gpu
             .as_ref()
             .filter(|gpu| options.hardware && converter.is_some() && policy::allows_hardware(gpu));
-        let (streams, hardware) = match hardware.map(|gpu| create(path, options, Some(gpu))) {
-            Some(Ok(streams)) => (streams, true),
-            Some(Err(error)) => {
-                let code = error
-                    .downcast_ref::<windows::core::Error>()
-                    .map(|e| e.code());
-                log::warn!(target: "winshot_diagnostics", "Hardware video encoder failed ({code:?}); using the software encoder");
-                (create(path, options, None)?, false)
+        let mut encoder = None;
+        let streams = hardware.and_then(|gpu| {
+            create(path, options, Some(gpu), None)
+                .inspect_err(|error| {
+                    let code = error
+                        .downcast_ref::<windows::core::Error>()
+                        .map(|e| e.code());
+                    log::warn!(target: "winshot_diagnostics", "Hardware video encoder failed ({code:?}); using a software encoder");
+                })
+                .ok()
+        });
+        let hardware = streams.is_some();
+        let streams = match streams {
+            Some(streams) => streams,
+            None => {
+                encoder = x264(options)
+                    .inspect_err(|error| {
+                        log::warn!(target: "winshot_diagnostics", "x264 is not available ({error:#}); using Windows' encoder");
+                    })
+                    .ok();
+                let parameters = encoder
+                    .as_ref()
+                    .map(|encoder: &Encoder| encoder.parameters.as_slice());
+                create(path, options, None, parameters)?
             }
-            _ => (create(path, options, None)?, false),
         };
-        let encoder = if hardware { "hardware" } else { "software" };
-        log::info!(target: "winshot_diagnostics", "MP4 {encoder} video encoder: {}x{} at {} fps", options.width, options.height, options.fps);
+        let name = match &encoder {
+            Some(_) => "x264",
+            None if hardware => "hardware",
+            None => "Windows software",
+        };
+        log::info!(target: "winshot_diagnostics", "MP4 {name} video encoder: {}x{} at {} fps", options.width, options.height, options.fps);
         let (sink, video, audio) = streams;
         Ok(Self {
             sink,
@@ -127,9 +163,15 @@ impl Mp4Writer {
             readback: Readback::default(),
             converted: None,
             spare: Vec::new(),
+            x264: encoder,
             frames: 0,
             _media: media,
         })
+    }
+
+    #[cfg(test)]
+    pub fn kill_encoder(&mut self, for_good: bool) -> u32 {
+        self.x264.as_mut().unwrap().kill(for_good)
     }
 
     pub fn last_video(&self) -> Option<i64> {
@@ -137,7 +179,14 @@ impl Mp4Writer {
     }
 
     /// True when the encoder cannot keep up. The caller should skip a frame, which keeps memory bounded.
-    pub fn is_behind(&self) -> bool {
+    pub fn is_behind(&mut self) -> bool {
+        let frame = self.width * self.height * 3 / 2;
+        let limit = (MAX_QUEUED_BYTES / frame).clamp(4, 60);
+        // The next push reports an error.
+        let _ = self.collect(Duration::ZERO);
+        if let Some(encoder) = &self.x264 {
+            return encoder.waiting() >= limit;
+        }
         let mut stats = MF_SINK_WRITER_STATISTICS {
             cb: size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
             ..Default::default()
@@ -148,8 +197,27 @@ impl Mp4Writer {
         let waiting = stats
             .qwNumSamplesReceived
             .saturating_sub(stats.qwNumSamplesEncoded) as usize;
-        let frame = self.width * self.height * 3 / 2;
-        waiting >= (MAX_QUEUED_BYTES / frame).clamp(4, 60)
+        waiting >= limit
+    }
+
+    /// Writes the pictures that x264 has finished to the file. With `patience`, waits for all of them.
+    fn collect(&mut self, patience: Duration) -> Result<()> {
+        let Some(encoder) = &mut self.x264 else {
+            return Ok(());
+        };
+        while let Some(picture) = encoder.next(patience)? {
+            let buffer = mf::memory_buffer(&picture.data)?;
+            let sample = mf::sample(&buffer, picture.frame.start, picture.frame.duration)?;
+            unsafe {
+                sample.SetUINT32(&MFSampleExtension_CleanPoint, picture.is_key as u32)?;
+                self.sink.WriteSample(self.video, &sample)
+            }
+            .context("the recording could not be written")?;
+            if let Ok(memory) = Arc::try_unwrap(picture.frame.nv12) {
+                self.spare = memory;
+            }
+        }
+        Ok(())
     }
 
     pub fn push_bgra(&mut self, bgra: &[u8], stride: usize, time: i64) -> Result<()> {
@@ -157,8 +225,9 @@ impl Mp4Writer {
             stride >= self.width * 4 && bgra.len() >= stride * (self.height - 1) + self.width * 4,
             "a video frame was incomplete"
         );
-        pixels::bgra_to_nv12(bgra, stride, self.width, self.height, &mut self.spare);
-        self.push(Picture::Memory(mf::memory_buffer(&self.spare)?), time)
+        let mut nv12 = std::mem::take(&mut self.spare);
+        pixels::bgra_to_nv12(bgra, stride, self.width, self.height, &mut nv12);
+        self.push(Picture::Memory(Arc::new(nv12)), time)
     }
 
     pub fn push_texture(&mut self, frame: &ID3D11Texture2D, time: i64) -> Result<()> {
@@ -181,24 +250,16 @@ impl Mp4Writer {
             Some(Ok(texture)) if self.hardware => self.push(Picture::Texture(texture), time),
             Some(Ok(texture)) => {
                 let width = self.width;
-                let length = width * self.height * 3 / 2;
-                // Straight into the encoder's buffer, because a second copy of every frame is slow at 4K.
-                let buffer = self.readback.read(
-                    &gpu,
-                    &texture,
-                    DXGI_FORMAT_NV12,
-                    area,
-                    |bytes, pitch| {
-                        mf::filled_buffer(length, |nv12| {
-                            for (to, from) in nv12.chunks_exact_mut(width).zip(bytes.chunks(pitch))
-                            {
-                                to.copy_from_slice(&from[..width]);
-                            }
-                        })
-                    },
-                )??;
+                let mut nv12 = std::mem::take(&mut self.spare);
+                nv12.resize(width * self.height * 3 / 2, 0);
+                self.readback
+                    .read(&gpu, &texture, DXGI_FORMAT_NV12, area, |bytes, pitch| {
+                        for (to, from) in nv12.chunks_exact_mut(width).zip(bytes.chunks(pitch)) {
+                            to.copy_from_slice(&from[..width]);
+                        }
+                    })?;
                 self.converted = Some(texture);
-                self.push(Picture::Memory(buffer), time)
+                self.push(Picture::Memory(Arc::new(nv12)), time)
             }
             failed => {
                 if failed.is_some() {
@@ -234,7 +295,7 @@ impl Mp4Writer {
         if self.last_video().is_some_and(|last| time - last >= SECOND) {
             self.write_pending(time)?;
         }
-        Ok(())
+        self.collect(Duration::ZERO)
     }
 
     /// Writes the waiting picture up to `end` and keeps it as the picture shown from there.
@@ -244,8 +305,16 @@ impl Mp4Writer {
         };
         while *start < end {
             let duration = (end - *start).min(60 * SECOND);
+            self.frames += 1;
             let buffer = match picture {
-                Picture::Memory(buffer) => buffer.clone(),
+                Picture::Memory(nv12) => {
+                    if let Some(encoder) = &mut self.x264 {
+                        encoder.push(nv12.clone(), *start, duration);
+                        *start += duration;
+                        continue;
+                    }
+                    mf::memory_buffer(nv12)?
+                }
                 Picture::Texture(texture) => unsafe {
                     let buffer =
                         MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &*texture, 0, false)?;
@@ -256,10 +325,9 @@ impl Mp4Writer {
             let sample = mf::sample(&buffer, *start, duration)?;
             unsafe { self.sink.WriteSample(self.video, &sample) }
                 .context("the video encoder stopped")?;
-            self.frames += 1;
             *start += duration;
         }
-        Ok(())
+        self.collect(Duration::ZERO)
     }
 
     /// `pcm.start` is media time. Gaps become silence and overlaps are cut.
@@ -323,18 +391,27 @@ impl Mp4Writer {
             bail!("no video frames were captured");
         };
         let end = end.max(last + 1);
-        self.write_pending(end)?;
+        // What was recorded until the encoder failed is still completed.
+        let video = self
+            .write_pending(end)
+            .and_then(|()| self.collect(x264::PATIENCE));
         for i in 0..self.audio.len() {
             self.write_silence(i, end)?;
         }
         unsafe { self.sink.Finalize() }.context("the recording file could not be completed")?;
-        Ok(self.frames)
+        video.map(|()| self.frames)
     }
 }
 
 type Streams = (IMFSinkWriter, u32, Vec<AudioStream>);
 
-fn create(path: &Path, options: &Options, gpu: Option<&Gpu>) -> Result<Streams> {
+/// With `parameters` the video is written as it comes, already encoded.
+fn create(
+    path: &Path,
+    options: &Options,
+    gpu: Option<&Gpu>,
+    parameters: Option<&[u8]>,
+) -> Result<Streams> {
     unsafe {
         let attributes = mf::attributes(8)?;
         // Fragments keep what was recorded readable if the process or computer stops.
@@ -365,15 +442,22 @@ fn create(path: &Path, options: &Options, gpu: Option<&Gpu>) -> Result<Streams> 
         let output = mf::video_type(width, height, fps, &MFVideoFormat_H264)?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, options.bitrate)?;
         output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        if let Some(parameters) = parameters {
+            output.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, parameters)?;
+        }
         let video = sink.AddStream(&output)?;
-        let input = mf::video_type(width, height, fps, &MFVideoFormat_NV12)?;
-        input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)?;
-        let encoder = mf::attributes(3)?;
-        encoder.SetUINT32(&CODECAPI_AVEncMPVGOPSize, fps)?;
-        encoder.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
-        encoder.SetUINT32(&CODECAPI_AVEncH264CABACEnable, 1)?;
-        sink.SetInputMediaType(video, &input, &encoder)
-            .context("this video size cannot be encoded")?;
+        if parameters.is_some() {
+            sink.SetInputMediaType(video, &output, None)?;
+        } else {
+            let input = mf::video_type(width, height, fps, &MFVideoFormat_NV12)?;
+            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)?;
+            let encoder = mf::attributes(3)?;
+            encoder.SetUINT32(&CODECAPI_AVEncMPVGOPSize, fps)?;
+            encoder.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
+            encoder.SetUINT32(&CODECAPI_AVEncH264CABACEnable, 1)?;
+            sink.SetInputMediaType(video, &input, &encoder)
+                .context("this video size cannot be encoded")?;
+        }
 
         let mut audio = Vec::new();
         // The microphone comes first because most players only play the first track.

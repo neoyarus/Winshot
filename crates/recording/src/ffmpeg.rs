@@ -110,6 +110,17 @@ impl Process {
         Ok(())
     }
 
+    /// Ends the process as a crash would and returns its ID. The FFmpeg on the PATH can be a small program that
+    /// starts the real one, so this includes child processes.
+    #[cfg(test)]
+    pub(crate) fn kill(&mut self) -> u32 {
+        let id = self.child.id();
+        let mut kill = Command::new("taskkill");
+        kill.args(["/F", "/T", "/PID", &id.to_string()]);
+        assert!(kill.output().unwrap().status.success());
+        id
+    }
+
     /// The last thing the process complained about. Waits for it to end.
     pub fn message(&mut self) -> String {
         if let Some(reader) = self.reader.take() {

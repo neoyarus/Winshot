@@ -1,5 +1,6 @@
 use crate::{
     clock::SECOND,
+    config::Quality,
     convert_to_gif,
     gpu::Gpu,
     media::FrameReader,
@@ -17,6 +18,7 @@ fn options(width: u32, height: u32) -> Options {
         width,
         height,
         fps: 30,
+        quality: Quality::High,
         bitrate: 4_000_000,
         hardware: false,
         microphone: false,
@@ -103,6 +105,87 @@ fn encodes_video_with_both_audio_tracks_and_mixes_them() {
     assert_eq!((info.width, info.height, info.audio_tracks), (w, h, 1));
     close(info.duration, 2.0);
     assert_pattern(&mixed, SECOND, 1);
+}
+
+/// The times of all video frames in a file.
+fn times(path: &Path) -> Vec<i64> {
+    let mut reader = FrameReader::open(path).unwrap();
+    std::iter::from_fn(|| reader.next().unwrap())
+        .map(|(time, _)| time)
+        .collect()
+}
+
+#[test]
+fn recording_goes_on_when_ffmpeg_ends() {
+    let dir = TempDir::new("restart");
+    let path = dir.file("restart.mp4");
+    let mut options = options(320, 180);
+    options.microphone = true;
+    let mut writer = Mp4Writer::new(&path, &options, None).unwrap();
+    let mut killed = Vec::new();
+    for i in 0..90 {
+        if i == 20 || i == 70 {
+            killed.push(writer.kill_encoder(false));
+        }
+        let time = i * SECOND / 30;
+        writer
+            .push_bgra(&bars(320, 180, i as usize / 30), 1280, time)
+            .unwrap();
+        writer
+            .push_audio(Track::Microphone, tone(time, SECOND / 30, 1))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_ne!(killed[0], killed[1]);
+    assert_eq!(writer.finish(3 * SECOND).unwrap(), 90);
+    close(video_info(&path).unwrap().duration, 3.0);
+    let times = times(&path);
+    assert_eq!(times.len(), 90);
+    for (i, time) in times.iter().enumerate() {
+        assert!((time - i as i64 * SECOND / 30).abs() < 100_000, "{times:?}");
+    }
+    for step in 0..3 {
+        assert_pattern(&path, SECOND * (2 * step as i64 + 1) / 2, step);
+    }
+}
+
+#[test]
+fn a_file_is_completed_when_ffmpeg_cannot_go_on() {
+    let dir = TempDir::new("stopped");
+    let path = dir.file("stopped.mp4");
+    let mut writer = Mp4Writer::new(&path, &options(320, 180), None).unwrap();
+    let mut failed = None;
+    for i in 0..1000 {
+        if i == 30 {
+            writer.kill_encoder(true);
+        }
+        let pushed = writer.push_bgra(&bars(320, 180, 0), 1280, i * SECOND / 30);
+        if let Err(error) = pushed.and_then(|()| writer.hold(i * SECOND / 30)) {
+            failed = Some((i, error.to_string()));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (frame, error) = failed.unwrap();
+    assert!(error.contains("the video encoder stopped"), "{error}");
+    assert!(writer.finish(frame * SECOND / 30).is_err());
+    assert!(times(&path).len() >= 25);
+    assert_pattern(&path, SECOND / 2, 0);
+}
+
+#[test]
+fn windows_encodes_without_ffmpeg() {
+    let dir = TempDir::new("windows");
+    let path = dir.file("windows.mp4");
+    let missing = |_: &Options| anyhow::bail!("FFmpeg was not found");
+    let mut writer = Mp4Writer::with(&path, &options(320, 180), None, missing).unwrap();
+    for i in 0..45 {
+        let frame = bars(320, 180, i as usize / 15);
+        writer.push_bgra(&frame, 1280, i * SECOND / 30).unwrap();
+    }
+    assert_eq!(writer.finish(3 * SECOND / 2).unwrap(), 45);
+    assert_eq!(times(&path).len(), 45);
+    assert_pattern(&path, SECOND * 14 / 10, 2);
 }
 
 #[test]

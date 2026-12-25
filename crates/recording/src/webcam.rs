@@ -240,6 +240,7 @@ fn create_file(path: &Path, picture: &Bitmap) -> Result<(Mp4Writer, usize, usize
         width: w,
         height: h,
         fps: 30,
+        quality: Quality::Medium,
         bitrate: Quality::Medium.bitrate(w, h, 30),
         hardware: false,
         microphone: false,

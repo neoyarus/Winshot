@@ -1,7 +1,8 @@
 # winshot-recording
 
-Records part of a screen to MP4 or GIF on Windows. Everything is native: Windows Graphics Capture for the picture,
-WASAPI for sound, Media Foundation for H.264 and AAC, and a built-in GIF encoder. FFmpeg is not needed.
+Records part of a screen to MP4 or GIF on Windows: Windows Graphics Capture for the picture, WASAPI for sound, FFmpeg's
+x264 for the video, Media Foundation for AAC and the MP4 file, and a built-in GIF encoder. Without FFmpeg, Windows' own
+H.264 encoder does the work and takes about three times the CPU time.
 
 ```rust,no_run
 use winshot_recording::{Config, Interrupted, Recorder};
@@ -66,8 +67,8 @@ the MP4 entry point and calls the conversion or mixing functions separately for 
 | Field | Default | |
 | --- | --- | --- |
 | `fps` | 30 | 1 to 120. |
-| `quality`, `bitrate` | `High`, `None` | `None` picks a bitrate from the size, rate and quality. |
-| `hardware_encoder` | true | AMD drivers from 32.0.32029.2010 on crash while encoding and always use the software encoder. |
+| `quality`, `bitrate` | `High`, `None` | x264 keeps the quality constant and `bitrate` is its limit. `None` picks one from the size, rate and quality. |
+| `hardware_encoder` | true | AMD drivers from 32.0.32029.2010 on crash while encoding and always use a software encoder. |
 | `system_audio`, `microphone` | false | System sound leaves out this process's own sounds where Windows supports it. |
 | `microphone_device` | `None` | An ID from `microphones()`. |
 | `audio_tracks` | `Separate` | Microphone first, then system. `Mixed` combines both into one track in `stop`. |
@@ -160,8 +161,11 @@ One thread owns the graphics device and the encoder. Capture threads only send i
 - **Frames** are cropped and converted to NV12 on the graphics card. A still screen writes one frame a second. Effects
   read back only the pixels they cover.
 - **Memory** is bounded: two captured frames, at most 1024 queued messages, five seconds of sound before the first
-  frame, and 256 MB of frames waiting for the encoder. After that, frames are skipped. Pointer samples go to disk.
+  frame, and 128 MB of frames waiting for the encoder. After that, frames are skipped. Pointer samples go to disk.
 - **Sound** is stamped with the same clock as the frames. Gaps become silence, so tracks stay in sync.
+- **Encoding** runs in an `ffmpeg.exe` that gets raw frames through a pipe and returns one picture for each, before the
+  next frame is due. The recording thread adds the times and writes the file. If FFmpeg ends, it is started again and gets
+  the unfinished frames once more. If that fails too, the recording ends with everything up to then.
 - **Crashes** lose at most about the last ten seconds, because the MP4 is written in fragments.
 
 ## Dependencies

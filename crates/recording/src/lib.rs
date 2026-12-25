@@ -26,6 +26,7 @@ mod screen;
 mod sidecar;
 mod webcam;
 mod writer;
+mod x264;
 
 #[cfg(test)]
 mod recorder_tests;
