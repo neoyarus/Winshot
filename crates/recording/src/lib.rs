@@ -6,6 +6,7 @@
 compile_error!("winshot-recording only supports Windows");
 
 mod audio;
+pub mod cadence;
 mod clock;
 mod config;
 mod effects;

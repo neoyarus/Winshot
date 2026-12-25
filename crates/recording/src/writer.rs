@@ -3,6 +3,7 @@
 //! The graphics card encodes the video if its driver is safe, otherwise x264, and otherwise Windows' own encoder.
 
 use crate::{
+    cadence,
     clock::SECOND,
     config::Quality,
     gpu::{Converter, Gpu, Readback},
@@ -13,7 +14,11 @@ use crate::{
     x264::{self, Encoder, Nv12},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use windows::Win32::{
     Graphics::{Direct3D11::ID3D11Texture2D, Dxgi::Common::*},
     Media::MediaFoundation::*,
@@ -63,6 +68,8 @@ enum Picture {
 }
 
 pub struct Mp4Writer {
+    path: PathBuf,
+    fps: u32,
     sink: IMFSinkWriter,
     video: u32,
     audio: Vec<AudioStream>,
@@ -151,6 +158,8 @@ impl Mp4Writer {
         log::info!(target: "winshot_diagnostics", "MP4 {name} video encoder: {}x{} at {} fps", options.width, options.height, options.fps);
         let (sink, video, audio) = streams;
         Ok(Self {
+            path: path.into(),
+            fps: options.fps,
             sink,
             video,
             audio,
@@ -399,6 +408,9 @@ impl Mp4Writer {
             self.write_silence(i, end)?;
         }
         unsafe { self.sink.Finalize() }.context("the recording file could not be completed")?;
+        if let Err(error) = cadence::write(&self.path, (1, self.fps)) {
+            log::warn!(target: "winshot_diagnostics", "The frame rate was not saved: {error:#}");
+        }
         video.map(|()| self.frames)
     }
 }

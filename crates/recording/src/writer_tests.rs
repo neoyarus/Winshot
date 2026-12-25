@@ -82,6 +82,7 @@ fn encodes_video_with_both_audio_tracks_and_mixes_them() {
 
     let info = video_info(&path).unwrap();
     assert_eq!((info.width, info.height, info.audio_tracks), (w, h, 2));
+    assert_eq!(crate::cadence::read(&path), Some((1, 30)));
     assert!(mix_audio(&path, &path, &[1., 1.]).is_err());
     assert!(convert_to_gif(&path, &path, 15, 1., |_| true).is_err());
     assert_eq!(video_info(&path).unwrap().audio_tracks, 2);
@@ -103,6 +104,7 @@ fn encodes_video_with_both_audio_tracks_and_mixes_them() {
     assert_eq!(std::fs::read(existing).unwrap(), b"mine");
     let info = video_info(&mixed).unwrap();
     assert_eq!((info.width, info.height, info.audio_tracks), (w, h, 1));
+    assert_eq!(crate::cadence::read(&mixed), Some((1, 30)));
     close(info.duration, 2.0);
     assert_pattern(&mixed, SECOND, 1);
 }

@@ -1,6 +1,7 @@
 //! Reading finished recordings: GIF conversion and audio mixing.
 
 use crate::{
+    cadence,
     clock::SECOND,
     gif::GifWriter,
     mf::{self, MediaFoundation},
@@ -323,6 +324,9 @@ pub fn mix_audio_with_progress(
             }
         }
         sink.Finalize()?;
+        if let Some(frame) = cadence::read(source) {
+            cadence::write(staging, frame)?;
+        }
         ensure!(progress(1.), "cancelled");
         Ok(())
     })

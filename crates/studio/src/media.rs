@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use winshot_recording::cadence;
 pub use winshot_recording::ffmpeg::{Cancelled, Process, check, command, ffmpeg};
 
 pub(crate) fn probe(path: &Path) -> Result<serde_json::Value> {
@@ -44,6 +45,76 @@ pub(crate) fn probe(path: &Path) -> Result<serde_json::Value> {
         );
     }
     Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+const RATES: [(u32, u32); 19] = [
+    (1, 1),
+    (5, 1),
+    (10, 1),
+    (12, 1),
+    (15, 1),
+    (20, 1),
+    (24_000, 1001),
+    (24, 1),
+    (25, 1),
+    (30_000, 1001),
+    (30, 1),
+    (48, 1),
+    (50, 1),
+    (60_000, 1001),
+    (60, 1),
+    (90, 1),
+    (100, 1),
+    (120, 1),
+    (240, 1),
+];
+
+/// The highest rate that a fair share of the frames of a file follow each other at.
+fn usual_rate(path: &Path, duration: f64) -> Option<Rate> {
+    // A few frames from all over the file.
+    let places: Vec<_> = (0..8)
+        .map(|i| format!("{:.3}%+#128", duration * f64::from(i) / 8.0))
+        .collect();
+    let output = command("ffprobe")
+        .args(["-v", "error", "-select_streams", "V:0"])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .args(["-read_intervals", &places.join(",")])
+        .arg("-i")
+        .arg(file_arg(path))
+        .stdout(Stdio::piped())
+        .output()
+        .ok()?;
+    let mut times: Vec<f64> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim_end_matches(',').parse().ok())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    let mut gaps: Vec<_> = times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|gap| (0.001..=1.0).contains(gap))
+        .collect();
+    gaps.sort_by(f64::total_cmp);
+    let enough = (gaps.len() / 20).max(3);
+    // The frame after a late one follows quickly, at a rate that no camera or recorder has.
+    let usual = gaps
+        .chunk_by(|a, b| b / a < 1.01)
+        .filter(|alike| alike.len() >= enough)
+        .find_map(|alike| {
+            let gap = alike[alike.len() / 2];
+            let off = |rate: &Rate| (gap * rate.fps() - 1.0).abs();
+            RATES
+                .into_iter()
+                .map(|(num, den)| Rate { num, den })
+                .filter(|rate| off(rate) < 0.002)
+                .min_by(|a, b| off(a).total_cmp(&off(b)))
+        });
+    let middle = gaps.get(gaps.len() / 2)?;
+    Some(usual.unwrap_or(Rate {
+        num: (1.0 / middle).round().clamp(1.0, 240.0) as u32,
+        den: 1,
+    }))
 }
 
 /// A file as an FFmpeg argument. The protocol keeps a name like `concat:` from meaning anything.
@@ -307,9 +378,15 @@ impl Media {
                     (0.9..=1.1).contains(&(average.fps() / nominal.fps()))
                 })
         });
-        // The nominal rate of a variable frame rate file can be its time base, thousands of
-        // frames a second, so fall back to the average.
-        let rate = [nominal, average]
+        // The nominal rate fits every frame time. If those vary, it can be far too high, and the
+        // average is far too low when the screen was still for a while.
+        let varies = nominal
+            .zip(average)
+            .is_some_and(|(nominal, average)| nominal.fps() > average.fps() * 1.1);
+        let usual = cadence::read(path)
+            .map(|(den, num)| Rate { num, den })
+            .or_else(|| varies.then(|| usual_rate(path, duration))?);
+        let rate = [usual, nominal, average]
             .into_iter()
             .flatten()
             .find(|r| (1.0..=240.0).contains(&r.fps()))
@@ -1003,6 +1080,22 @@ mod tests {
             let image = frames.at(index as f64 / 30.0).unwrap();
             assert_eq!(image.px, decoded.stdout[index * bytes..][..bytes]);
         }
+    }
+
+    #[test]
+    fn frames_that_follow_the_screens_refreshes_do_not_raise_the_rate() {
+        // 30 frames a second, some of them one refresh of a 240 Hz screen late, and a still end.
+        let filter = "settb=1/240,setpts='N*8+eq(mod(N,10),3)',select='lt(t,3)+not(mod(n,29))'";
+        let options = "-fps_mode passthrough -enc_time_base 1/240 -bf 0 -g 30 -an";
+        let file = encode(filter, options);
+        assert_eq!(
+            probe(&file.0).unwrap()["streams"][0]["r_frame_rate"],
+            "240/1"
+        );
+        assert_eq!(Media::open(&file.0).unwrap().rate, Rate { num: 30, den: 1 });
+        // What the recorder says counts more.
+        cadence::write(&file.0, (1, 60)).unwrap();
+        assert_eq!(Media::open(&file.0).unwrap().rate, Rate { num: 60, den: 1 });
     }
 
     #[test]
