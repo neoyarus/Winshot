@@ -248,6 +248,8 @@ pub struct Selection {
     drag: Option<Drag>,
     hover_window: Option<SnapWindow>,
     elements: Option<Elements>,
+    /// The display scale of the last frame.
+    scale: f32,
 }
 
 pub struct Surface<'a> {
@@ -706,14 +708,11 @@ impl Selection {
     ) -> Change {
         self.is_crop = s.crop;
         let ctx = ui.ctx();
-        let (pos, press, release, mods, space, tab, full, move_pressed, move_held) =
-            ui.input(|i| {
+        let (pos, pressed_at, press, release, mods, space, tab, full, move_pressed, move_held) = ui
+            .input(|i| {
                 (
-                    // The pointer can move on before the frame that shows the press.
-                    i.pointer
-                        .press_origin()
-                        .filter(|_| i.pointer.primary_pressed())
-                        .or(i.pointer.interact_pos()),
+                    i.pointer.interact_pos(),
+                    i.pointer.press_origin(),
                     i.pointer.primary_pressed(),
                     i.pointer.primary_released(),
                     i.modifiers,
@@ -725,6 +724,11 @@ impl Selection {
                     self.move_key.is_some_and(|key| i.key_down(key)),
                 )
             });
+        // The pointer can move on before the frame that shows the press, but in a new scale its
+        // earlier positions mean nothing.
+        let scale = ctx.pixels_per_point();
+        let same_scale = std::mem::replace(&mut self.scale, scale) == scale;
+        let pressed_at = pressed_at.filter(|_| press && same_scale);
         let bounds = s.local();
         let keyboard = !blocked
             && !s.crop
@@ -769,8 +773,8 @@ impl Selection {
             }
             return Change::Idle;
         };
-        let xy = s.pointer_pixel(p);
-        let p = if s.cursor.is_some() {
+        let xy = pressed_at.map_or_else(|| s.pointer_pixel(p), |p| s.point(p));
+        let p = if s.cursor.is_some() || pressed_at.is_some() {
             s.map(Region::new(xy.0, xy.1, 0, 0)).min
         } else {
             p
@@ -1468,13 +1472,24 @@ mod tests {
     fn a_quick_drag_starts_where_the_button_went_down() {
         let ctx = Context::default();
         let mut s = Selection::new(2, false);
-        let start = pos2(18., 42.);
-        input(&ctx, &mut s, false, vec![Event::PointerMoved(start)]);
-        let moved = Event::PointerMoved(pos2(90., 80.));
-        input(&ctx, &mut s, false, vec![mouse(start, true), moved]);
-        let end = pos2(160., 102.);
-        input(&ctx, &mut s, false, vec![Event::PointerMoved(end)]);
-        input(&ctx, &mut s, false, vec![mouse(end, false)]);
+        let (start, moved, end) = (pos2(18., 42.), pos2(90., 80.), pos2(160., 102.));
+        // Windows' pointer is always at the newest position, as in a real capture.
+        let mut frame = |cursor: Pos2, events| {
+            let surface = Surface {
+                bounds: Rect::from_min_size(Pos2::ZERO, vec2(320., 240.)),
+                desktop: BOUNDS,
+                monitor: BOUNDS,
+                cursor: Some((cursor.x as i32, cursor.y as i32)),
+                windows: &[],
+                edges: None,
+                crop: false,
+            };
+            simulate(&ctx, &mut s, surface, events);
+        };
+        frame(start, vec![Event::PointerMoved(start)]);
+        frame(moved, vec![mouse(start, true), Event::PointerMoved(moved)]);
+        frame(end, vec![Event::PointerMoved(end)]);
+        frame(end, vec![mouse(end, false)]);
         assert_eq!(s.rect, Some(Region::new(18, 42, 142, 60)));
     }
 
