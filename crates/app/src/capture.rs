@@ -3,16 +3,13 @@
 use crate::{
     action::Action,
     document::{Document, Edit, buttons},
-    host::{
-        Flow, Host, Layout, Role, View,
-        device::{Gpu, Texture},
-    },
+    host::{Flow, Host, Layout, Role, View},
     media::{RecordAction, RecordPanel},
     operations::Task,
     output::{Output, Source},
     platform::{
         self,
-        desktop::{self, Monitor, Region, SnapWindow},
+        desktop::{self, Monitor, Region, Sent, SnapWindow},
     },
     preferences::Prefs,
     selection::{Adjustment, Change, Mode, Selection, Surface},
@@ -102,19 +99,18 @@ impl Host {
             RgbaImage::default(),
             &self.prefs,
         );
-        let gpu = self.gpu.clone();
+        let gpus = self.gpu.clone();
         overlay.copying = Some(Task::start(move || {
-            let gpu = gpu.gpu();
             // Windows that were just hidden are gone from the next frame on. The graphics card
             // waits for that frame itself.
-            if cursor || gpu.is_none() {
+            if cursor || gpus.gpu().is_none() {
                 platform::desktop_sync();
             }
-            let (image, mut sent) = desktop::capture_parts(desktop, cursor, gpu.as_ref())?;
-            for (part, _) in &mut sent {
+            let (image, mut sent) = desktop::capture_parts(desktop, cursor, Some(&gpus))?;
+            for Sent { part, .. } in &mut sent {
                 *part = part.local(desktop);
             }
-            Ok((image, gpu.map(|gpu| (gpu, sent))))
+            Ok((image, sent))
         }));
         self.open(overlay);
         Ok(())
@@ -153,7 +149,7 @@ impl View for Countdown {
 }
 
 /// The picture, and the same picture in GPU memory.
-type Copied = (RgbaImage, Option<(Gpu, Vec<(Region, Texture)>)>);
+type Copied = (RgbaImage, Vec<Sent>);
 
 pub struct Overlay {
     start: Start,
@@ -745,8 +741,7 @@ impl View for Overlay {
             match copying.wait() {
                 Ok((image, sent)) => {
                     let bounds = Region::new(0, 0, image.width(), image.height());
-                    self.background =
-                        sent.and_then(|(gpu, sent)| Tiles::shown(&gpu, &host.gpu, sent, bounds));
+                    self.background = Tiles::shown(&host.gpu, sent, bounds);
                     self.set_image(image, &host.prefs);
                 }
                 Err(error) => {

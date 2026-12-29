@@ -2,7 +2,7 @@
 //! Windows desktop. The primary monitor can lie anywhere inside that desktop.
 mod apps;
 mod duplicate;
-use crate::host::device::{Gpu, Texture};
+use crate::host::device::{self, Gpu, Shared, Texture};
 use anyhow::{Context, Result, anyhow, ensure};
 pub(crate) use apps::app_name;
 use apps::process_name;
@@ -379,12 +379,18 @@ pub fn parts(area: Region) -> Vec<Region> {
 pub fn capture(area: Region, with_cursor: bool) -> Result<RgbaImage> {
     Ok(capture_parts(area, with_cursor, None)?.0)
 }
-/// Also returns a texture of each part, if there is a graphics card.
+/// A part of the desktop in the memory of the graphics card that its screen is plugged into.
+pub struct Sent {
+    pub part: Region,
+    pub texture: Texture,
+    pub gpu: Gpu,
+}
+/// Also sends the picture to the graphics cards, unless there are none.
 pub fn capture_parts(
     area: Region,
     with_cursor: bool,
-    gpu: Option<&Gpu>,
-) -> Result<(RgbaImage, Vec<(Region, Texture)>)> {
+    gpus: Option<&Shared>,
+) -> Result<(RgbaImage, Vec<Sent>)> {
     let count = area.w as u64 * area.h as u64;
     ensure!(
         area.w > 0 && area.h > 0 && count <= 128 * 1024 * 1024,
@@ -406,26 +412,30 @@ pub fn capture_parts(
             .for_each(|row| row.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]));
     }
     let target = Target(image.as_mut_ptr());
-    let copy = |part| copy_part(part, area, target, with_cursor, gpu);
-    if let [part] = parts[..] {
-        let texture = copy(part)?;
-        return Ok((image, texture.map(|t| (part, t)).into_iter().collect()));
-    }
-    let textures = std::thread::scope(|scope| {
-        let work: Vec<_> = parts
-            .iter()
-            .map(|&part| (part, scope.spawn(move || copy(part))))
-            .collect();
-        work.into_iter()
-            .filter_map(|(part, w)| {
-                w.join()
-                    .unwrap_or_else(|_| Err(anyhow!("Could not copy the screen")))
-                    .map(|texture| Some((part, texture?)))
-                    .transpose()
-            })
-            .collect::<Result<_>>()
-    })?;
-    Ok((image, textures))
+    let screens: Vec<_> = parts.iter().map(|&part| device::screen(part)).collect();
+    let gpus = gpus.and_then(|gpus| gpus.of_screens(&screens));
+    let copy = |i: usize| {
+        let (part, gpu) = (parts[i], gpus.as_ref().map(|gpus| &gpus[i]));
+        let texture = copy_part(part, area, target, with_cursor, gpu)?;
+        let sent = texture.zip(gpu.cloned());
+        anyhow::Ok(sent.map(|(texture, gpu)| Sent { part, texture, gpu }))
+    };
+    let copy = &copy;
+    let sent: Vec<_> = if parts.len() == 1 {
+        vec![copy(0)?]
+    } else {
+        std::thread::scope(|scope| {
+            let work = 0..parts.len();
+            let work: Vec<_> = work.map(|i| scope.spawn(move || copy(i))).collect();
+            let failed = |_| Err(anyhow!("Could not copy the screen"));
+            work.into_iter()
+                .map(|work| work.join().unwrap_or_else(failed))
+                .collect::<Result<_>>()
+        })?
+    };
+    // Without one of them, the picture would have a hole.
+    let sent = sent.into_iter().collect::<Option<_>>();
+    Ok((image, sent.unwrap_or_default()))
 }
 
 /// The start of an image that `area` describes. Parts never overlap, so each

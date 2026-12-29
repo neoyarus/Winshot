@@ -14,14 +14,14 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HMODULE, HWND, WAIT_TIMEOUT},
+        Foundation::{HANDLE, HMODULE, HWND, POINT, WAIT_TIMEOUT},
         Graphics::{
             Direct3D::{Fxc::D3DCompile, *},
             Direct3D11::*,
             Dxgi::{Common::*, *},
             Gdi::{
                 DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
-                MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+                MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
             },
         },
         System::Threading::WaitForSingleObject,
@@ -84,10 +84,16 @@ fn bytes(blob: &ID3DBlob) -> &[u8] {
 }
 impl Gpu {
     pub(crate) fn create(driver: D3D_DRIVER_TYPE) -> Result<Self> {
+        Self::new(None, driver)
+    }
+    fn on(card: &IDXGIAdapter) -> Result<Self> {
+        Self::new(Some(card), D3D_DRIVER_TYPE_UNKNOWN)
+    }
+    fn new(card: Option<&IDXGIAdapter>, driver: D3D_DRIVER_TYPE) -> Result<Self> {
         unsafe {
             let mut device = None;
             let result = D3D11CreateDevice(
-                None,
+                card,
                 driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -217,6 +223,13 @@ impl Gpu {
             made(result, view).map(Texture)
         }
     }
+    fn card(&self) -> Result<IDXGIAdapter> {
+        unsafe { Ok(self.device.cast::<IDXGIDevice>()?.GetAdapter()?) }
+    }
+    /// A driver update or reset removes the device.
+    fn removed(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
     /// Send opaque BGRA pixels to a new texture. Works on any thread.
     pub fn upload(&self, width: u32, height: u32, pixels: &[u8]) -> Result<Texture> {
         self.texture([width, height], SCREEN, D3D11_USAGE_IMMUTABLE, pixels)
@@ -227,15 +240,25 @@ impl Gpu {
 struct State {
     gpu: Option<Gpu>,
     failed: bool,
-    /// The device of the open windows, while they are drawn with one.
-    windows: Option<Gpu>,
-    pictures: HashMap<u64, (Texture, TextureOptions)>,
+    /// Screens can be plugged into several graphics cards, and only their own can show a window
+    /// on them directly. These are the devices of the others.
+    others: Vec<Gpu>,
+    /// The devices that draw the open windows. The first one draws all that are not split.
+    windows: Vec<Gpu>,
+    pictures: HashMap<u64, Shown>,
     next: u64,
 }
+/// A texture that is not one of egui's own.
+struct Shown {
+    texture: Texture,
+    options: TextureOptions,
+    /// No other device can draw it.
+    device: ID3D11Device,
+}
 impl State {
-    fn insert(&mut self, shared: &Shared, texture: Texture, options: TextureOptions) -> Picture {
+    fn insert(&mut self, shared: &Shared, shown: Shown) -> Picture {
         self.next += 1;
-        self.pictures.insert(self.next, (texture, options));
+        self.pictures.insert(self.next, shown);
         Picture {
             id: TextureId::User(self.next),
             shared: shared.clone(),
@@ -249,9 +272,7 @@ impl Shared {
     /// Waits if another thread is creating the device.
     pub fn gpu(&self) -> Option<Gpu> {
         let mut state = self.0.lock().unwrap();
-        // A driver update or reset removes the device.
-        let removed = |gpu: &Gpu| unsafe { gpu.device.GetDeviceRemovedReason() }.is_err();
-        if state.gpu.as_ref().is_some_and(removed) {
+        if state.gpu.as_ref().is_some_and(Gpu::removed) {
             state.gpu = None;
         }
         if state.gpu.is_none() && !state.failed {
@@ -260,8 +281,42 @@ impl Shared {
         }
         state.gpu.clone()
     }
-    /// Replace an idle device. The driver keeps a lot of memory with one that
-    /// has drawn a large window.
+    /// The devices of the cards that these screens are plugged into. `None` without Direct3D.
+    pub fn of_screens(&self, screens: &[HMONITOR]) -> Option<Vec<Gpu>> {
+        let main = self.gpu()?;
+        let same = |card: &IDXGIAdapter, gpu: &Gpu| {
+            let id = |card: &IDXGIAdapter| unsafe { card.GetDesc() }.map(|desc| desc.AdapterLuid);
+            gpu.card()
+                .and_then(|own| Ok(id(&own)? == id(card)?))
+                .unwrap_or(false)
+        };
+        let cards = cards(&main.device).unwrap_or_default();
+        let find = |screen: &HMONITOR| {
+            let (card, _) = cards
+                .iter()
+                .find(|(_, outputs)| (outputs.iter()).any(|output| shows(output, *screen)))?;
+            if same(card, &main) {
+                return None;
+            }
+            let mut state = self.0.lock().unwrap();
+            state.others.retain(|gpu| !gpu.removed());
+            if let Some(gpu) = state.others.iter().find(|gpu| same(card, gpu)) {
+                return Some(gpu.clone());
+            }
+            // The first card can still draw this screen, only slower.
+            let gpu = Gpu::on(card)
+                .inspect_err(|error| {
+                    log::info!(target: "winshot_diagnostics", "A graphics card is not used: {error:#}");
+                })
+                .ok()?;
+            state.others.push(gpu.clone());
+            Some(gpu)
+        };
+        let find = |screen| find(screen).unwrap_or_else(|| main.clone());
+        Some(screens.iter().map(find).collect())
+    }
+    /// Replace idle devices. The driver keeps a lot of memory with one that has drawn a large
+    /// window.
     pub fn renew(&self) {
         let shared = self.clone();
         std::thread::spawn(move || {
@@ -269,20 +324,29 @@ impl Shared {
                 let old = shared.0.lock().unwrap().gpu.replace(gpu);
                 drop(old);
             }
+            let others = shared.0.lock().unwrap().others.clone();
+            let new = (others.iter()).filter_map(|gpu| Gpu::on(&gpu.card().ok()?).ok());
+            let new = new.collect();
+            shared.0.lock().unwrap().others = new;
         });
     }
     /// Let egui draw a texture. `None` if the windows now use another device.
     pub fn show(&self, gpu: &Gpu, texture: Texture) -> Option<Picture> {
         let mut state = self.0.lock().unwrap();
-        if state.gpu.as_ref()?.device != gpu.device {
+        if !state.windows.iter().any(|own| own.device == gpu.device) {
             return None;
         }
-        Some(state.insert(self, texture, TextureOptions::NEAREST))
+        let shown = Shown {
+            texture,
+            options: TextureOptions::NEAREST,
+            device: gpu.device.clone(),
+        };
+        Some(state.insert(self, shown))
     }
     /// Let egui draw a texture that another device shares. `None` if the windows can't.
     pub fn open(&self, handle: isize) -> Option<Picture> {
         let mut state = self.0.lock().unwrap();
-        let device = &state.windows.as_ref()?.device;
+        let device = state.windows.first()?.device.clone();
         let (mut texture, mut view) = (None::<ID3D11Texture2D>, None);
         let view = unsafe {
             let handle = HANDLE(handle as *mut _);
@@ -290,13 +354,21 @@ impl Shared {
             let result = device.CreateShaderResourceView(&texture?, None, Some(&mut view));
             made(result, view).ok()?
         };
-        Some(state.insert(self, Texture(view), TextureOptions::LINEAR))
+        let shown = Shown {
+            texture: Texture(view),
+            options: TextureOptions::LINEAR,
+            device,
+        };
+        Some(state.insert(self, shown))
     }
-    /// Create the device in the background, before the first capture needs it.
+    /// Create the devices in the background, before the first capture needs them.
     pub fn prepare(&self) {
         if !software() {
             let shared = self.clone();
-            std::thread::spawn(move || shared.gpu());
+            std::thread::spawn(move || {
+                let screens: Vec<_> = desktop::screens().into_iter().map(screen).collect();
+                shared.of_screens(&screens)
+            });
         }
     }
 }
@@ -325,6 +397,8 @@ fn software() -> bool {
 /// as the slowest of them, so each screen has its own.
 struct Pane {
     area: Region,
+    /// Which painter draws it.
+    painter: usize,
     /// The window itself, or a child of it if there are several panes.
     hwnd: HWND,
     chain: IDXGISwapChain2,
@@ -332,7 +406,8 @@ struct Pane {
     /// Signaled when the screen has taken the last frame.
     taken: Owned<HANDLE>,
     ready: bool,
-    shown: Instant,
+    /// When it was last drawn.
+    shown: Option<Instant>,
     pace: Pace,
     /// The screen with most of this pane, and when it was asked for its rate.
     screen: Option<(HMONITOR, Instant)>,
@@ -366,10 +441,12 @@ impl Pane {
     }
     /// Keep up with a window that moves to another screen, or a screen that changes its rate.
     fn measure(&mut self, device: &ID3D11Device, now: Instant) {
-        let screen = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        let screen = screen_of(self.hwnd);
         let known = self.screen.map(|(screen, _)| screen);
         if known != Some(screen) {
-            self.output = unsafe { output(device, screen) }.ok().flatten();
+            let outputs = cards(device).unwrap_or_default().into_iter();
+            let mut outputs = outputs.flat_map(|(_, outputs)| outputs);
+            self.output = outputs.find(|output| shows(output, screen));
             self.stretched = 0;
         } else if (self.screen).is_some_and(|(_, at)| now < at + Duration::from_secs(1)) {
             return;
@@ -450,7 +527,8 @@ struct Painter {
 }
 pub(super) struct Device {
     shared: Shared,
-    painter: Option<Painter>,
+    /// One for each graphics card in use. The first draws all windows that are not split.
+    painters: Vec<Painter>,
     targets: HashMap<ViewportId, Target>,
     software_only: bool,
 }
@@ -458,7 +536,7 @@ impl Device {
     pub fn new(shared: Shared) -> Self {
         Self {
             shared,
-            painter: None,
+            painters: vec![],
             targets: HashMap::new(),
             software_only: software(),
         }
@@ -480,9 +558,11 @@ impl Device {
         if result.is_err() {
             self.software_only = true;
             // Textures made for this device can't be shown either.
-            (state.gpu, state.windows) = (None, None);
+            (state.gpu, state.windows) = (None, vec![]);
         } else {
-            state.windows = self.painter.as_ref().map(|painter| painter.gpu.clone());
+            state.windows = (self.painters.iter())
+                .map(|painter| painter.gpu.clone())
+                .collect();
         }
         result.is_ok()
     }
@@ -493,43 +573,65 @@ impl Device {
         parts: &[Region],
         id: ViewportId,
     ) -> Result<()> {
-        if self.painter.is_none() {
+        if self.painters.is_empty() {
             let gpu = self.shared.gpu().context("Direct3D is unavailable")?;
-            self.painter = Some(Painter::new(gpu)?);
+            self.painters.push(Painter::new(gpu)?);
         }
-        let device = &self.painter.as_ref().unwrap().gpu.device;
         let size = size.map(|side| side.max(1));
         let panes = if parts.len() > 1 {
             let mut children = vec![];
-            let mut pane = |&area| {
-                children.push(child(hwnd, area)?);
-                Pane::new(device, children[children.len() - 1], area)
-            };
-            let panes: Result<_> = parts.iter().map(&mut pane).collect();
+            let panes = self.split(hwnd, parts, &mut children);
             if panes.is_err() {
                 discard(children);
             }
             panes?
         } else {
-            vec![Pane::new(
-                device,
-                hwnd,
-                Region::new(0, 0, size[0], size[1]),
-            )?]
+            let whole = Region::new(0, 0, size[0], size[1]);
+            vec![Pane::new(&self.painters, 0, hwnd, whole)?]
         };
         self.targets.insert(id, Target { size, panes });
         Ok(())
     }
+    /// Each part of a window is drawn by the graphics card that its screen is plugged into.
+    fn split(
+        &mut self,
+        hwnd: HWND,
+        parts: &[Region],
+        children: &mut Vec<HWND>,
+    ) -> Result<Vec<Pane>> {
+        for &area in parts {
+            children.push(child(hwnd, area)?);
+        }
+        let screens: Vec<_> = children.iter().copied().map(screen_of).collect();
+        let cards = self.shared.of_screens(&screens);
+        let cards = cards.context("Direct3D is unavailable")?;
+        let mut panes = vec![];
+        for ((&area, &child), card) in parts.iter().zip(&*children).zip(cards) {
+            let own = |painter: &Painter| painter.gpu.device == card.device;
+            let painter = match self.painters.iter().position(own) {
+                Some(painter) => painter,
+                None => {
+                    self.painters.push(Painter::new(card)?);
+                    self.painters.len() - 1
+                }
+            };
+            panes.push(Pane::new(&self.painters, painter, child, area)?);
+        }
+        Ok(panes)
+    }
     /// Follow a window's new size. Returns false if it has several panes and must be attached again.
     pub fn resize(&mut self, id: ViewportId, width: u32, height: u32) -> bool {
-        let (Some(painter), Some(target)) = (&self.painter, self.targets.get_mut(&id)) else {
+        let (Some(painter), Some(target)) = (self.painters.first(), self.targets.get_mut(&id))
+        else {
             return true;
         };
         if target.size == [width, height] || width == 0 || height == 0 {
             return true;
         }
         // Resizing fails while anything refers to the old buffers.
-        unsafe { painter.context.ClearState() };
+        for painter in &self.painters {
+            unsafe { painter.context.ClearState() };
+        }
         let target = self.targets.remove(&id).unwrap();
         let pane = match <[Pane; 1]>::try_from(target.panes) {
             Ok([pane]) => pane,
@@ -557,11 +659,9 @@ impl Device {
         if target.panes[0].ready {
             return true;
         }
-        if let Some(painter) = &self.painter {
-            let now = Instant::now();
-            for pane in &mut target.panes {
-                pane.measure(&painter.gpu.device, now);
-            }
+        let now = Instant::now();
+        for pane in &mut target.panes {
+            pane.measure(&self.painters[pane.painter].gpu.device, now);
         }
         let pane = &mut target.panes[0];
         if pane.correction == Correction::Next && pane.correct() {
@@ -610,30 +710,40 @@ impl Device {
         textures: &egui::TexturesDelta,
         predicted: bool,
     ) -> Result<Option<Duration>> {
-        let (Some(painter), Some(target)) = (&mut self.painter, self.targets.get_mut(&id)) else {
+        let Some(target) = self.targets.get_mut(&id) else {
             return Ok(None);
         };
-        for (id, change) in &textures.set {
-            painter.update(*id, change)?;
+        let own = |i: &usize| target.panes.iter().any(|pane| pane.painter == *i);
+        let own: Vec<_> = (0..self.painters.len()).filter(own).collect();
+        for &i in &own {
+            for (id, change) in &textures.set {
+                self.painters[i].update(*id, change)?;
+            }
         }
         let state = self.shared.0.lock().unwrap();
-        let meshes = painter.load(target.size, pixels_per_point, primitives)?;
+        let mut loaded = vec![None; self.painters.len()];
         let mut behind = None;
         for (i, pane) in target.panes.iter_mut().enumerate() {
             // The other screens follow, each at its own rate.
-            let early = i > 0 && pane.shown.elapsed() < pane.pace.period.mul_f32(0.75);
+            let since = pane.shown.map(|shown| shown.elapsed());
+            let early = i > 0 && since.is_some_and(|t| t < pane.pace.period.mul_f32(0.75));
             if early || !pane.ready(Duration::ZERO) {
                 // A screen that is turned off may not take frames at all, so ask less and less.
-                let wait = pane.shown.elapsed().max(Duration::from_millis(4));
+                let wait = since.unwrap_or_default().max(Duration::from_millis(4));
                 behind = Some(behind.map_or(wait, |other: Duration| other.min(wait)));
                 continue;
+            }
+            let painter = &mut self.painters[pane.painter];
+            let meshes = &mut loaded[pane.painter];
+            if meshes.is_none() {
+                *meshes = Some(painter.load(target.size, pixels_per_point, primitives)?);
             }
             painter.draw(
                 &pane.view,
                 target.size,
                 pane.area,
                 pixels_per_point,
-                &meshes,
+                meshes.as_ref().unwrap(),
                 &state.pictures,
             )?;
             if let Correction::Now(_) = pane.correction {
@@ -645,8 +755,9 @@ impl Device {
                     pane.correction = Correction::Next;
                 }
             }
-            (pane.ready, pane.shown) = (false, Instant::now());
-            pane.pace.drawn(pane.shown);
+            let now = Instant::now();
+            (pane.ready, pane.shown) = (false, Some(now));
+            pane.pace.drawn(now);
             let mut shown = DXGI_FRAME_STATISTICS_MEDIA::default();
             let media = pane.chain.cast::<IDXGISwapChainMedia>();
             if media.is_ok_and(|m| unsafe { m.GetFrameStatisticsMedia(&mut shown) }.is_ok()) {
@@ -654,14 +765,12 @@ impl Device {
             }
         }
         drop(state);
-        for id in &textures.free {
-            painter.textures.remove(id);
-        }
+        self.free(&textures.free);
         Ok(behind)
     }
     pub fn free<'a>(&mut self, textures: impl IntoIterator<Item = &'a TextureId>) {
-        if let Some(painter) = &mut self.painter {
-            for id in textures {
+        for id in textures {
+            for painter in &mut self.painters {
                 painter.textures.remove(id);
             }
         }
@@ -670,18 +779,20 @@ impl Device {
     pub fn keep(&mut self, windows: &ViewportIdSet) {
         let before = self.targets.len();
         self.targets.retain(|id, _| windows.contains(id));
-        if let Some(painter) = &self.painter
-            && self.targets.len() < before
-        {
-            // A swap chain is destroyed only once the context lets go of it.
-            unsafe {
-                painter.context.ClearState();
-                painter.context.Flush();
+        if self.targets.len() < before {
+            for painter in &self.painters {
+                // A swap chain is destroyed only once the context lets go of it.
+                unsafe {
+                    painter.context.ClearState();
+                    painter.context.Flush();
+                }
             }
         }
         if self.targets.is_empty() {
-            self.painter = None;
-            self.shared.0.lock().unwrap().windows = None;
+            self.painters.clear();
+            self.shared.0.lock().unwrap().windows.clear();
+        } else if (self.targets.values().flat_map(|t| &t.panes)).all(|pane| pane.painter == 0) {
+            self.painters.truncate(1);
         }
     }
 }
@@ -779,17 +890,29 @@ impl Pace {
         }
     }
 }
-unsafe fn output(device: &ID3D11Device, screen: HMONITOR) -> Result<Option<IDXGIOutput>> {
+/// All graphics cards and the screens that are plugged into them. `device` can be on any of them.
+fn cards(device: &ID3D11Device) -> Result<Vec<(IDXGIAdapter, Vec<IDXGIOutput>)>> {
     unsafe {
         let mut factory: IDXGIFactory1 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
         if !factory.IsCurrent().as_bool() {
+            // Only a new factory notices that a screen was added or changed.
             factory = CreateDXGIFactory1()?;
         }
-        let adapters = (0..).map_while(|i| factory.EnumAdapters1(i).ok());
-        let mut outputs =
-            adapters.flat_map(|adapter| (0..).map_while(move |i| adapter.EnumOutputs(i).ok()));
-        Ok(outputs.find(|output| output.GetDesc().is_ok_and(|desc| desc.Monitor == screen)))
+        let outputs = |card: &IDXGIAdapter| (0..).map_while(|i| card.EnumOutputs(i).ok()).collect();
+        let cards = (0..).map_while(|i| factory.EnumAdapters(i).ok());
+        Ok(cards.map(|card| (card.clone(), outputs(&card))).collect())
     }
+}
+fn shows(output: &IDXGIOutput, screen: HMONITOR) -> bool {
+    unsafe { output.GetDesc() }.is_ok_and(|desc| desc.Monitor == screen)
+}
+fn screen_of(window: HWND) -> HMONITOR {
+    unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) }
+}
+/// The screen in the middle of an area.
+pub fn screen(area: Region) -> HMONITOR {
+    let (x, y) = area.center();
+    unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }
 }
 fn refresh_rate(screen: HMONITOR) -> f64 {
     let mut info = MONITORINFOEXW::default();
@@ -817,7 +940,8 @@ const WAITABLE: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITAB
 const TEARING: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
 impl Pane {
-    fn new(device: &ID3D11Device, hwnd: HWND, area: Region) -> Result<Self> {
+    fn new(painters: &[Painter], painter: usize, hwnd: HWND, area: Region) -> Result<Self> {
+        let device = &painters[painter].gpu.device;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: area.w,
             Height: area.h,
@@ -846,12 +970,13 @@ impl Pane {
             chain.SetMaximumFrameLatency(1)?;
             Ok(Self {
                 area,
+                painter,
                 hwnd,
                 view: view(device, &chain)?,
                 taken: Owned::new(chain.GetFrameLatencyWaitableObject()),
                 chain,
                 ready: false,
-                shown: Instant::now(),
+                shown: None,
                 pace: Pace::default(),
                 screen: None,
                 output: None,
@@ -1064,7 +1189,7 @@ impl Painter {
         area: Region,
         scale: f32,
         meshes: &[(egui::Rect, &egui::Mesh)],
-        pictures: &HashMap<u64, (Texture, TextureOptions)>,
+        pictures: &HashMap<u64, Shown>,
     ) -> Result<()> {
         let context = self.context.clone();
         let buffers = self.vertices.as_ref().zip(self.indices.as_ref());
@@ -1095,10 +1220,11 @@ impl Painter {
         let (mut first, mut base) = (0, 0);
         for (clip, mesh) in meshes {
             let found = match mesh.texture_id {
-                TextureId::User(id) => pictures.get(&id),
-                id => self.textures.get(&id),
+                TextureId::User(id) => (pictures.get(&id))
+                    .filter(|shown| shown.device == self.gpu.device)
+                    .map(|shown| (&shown.texture.0, shown.options)),
+                id => (self.textures.get(&id)).map(|(texture, options)| (&texture.0, *options)),
             };
-            let found = found.map(|(texture, options)| (&texture.0, *options));
             let side = |v: f32, from: i32, length: u32| {
                 ((v * scale).round() as i32 - from).clamp(0, length as i32)
             };
@@ -1205,7 +1331,7 @@ mod tests {
         size: [u32; 2],
         scale: f32,
         shapes: &[ClippedPrimitive],
-        pictures: &HashMap<u64, (Texture, TextureOptions)>,
+        pictures: &HashMap<u64, Shown>,
     ) -> Vec<[u8; 4]> {
         let whole = Region::new(0, 0, size[0], size[1]);
         render_part(painter, size, whole, scale, shapes, pictures)
@@ -1216,7 +1342,7 @@ mod tests {
         area: Region,
         scale: f32,
         shapes: &[ClippedPrimitive],
-        pictures: &HashMap<u64, (Texture, TextureOptions)>,
+        pictures: &HashMap<u64, Shown>,
     ) -> Vec<[u8; 4]> {
         let device = painter.gpu.device.clone();
         let mut desc = D3D11_TEXTURE2D_DESC {
@@ -1439,6 +1565,37 @@ mod tests {
         }
     }
     #[test]
+    fn a_card_only_draws_pictures_in_its_own_memory() {
+        let gpus = [0; 2].map(|_| Gpu::create(D3D_DRIVER_TYPE_WARP).unwrap());
+        let mut painters = gpus
+            .each_ref()
+            .map(|gpu| Painter::new(gpu.clone()).unwrap());
+        // The left half is on the first card and the right half on the second.
+        let colors = [[10, 20, 230, 255], [240, 30, 15, 255]];
+        let shown = |i: usize| Shown {
+            texture: gpus[i].upload(1, 1, &colors[i]).unwrap(),
+            options: TextureOptions::NEAREST,
+            device: gpus[i].device.clone(),
+        };
+        let pictures = HashMap::from([(0, shown(0)), (1, shown(1))]);
+        let shapes = [0, 1].map(|i| {
+            let area = Rect::from_min_size(pos2(i as f32 * 8., 0.), vec2(8., 8.));
+            let mut mesh = egui::Mesh::with_texture(TextureId::User(i));
+            mesh.add_rect_with_uv(area, crate::style::UV, Color32::WHITE);
+            ClippedPrimitive {
+                clip_rect: area,
+                primitive: Primitive::Mesh(mesh),
+            }
+        });
+        for (i, painter) in painters.iter_mut().enumerate() {
+            let pixels = render(painter, [16, 8], 1., &shapes, &pictures);
+            let [b, g, r, a] = colors[i];
+            for (at, pixel) in pixels.iter().enumerate() {
+                assert_eq!(*pixel == [r, g, b, a], at % 16 / 8 == i, "{at} on card {i}");
+            }
+        }
+    }
+    #[test]
     fn draws_screen_pixels_exactly() {
         let gpu = Gpu::create(D3D_DRIVER_TYPE_WARP).unwrap();
         let mut painter = Painter::new(gpu.clone()).unwrap();
@@ -1447,7 +1604,12 @@ mod tests {
             .map(|i| [i as u8, (i / 7) as u8, (i * 5) as u8, 255])
             .collect();
         let texture = gpu.upload(w, h, screen.as_flattened()).unwrap();
-        let pictures = HashMap::from([(1, (texture, TextureOptions::NEAREST))]);
+        let shown = Shown {
+            texture,
+            options: TextureOptions::NEAREST,
+            device: gpu.device.clone(),
+        };
+        let pictures = HashMap::from([(1, shown)]);
         let area = Rect::from_min_size(pos2(0., 0.), vec2(w as f32, h as f32));
         let mut mesh = egui::Mesh::with_texture(TextureId::User(1));
         mesh.add_rect_with_uv(area, crate::style::UV, Color32::WHITE);

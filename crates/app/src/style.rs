@@ -2,8 +2,8 @@
 //! inspectors. Let the image own the contrast. Violet marks the active tool,
 //! resize handles and primary action, and red is reserved for recording.
 use crate::{
-    host::device::{Gpu, Picture, Shared, Texture},
-    platform::desktop::Region,
+    host::device::{Picture, Shared},
+    platform::desktop::{Region, Sent},
 };
 use egui::{self, *};
 use image::RgbaImage;
@@ -271,19 +271,17 @@ impl Tiles {
         Self(tiles)
     }
     /// Use textures that already are on the GPU, if the windows can draw them.
-    pub fn shown(
-        gpu: &Gpu,
-        current: &Shared,
-        sent: Vec<(Region, Texture)>,
-        all: Region,
-    ) -> Option<Self> {
+    pub fn shown(current: &Shared, sent: Vec<Sent>, all: Region) -> Option<Self> {
+        if sent.is_empty() {
+            return None;
+        }
         let (w, h) = (all.w as f32, all.h as f32);
-        let tile = |(r, texture): (Region, Texture)| {
+        let tile = |Sent { part, texture, gpu }| {
             let uv = Rect::from_min_max(
-                pos2(r.x as f32 / w, r.y as f32 / h),
-                pos2(r.right() as f32 / w, r.bottom() as f32 / h),
+                pos2(part.x as f32 / w, part.y as f32 / h),
+                pos2(part.right() as f32 / w, part.bottom() as f32 / h),
             );
-            Some((uv, Tile::Sent(current.show(gpu, texture)?)))
+            Some((uv, Tile::Sent(current.show(&gpu, texture)?)))
         };
         sent.into_iter().map(tile).collect::<Option<_>>().map(Self)
     }
