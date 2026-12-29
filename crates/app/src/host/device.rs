@@ -1,5 +1,6 @@
 //! Draws egui with Direct3D 11. A device stays ready between captures. Direct3D 12 also works, but AMD's driver then treats Winshot as a game: with
 //! Anti-Lag or Enhanced Sync turned on, it ignores vertical sync and keeps a processor core busy.
+use crate::platform::desktop::Region;
 use anyhow::{Context as _, Result};
 use egui::{
     ImageData, TextureFilter, TextureId, TextureOptions, TextureWrapMode, ViewportId,
@@ -9,17 +10,26 @@ use egui::{
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HMODULE, HWND},
+        Foundation::{HANDLE, HMODULE, HWND, WAIT_TIMEOUT},
         Graphics::{
             Direct3D::{Fxc::D3DCompile, *},
             Direct3D11::*,
             Dxgi::{Common::*, *},
+            Gdi::{
+                DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
+                MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+            },
+        },
+        System::Threading::WaitForSingleObject,
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD, WS_DISABLED, WS_VISIBLE,
         },
     },
-    core::{Interface, PCSTR, s},
+    core::{Interface, Owned, PCSTR, PCWSTR, s, w},
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 
@@ -88,7 +98,6 @@ impl Gpu {
                 None,
             );
             let device = made(result, device)?;
-            device.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
             let threads = device.GetImmediateContext()?.cast::<ID3D11Multithread>()?;
             let _ = threads.SetMultithreadProtected(true);
             let windows = include_str!("shader.hlsl");
@@ -312,10 +321,46 @@ fn software() -> bool {
     session_zero || std::env::var_os("WINSHOT_SOFTWARE").is_some()
 }
 
-struct Target {
-    chain: IDXGISwapChain1,
+/// The part of a window on one screen. A swap chain that covers several screens is only as fast
+/// as the slowest of them, so each screen has its own.
+struct Pane {
+    area: Region,
+    /// The window itself, or a child of it if there are several panes.
+    hwnd: HWND,
+    chain: IDXGISwapChain2,
     view: ID3D11RenderTargetView,
+    /// Signaled when the screen has taken the last frame.
+    taken: Owned<HANDLE>,
+    ready: bool,
+    shown: Instant,
+    pace: Pace,
+    /// The screen with most of this pane, and when it was asked for its rate.
+    screen: Option<(HMONITOR, Instant)>,
+    output: Option<IDXGIOutput>,
+}
+impl Pane {
+    /// Whether the next frame will not have to wait behind another.
+    fn ready(&mut self, limit: Duration) -> bool {
+        let wait = || unsafe { WaitForSingleObject(*self.taken, limit.as_millis() as u32) };
+        self.ready = self.ready || wait() != WAIT_TIMEOUT;
+        self.ready
+    }
+    /// Keep up with a window that moves to another screen, or a screen that changes its rate.
+    fn measure(&mut self, device: &ID3D11Device, now: Instant) {
+        let screen = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        let known = self.screen.map(|(screen, _)| screen);
+        if known != Some(screen) {
+            self.output = unsafe { output(device, screen) }.ok().flatten();
+        } else if (self.screen).is_some_and(|(_, at)| now < at + Duration::from_secs(1)) {
+            return;
+        }
+        self.screen = Some((screen, now));
+        self.pace.period = Duration::from_secs_f64(1. / refresh_rate(screen));
+    }
+}
+struct Target {
     size: [u32; 2],
+    panes: Vec<Pane>,
 }
 struct Buffer {
     raw: ID3D11Buffer,
@@ -346,18 +391,19 @@ impl Device {
             software_only: software(),
         }
     }
-    /// Draw this window with Direct3D. Returns false if it has to use GDI, as
-    /// on some virtual displays.
+    /// Draw this window with Direct3D. `parts` are its areas on different screens. Returns false
+    /// if it has to use GDI, as on some virtual displays.
     pub fn attach(
         &mut self,
         hwnd: windows_sys::Win32::Foundation::HWND,
         size: [u32; 2],
+        parts: &[Region],
         id: ViewportId,
     ) -> bool {
         if self.software_only {
             return false;
         }
-        let result = self.try_attach(HWND(hwnd), size, id);
+        let result = self.try_attach(HWND(hwnd), size, parts, id);
         let mut state = self.shared.0.lock().unwrap();
         if result.is_err() {
             self.software_only = true;
@@ -368,99 +414,142 @@ impl Device {
         }
         result.is_ok()
     }
-    fn try_attach(&mut self, hwnd: HWND, size: [u32; 2], id: ViewportId) -> Result<()> {
+    fn try_attach(
+        &mut self,
+        hwnd: HWND,
+        size: [u32; 2],
+        parts: &[Region],
+        id: ViewportId,
+    ) -> Result<()> {
         if self.painter.is_none() {
             let gpu = self.shared.gpu().context("Direct3D is unavailable")?;
             self.painter = Some(Painter::new(gpu)?);
         }
         let device = &self.painter.as_ref().unwrap().gpu.device;
-        let [width, height] = size.map(|side| side.max(1));
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: width,
-            Height: height,
-            Format: SCREEN,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: DXGI_SCALING_NONE,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            ..Default::default()
+        let size = size.map(|side| side.max(1));
+        let panes = if parts.len() > 1 {
+            let mut children = vec![];
+            let mut pane = |&area| {
+                children.push(child(hwnd, area)?);
+                Pane::new(device, children[children.len() - 1], area)
+            };
+            let panes: Result<_> = parts.iter().map(&mut pane).collect();
+            if panes.is_err() {
+                discard(children);
+            }
+            panes?
+        } else {
+            vec![Pane::new(
+                device,
+                hwnd,
+                Region::new(0, 0, size[0], size[1]),
+            )?]
         };
-        unsafe {
-            let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
-            let chain = factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)?;
-            factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
-            let view = view(device, &chain)?;
-            let size = [width, height];
-            self.targets.insert(id, Target { chain, view, size });
-        }
+        self.targets.insert(id, Target { size, panes });
         Ok(())
     }
-    pub fn resize(&mut self, id: ViewportId, width: u32, height: u32) {
-        let (Some(painter), Some(target)) = (&self.painter, self.targets.remove(&id)) else {
-            return;
+    /// Follow a window's new size. Returns false if it has several panes and must be attached again.
+    pub fn resize(&mut self, id: ViewportId, width: u32, height: u32) -> bool {
+        let (Some(painter), Some(target)) = (&self.painter, self.targets.get_mut(&id)) else {
+            return true;
         };
-        let Target {
-            chain,
-            view: old,
-            size,
-        } = target;
-        if size == [width, height] || width == 0 || height == 0 {
-            self.targets.insert(
-                id,
-                Target {
-                    chain,
-                    view: old,
-                    size,
-                },
-            );
-            return;
+        if target.size == [width, height] || width == 0 || height == 0 {
+            return true;
         }
-        unsafe {
-            // Resizing fails while anything refers to the old buffers.
-            painter.context.ClearState();
-            drop(old);
-            let flags = DXGI_SWAP_CHAIN_FLAG(0);
-            let resized = chain.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, flags);
-            if resized.is_ok()
-                && let Ok(view) = view(&painter.gpu.device, &chain)
-            {
-                let size = [width, height];
-                self.targets.insert(id, Target { chain, view, size });
+        // Resizing fails while anything refers to the old buffers.
+        unsafe { painter.context.ClearState() };
+        let target = self.targets.remove(&id).unwrap();
+        let pane = match <[Pane; 1]>::try_from(target.panes) {
+            Ok([pane]) => pane,
+            Err(panes) => {
+                discard(panes.iter().map(|pane| pane.hwnd));
+                return false;
             }
+        };
+        if let Ok(pane) = pane.resized(&painter.gpu.device, width, height) {
+            let (size, panes) = ([width, height], vec![pane]);
+            self.targets.insert(id, Target { size, panes });
         }
+        true
     }
+    /// Wait for the best moment to draw for the screen at this point of the window. Returns false
+    /// if that took time, in which the pointer has moved on: read the input first, then draw.
+    pub fn ready(&mut self, id: ViewportId, (x, y): (i32, i32)) -> bool {
+        let Some(target) = self.targets.get_mut(&id) else {
+            return true;
+        };
+        let at = target.panes.iter().position(|p| p.area.contains(x, y));
+        // This screen is also the first to be drawn.
+        target.panes.swap(0, at.unwrap_or(0));
+        let pane = &mut target.panes[0];
+        if pane.ready {
+            return true;
+        }
+        let now = Instant::now();
+        if let Some(painter) = &self.painter {
+            pane.measure(&painter.gpu.device, now);
+        }
+        let waited = !pane.ready(Duration::ZERO);
+        if waited {
+            pane.ready(PATIENCE);
+            pane.ready = true;
+        }
+        let taken = Instant::now();
+        let mut clock = waited.then_some(Clock::Taken);
+        if pane.pace.early(taken) {
+            // Some drivers take a frame long before they show it.
+            clock = (pane.output.as_ref())
+                .and_then(|output| unsafe { output.WaitForVBlank() }.ok())
+                .map(|()| Clock::Refresh);
+        }
+        let now = Instant::now();
+        let wait = pane.pace.start(now, clock) - now;
+        std::thread::sleep(wait);
+        clock.is_none() && wait.is_zero()
+    }
+    /// Returns when to paint again if a slower screen still shows an older frame.
     pub fn paint(
         &mut self,
         id: ViewportId,
         pixels_per_point: f32,
         primitives: &[ClippedPrimitive],
         textures: &egui::TexturesDelta,
-    ) -> Result<()> {
-        let (Some(painter), Some(target)) = (&mut self.painter, self.targets.get(&id)) else {
-            return Ok(());
+    ) -> Result<Option<Duration>> {
+        let (Some(painter), Some(target)) = (&mut self.painter, self.targets.get_mut(&id)) else {
+            return Ok(None);
         };
         for (id, change) in &textures.set {
             painter.update(*id, change)?;
         }
         let state = self.shared.0.lock().unwrap();
-        painter.draw(
-            &target.view,
-            target.size,
-            pixels_per_point,
-            primitives,
-            &state.pictures,
-        )?;
+        let meshes = painter.load(target.size, pixels_per_point, primitives)?;
+        let mut behind = None;
+        for (i, pane) in target.panes.iter_mut().enumerate() {
+            // The other screens follow, each at its own rate.
+            let early = i > 0 && pane.shown.elapsed() < pane.pace.period.mul_f32(0.75);
+            if early || !pane.ready(Duration::ZERO) {
+                // A screen that is turned off may not take frames at all, so ask less and less.
+                let wait = pane.shown.elapsed().max(Duration::from_millis(4));
+                behind = Some(behind.map_or(wait, |other: Duration| other.min(wait)));
+                continue;
+            }
+            painter.draw(
+                &pane.view,
+                target.size,
+                pane.area,
+                pixels_per_point,
+                &meshes,
+                &state.pictures,
+            )?;
+            unsafe { pane.chain.Present(1, DXGI_PRESENT(0)).ok()? };
+            (pane.ready, pane.shown) = (false, Instant::now());
+            pane.pace.drawn(pane.shown);
+        }
         drop(state);
         for id in &textures.free {
             painter.textures.remove(id);
         }
-        unsafe { target.chain.Present(1, DXGI_PRESENT(0)).ok()? };
-        Ok(())
+        Ok(behind)
     }
     pub fn free<'a>(&mut self, textures: impl IntoIterator<Item = &'a TextureId>) {
         if let Some(painter) = &mut self.painter {
@@ -488,7 +577,205 @@ impl Device {
         }
     }
 }
-unsafe fn view(device: &ID3D11Device, chain: &IDXGISwapChain1) -> Result<ID3D11RenderTargetView> {
+/// What just told that the screen can take a frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Clock {
+    /// It has taken the last one. Windows can do that at another time than the screen refreshes.
+    Taken,
+    /// It has refreshed.
+    Refresh,
+}
+/// Chooses when to draw a frame. The later that is, the closer the picture is to the pointer. But
+/// a frame that is not done in time is only shown a whole refresh later.
+struct Pace {
+    /// The time between two refreshes.
+    period: Duration,
+    /// How long before it is due a frame should be done.
+    spare: Duration,
+    /// How long a frame takes, going by the slowest of the last few.
+    cost: Duration,
+    started: Option<Instant>,
+    drawn: Instant,
+    last: Option<(Instant, Clock)>,
+    /// When the last frame is taken.
+    due: Option<Instant>,
+}
+/// The graphics card finishes a frame in this time, and Windows needs some of it too.
+const SPARE: Duration = Duration::from_millis(3);
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            period: Duration::from_secs_f64(1. / 60.),
+            spare: SPARE,
+            cost: Duration::ZERO,
+            started: None,
+            drawn: Instant::now(),
+            last: None,
+            due: None,
+        }
+    }
+}
+impl Pace {
+    /// Whether it is too soon for the last frame to be on the screen.
+    fn early(&self, now: Instant) -> bool {
+        now + self.period / 10 < self.due.unwrap_or(self.drawn + self.period)
+    }
+    /// When to start drawing. The screen can take a frame `now`, which is news if there is a clock.
+    fn start(&mut self, now: Instant, clock: Option<Clock>) -> Instant {
+        if let Some(clock) = clock {
+            let same = self.last.is_some_and(|(_, last)| last == clock);
+            let late = |due| now > due + self.period / 2;
+            self.spare = if same && self.due.is_some_and(late) {
+                (self.spare + SPARE / 2).min(self.period)
+            } else {
+                SPARE.max(self.spare.saturating_sub(Duration::from_micros(1)))
+            };
+            self.last = Some((now, clock));
+        }
+        // After a longer break, the screen's rhythm is unknown.
+        let recent = |(at, _): &(Instant, Clock)| now < *at + 4 * self.period;
+        self.due = (self.last.filter(recent)).map(|(at, _)| at + self.period);
+        let mut start = now;
+        if let Some(due) = &mut self.due {
+            let lead = self.spare + self.cost;
+            while clock.is_none() && *due < now + lead {
+                *due += self.period;
+            }
+            start = now.max(*due - lead);
+        }
+        self.started = Some(start);
+        start
+    }
+    fn drawn(&mut self, now: Instant) {
+        self.drawn = now;
+        // Another screen may have set the pace.
+        if let Some(started) = self.started.take() {
+            let cost = (now - started).min(self.period);
+            self.cost = cost.max(self.cost * 7 / 8);
+        }
+        while let Some(due) = self.due.as_mut().filter(|due| **due <= now) {
+            *due += self.period;
+        }
+    }
+}
+unsafe fn output(device: &ID3D11Device, screen: HMONITOR) -> Result<Option<IDXGIOutput>> {
+    unsafe {
+        let mut factory: IDXGIFactory1 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+        if !factory.IsCurrent().as_bool() {
+            factory = CreateDXGIFactory1()?;
+        }
+        let adapters = (0..).map_while(|i| factory.EnumAdapters1(i).ok());
+        let mut outputs =
+            adapters.flat_map(|adapter| (0..).map_while(move |i| adapter.EnumOutputs(i).ok()));
+        Ok(outputs.find(|output| output.GetDesc().is_ok_and(|desc| desc.Monitor == screen)))
+    }
+}
+fn refresh_rate(screen: HMONITOR) -> f64 {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let name = PCWSTR(info.szDevice.as_ptr());
+    unsafe {
+        let _ = GetMonitorInfoW(screen, (&raw mut info).cast());
+        let _ = EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode);
+    }
+    match mode.dmDisplayFrequency {
+        // 0 and 1 stand for the hardware's default.
+        0 | 1 => 60.,
+        rate => rate.into(),
+    }
+}
+
+/// A frame is normally taken within one refresh.
+const PATIENCE: Duration = Duration::from_millis(100);
+const FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+impl Pane {
+    fn new(device: &ID3D11Device, hwnd: HWND, area: Region) -> Result<Self> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: area.w,
+            Height: area.h,
+            Format: SCREEN,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_NONE,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: FLAGS.0 as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+            let chain = factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)?;
+            factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
+            let chain: IDXGISwapChain2 = chain.cast()?;
+            chain.SetMaximumFrameLatency(1)?;
+            Ok(Self {
+                area,
+                hwnd,
+                view: view(device, &chain)?,
+                taken: Owned::new(chain.GetFrameLatencyWaitableObject()),
+                chain,
+                ready: false,
+                shown: Instant::now(),
+                pace: Pace::default(),
+                screen: None,
+                output: None,
+            })
+        }
+    }
+    fn resized(self, device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let Self { view: old, .. } = self;
+        drop(old);
+        unsafe {
+            (self.chain).ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, FLAGS)?;
+            Ok(Self {
+                area: Region::new(0, 0, width, height),
+                view: view(device, &self.chain)?,
+                ..self
+            })
+        }
+    }
+}
+/// A window for one pane. Windows passes the mouse input of a disabled child on to its parent.
+fn child(parent: HWND, area: Region) -> Result<HWND> {
+    let style = WS_CHILD | WS_VISIBLE | WS_DISABLED;
+    let (x, y, w, h) = (area.x, area.y, area.w as i32, area.h as i32);
+    let extra = WINDOW_EX_STYLE(0);
+    let parent = Some(parent);
+    unsafe {
+        let child = CreateWindowExW(
+            extra,
+            w!("STATIC"),
+            None,
+            style,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            None,
+            None,
+            None,
+        );
+        Ok(child?)
+    }
+}
+/// Close the children of a window that stays open. Otherwise they close with it.
+fn discard(children: impl IntoIterator<Item = HWND>) {
+    for child in children {
+        let _ = unsafe { DestroyWindow(child) };
+    }
+}
+unsafe fn view(device: &ID3D11Device, chain: &IDXGISwapChain2) -> Result<ID3D11RenderTargetView> {
     unsafe {
         let buffer: ID3D11Texture2D = chain.GetBuffer(0)?;
         let mut view = None;
@@ -580,14 +867,13 @@ impl Painter {
         self.samplers.insert(options, sampler.clone());
         Ok(sampler)
     }
-    fn draw(
+    /// Send a window's shapes to the graphics card.
+    fn load<'a>(
         &mut self,
-        view: &ID3D11RenderTargetView,
-        [width, height]: [u32; 2],
+        size: [u32; 2],
         scale: f32,
-        primitives: &[ClippedPrimitive],
-        pictures: &HashMap<u64, (Texture, TextureOptions)>,
-    ) -> Result<()> {
+        primitives: &'a [ClippedPrimitive],
+    ) -> Result<Vec<(egui::Rect, &'a egui::Mesh)>> {
         let meshes: Vec<_> = primitives
             .iter()
             .filter_map(|p| match &p.primitive {
@@ -595,40 +881,61 @@ impl Painter {
                 _ => None,
             })
             .collect();
-        let size = [width as f32 / scale, height as f32 / scale, 0., 0.];
-        let context = self.context.clone();
-        fill(&context, &self.screen, [&size[..]].into_iter())?;
+        let [width, height] = size.map(|side| side as f32 / scale);
+        fill(
+            &self.context,
+            &self.screen,
+            [&[width, height, 0., 0.][..]].into_iter(),
+        )?;
         let device = &self.gpu.device;
         let count = meshes.iter().map(|(_, m)| m.vertices.len()).sum();
         let vertices = room::<Vertex>(device, &mut self.vertices, count, D3D11_BIND_VERTEX_BUFFER)?;
         fill(
-            &context,
+            &self.context,
             &vertices,
             meshes.iter().map(|(_, m)| &m.vertices[..]),
         )?;
         let count = meshes.iter().map(|(_, m)| m.indices.len()).sum();
         let indices = room::<u32>(device, &mut self.indices, count, D3D11_BIND_INDEX_BUFFER)?;
         fill(
-            &context,
+            &self.context,
             &indices,
             meshes.iter().map(|(_, m)| &m.indices[..]),
         )?;
+        Ok(meshes)
+    }
+    /// Draw the `area` of a window of this size. Its shapes must have been loaded.
+    fn draw(
+        &mut self,
+        view: &ID3D11RenderTargetView,
+        size: [u32; 2],
+        area: Region,
+        scale: f32,
+        meshes: &[(egui::Rect, &egui::Mesh)],
+        pictures: &HashMap<u64, (Texture, TextureOptions)>,
+    ) -> Result<()> {
+        let context = self.context.clone();
+        let buffers = self.vertices.as_ref().zip(self.indices.as_ref());
+        let (vertices, indices) = buffers.context("Nothing was loaded")?;
         unsafe {
             context.OMSetRenderTargets(Some(&[Some(view.clone())]), None);
             context.ClearRenderTargetView(view, &[0.06, 0.06, 0.07, 1.]);
             context.OMSetBlendState(&self.gpu.blend, None, u32::MAX);
             context.RSSetState(&self.gpu.raster);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: width as f32,
-                Height: height as f32,
+                TopLeftX: -area.x as f32,
+                TopLeftY: -area.y as f32,
+                Width: size[0] as f32,
+                Height: size[1] as f32,
                 MaxDepth: 1.,
                 ..Default::default()
             }]));
             context.IASetInputLayout(&self.gpu.layout);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             let stride = size_of::<Vertex>() as u32;
-            context.IASetVertexBuffers(0, 1, Some(&Some(vertices)), Some(&stride), Some(&0));
-            context.IASetIndexBuffer(&indices, DXGI_FORMAT_R32_UINT, 0);
+            let vertices = Some(vertices.raw.clone());
+            context.IASetVertexBuffers(0, 1, Some(&vertices), Some(&stride), Some(&0));
+            context.IASetIndexBuffer(&indices.raw, DXGI_FORMAT_R32_UINT, 0);
             context.VSSetShader(&self.gpu.vertex, None);
             context.VSSetConstantBuffers(0, Some(&[Some(self.screen.clone())]));
             context.PSSetShader(&self.gpu.pixel, None);
@@ -640,21 +947,23 @@ impl Painter {
                 id => self.textures.get(&id),
             };
             let found = found.map(|(texture, options)| (&texture.0, *options));
-            let side = |v: f32, max: u32| ((v * scale).round() as u32).min(max) as i32;
-            let area = windows::Win32::Foundation::RECT {
-                left: side(clip.min.x, width),
-                top: side(clip.min.y, height),
-                right: side(clip.max.x, width),
-                bottom: side(clip.max.y, height),
+            let side = |v: f32, from: i32, length: u32| {
+                ((v * scale).round() as i32 - from).clamp(0, length as i32)
+            };
+            let cut = windows::Win32::Foundation::RECT {
+                left: side(clip.min.x, area.x, area.w),
+                top: side(clip.min.y, area.y, area.h),
+                right: side(clip.max.x, area.x, area.w),
+                bottom: side(clip.max.y, area.y, area.h),
             };
             if let Some((texture, options)) = found
-                && area.left < area.right
-                && area.top < area.bottom
+                && cut.left < cut.right
+                && cut.top < cut.bottom
             {
                 let texture = texture.clone();
                 let sampler = self.sampler(options)?;
                 unsafe {
-                    context.RSSetScissorRects(Some(&[area]));
+                    context.RSSetScissorRects(Some(&[cut]));
                     context.PSSetShaderResources(0, Some(&[Some(texture)]));
                     context.PSSetSamplers(0, Some(&[Some(sampler)]));
                     context.DrawIndexed(mesh.indices.len() as u32, first, base);
@@ -746,10 +1055,21 @@ mod tests {
         shapes: &[ClippedPrimitive],
         pictures: &HashMap<u64, (Texture, TextureOptions)>,
     ) -> Vec<[u8; 4]> {
+        let whole = Region::new(0, 0, size[0], size[1]);
+        render_part(painter, size, whole, scale, shapes, pictures)
+    }
+    fn render_part(
+        painter: &mut Painter,
+        size: [u32; 2],
+        area: Region,
+        scale: f32,
+        shapes: &[ClippedPrimitive],
+        pictures: &HashMap<u64, (Texture, TextureOptions)>,
+    ) -> Vec<[u8; 4]> {
         let device = painter.gpu.device.clone();
         let mut desc = D3D11_TEXTURE2D_DESC {
-            Width: size[0],
-            Height: size[1],
+            Width: area.w,
+            Height: area.h,
             MipLevels: 1,
             ArraySize: 1,
             Format: SCREEN,
@@ -768,7 +1088,10 @@ mod tests {
                 view,
             )
             .unwrap();
-            painter.draw(&view, size, scale, shapes, pictures).unwrap();
+            let meshes = painter.load(size, scale, shapes).unwrap();
+            painter
+                .draw(&view, size, area, scale, &meshes, pictures)
+                .unwrap();
             (desc.Usage, desc.BindFlags) = (D3D11_USAGE_STAGING, 0);
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             let copy = made(device.CreateTexture2D(&desc, None, Some(&mut copy)), copy).unwrap();
@@ -778,9 +1101,9 @@ mod tests {
                 .context
                 .Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .unwrap();
-            let rows = (0..size[1] as usize).flat_map(|y| {
+            let rows = (0..area.h as usize).flat_map(|y| {
                 let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
-                std::slice::from_raw_parts(row.cast::<[u8; 4]>(), size[0] as usize).to_vec()
+                std::slice::from_raw_parts(row.cast::<[u8; 4]>(), area.w as usize).to_vec()
             });
             let pixels = rows.map(|[b, g, r, a]| [r, g, b, a]).collect();
             painter.context.Unmap(&copy, 0);
@@ -858,6 +1181,79 @@ mod tests {
                 drawn.len()
             );
             assert!(drawn.contains(&[250, 240, 10, 255]));
+        }
+    }
+    #[test]
+    fn a_frame_starts_just_before_the_refresh_that_shows_it() {
+        let ms = |v: f64| Duration::from_secs_f64(v / 1000.);
+        let near = |a: Instant, b: Instant| a.max(b) - a.min(b) < ms(0.01);
+        let zero = Instant::now();
+        let mut pace = Pace {
+            period: ms(16.),
+            ..Default::default()
+        };
+        // Nothing is known about the screen yet.
+        assert_eq!(pace.start(zero, None), zero);
+        pace.drawn(zero + ms(2.));
+        // Frames that take 2 ms start 5 ms before the next one is taken.
+        let mut at = zero + ms(18.);
+        for clock in [Clock::Refresh, Clock::Refresh, Clock::Taken, Clock::Taken] {
+            assert!(pace.early(at - ms(3.)) && !pace.early(at));
+            let start = pace.start(at, Some(clock));
+            assert!(near(start, at + ms(11.)));
+            pace.drawn(start + ms(2.));
+            at += ms(16.);
+        }
+        // If the pointer rests for a moment, the rhythm goes on.
+        assert!(near(pace.start(at + ms(1.), None), at + ms(11.)));
+        pace.drawn(at + ms(13.));
+        assert!(near(pace.start(at + ms(20.), None), at + ms(27.)));
+        pace.drawn(at + ms(29.));
+        assert_eq!(pace.start(at + ms(500.), None), at + ms(500.));
+        pace.drawn(at + ms(502.));
+
+        // A frame that was done in time but taken late needs more time.
+        at += ms(600.);
+        pace.start(at, Some(Clock::Taken));
+        pace.drawn(at + ms(13.));
+        pace.start(at + ms(32.), Some(Clock::Taken));
+        assert!(near(at + pace.spare, at + ms(4.5)));
+        // One that was slow doesn't, nor does it put off the frames after it for long.
+        pace.drawn(at + ms(80.));
+        pace.start(at + ms(96.), Some(Clock::Taken));
+        assert!(near(at + pace.spare, at + ms(4.5)));
+        assert!(pace.cost <= pace.period);
+    }
+    #[test]
+    fn screens_show_their_parts_of_a_window() {
+        let mut painter = Painter::new(Gpu::create(D3D_DRIVER_TYPE_WARP).unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.debug_painter();
+            p.rect_filled(
+                Rect::from_min_size(pos2(5., 5.), vec2(80., 50.)),
+                9,
+                Color32::from_rgb(200, 90, 20),
+            );
+            p.line_segment([pos2(0., 60.), pos2(90., 10.)], (3., Color32::WHITE));
+            p.with_clip_rect(Rect::from_min_size(pos2(50., 0.), vec2(30., 30.)))
+                .circle_filled(pos2(60., 30.), 20., Color32::GREEN);
+        });
+        for (id, change) in &output.textures_delta.set {
+            painter.update(*id, change).unwrap();
+        }
+        let shapes = ctx.tessellate(output.shapes, 1.);
+        let size = [96, 64];
+        let mut draw = |area| render_part(&mut painter, size, area, 1., &shapes, &HashMap::new());
+        let whole = draw(Region::new(0, 0, 96, 64));
+        assert!(whole.contains(&[255; 4]) && whole.iter().any(|p| p[1] > 250 && p[0] < 5));
+        for part in [Region::new(0, 0, 60, 64), Region::new(60, 8, 36, 50)] {
+            for (i, pixel) in draw(part).into_iter().enumerate() {
+                let (x, y) = (i as u32 % part.w, i as u32 / part.w);
+                let at = (y + part.y as u32) * size[0] + x + part.x as u32;
+                let far = (0..4).any(|c| pixel[c].abs_diff(whole[at as usize][c]) > 1);
+                assert!(!far, "{x},{y} of {part:?}");
+            }
         }
     }
     #[test]

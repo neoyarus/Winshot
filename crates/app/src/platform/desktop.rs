@@ -361,6 +361,19 @@ pub fn screens() -> Vec<Region> {
     list
 }
 
+/// The parts of an area that are on different monitors.
+pub fn parts(area: Region) -> Vec<Region> {
+    let parts: Vec<_> = screens().iter().filter_map(|m| m.clip(area)).collect();
+    let overlap = parts
+        .iter()
+        .enumerate()
+        .any(|(i, a)| parts[..i].iter().any(|b| a.clip(*b).is_some()));
+    if parts.is_empty() || overlap {
+        return vec![area];
+    }
+    parts
+}
+
 /// Copy part of the desktop. Monitors are read at the same time, which takes a
 /// third of the time of one large copy.
 pub fn capture(area: Region, with_cursor: bool) -> Result<RgbaImage> {
@@ -379,14 +392,7 @@ pub fn capture_parts(
         area.w,
         area.h
     );
-    let mut parts: Vec<_> = screens().iter().filter_map(|m| m.clip(area)).collect();
-    let overlap = parts
-        .iter()
-        .enumerate()
-        .any(|(i, a)| parts[..i].iter().any(|b| a.clip(*b).is_some()));
-    if parts.is_empty() || overlap {
-        parts = vec![area];
-    }
+    let parts = parts(area);
     let mut image = RgbaImage::new(area.w, area.h);
     let (covered, stride) = (
         parts.iter().map(|p| p.w as u64 * p.h as u64).sum::<u64>(),

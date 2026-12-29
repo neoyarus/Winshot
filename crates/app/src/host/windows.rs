@@ -1,7 +1,12 @@
 //! Each visible window owns its own input and widget state. All windows share
 //! the Direct3D device, which outlives them so that a capture opens at once.
 use super::{Flow, Host, Panel, device::Device};
-use crate::{action::Request, host::raster::Raster, platform, style};
+use crate::{
+    action::Request,
+    host::raster::Raster,
+    platform::{self, desktop::Region},
+    style,
+};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use egui::{self, TextureId, ViewportId};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -203,17 +208,22 @@ impl Surface {
             && device.attach(
                 hwnd,
                 window.inner_size().into(),
+                &parts(spec.role, &window),
                 ViewportId::from_hash_of(uid),
             );
         let max = if gpu { 16384 } else { 8192 };
-        // A graphics driver can turn off vertical sync, and egui asks for
-        // several frames per mouse movement. Don't outrun the fastest display.
+        // egui asks for several frames per mouse movement. Direct3D waits for the screen, but
+        // the software renderer must not outrun the fastest one.
         let hertz = window
             .available_monitors()
             .filter_map(|m| m.refresh_rate_millihertz())
             .max()
             .unwrap_or(60_000);
-        let interval = Duration::from_secs_f64(1000. / f64::from(hertz.max(30_000)));
+        let interval = if gpu {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(1000. / f64::from(hertz.max(30_000)))
+        };
         let input = egui_winit::State::new(
             ctx.clone(),
             ViewportId::ROOT,
@@ -341,7 +351,9 @@ impl Surface {
                     mesh.texture_id = texture_id(self.uid, mesh.texture_id);
                 }
             }
-            device.paint(self.id(), ppp, &primitives, &textures)?;
+            if let Some(wait) = device.paint(self.id(), ppp, &primitives, &textures)? {
+                self.repaint = Some(Instant::now() + wait);
+            }
         }
         if self.first {
             self.first = false;
@@ -360,9 +372,29 @@ impl Surface {
         }
         Ok(())
     }
+    /// Where the pointer is in this window.
+    fn pointer(&self) -> (i32, i32) {
+        let (x, y) = platform::desktop::cursor();
+        let origin = self.window.inner_position().unwrap_or_default();
+        (x - origin.x, y - origin.y)
+    }
     fn free(&self, device: &mut Device) {
         device.free(&self.textures);
     }
+}
+/// A capture covers all screens, and each of them has its own refresh rate. Other windows can move,
+/// so they are not split.
+fn parts(role: super::Role, window: &Window) -> Vec<Region> {
+    if role != super::Role::Overlay {
+        return vec![];
+    }
+    let (at, size) = (
+        window.inner_position().unwrap_or_default(),
+        window.inner_size(),
+    );
+    let area = Region::new(at.x, at.y, size.width, size.height);
+    let parts = platform::desktop::parts(area).into_iter();
+    parts.map(|part| part.local(area)).collect()
 }
 fn texture_id(uid: u64, id: TextureId) -> TextureId {
     match id {
@@ -509,6 +541,24 @@ impl Session<'_> {
         }
         Ok(())
     }
+    /// Draw a window when its screen is about to take a frame.
+    fn redraw(&mut self, id: WindowId) -> Result<()> {
+        let Some(surface) = self.windows.get_mut(&id) else {
+            return Ok(());
+        };
+        if surface.software.is_none() {
+            if !self.device.ready(surface.id(), surface.pointer()) {
+                surface.window.request_redraw();
+                return Ok(());
+            }
+        } else if let Some(next) = surface.drawn.map(|t| t + surface.interval)
+            && next > Instant::now()
+        {
+            surface.repaint = Some(surface.repaint.map_or(next, |old| old.min(next)));
+            return Ok(());
+        }
+        self.render(id)
+    }
     fn render(&mut self, id: WindowId) -> Result<()> {
         let Some(s) = self.windows.get_mut(&id) else {
             return Ok(());
@@ -570,19 +620,21 @@ impl ApplicationHandler<Wake> for Session<'_> {
                 return;
             }
             WindowEvent::RedrawRequested => {
-                if let Some(next) = surface.drawn.map(|t| t + surface.interval)
-                    && next > Instant::now()
-                {
-                    surface.repaint = Some(surface.repaint.map_or(next, |old| old.min(next)));
-                    return;
-                }
-                if let Err(error) = self.render(id) {
+                if let Err(error) = self.redraw(id) {
                     self.failure(events, error);
                 }
                 return;
             }
-            WindowEvent::Resized(size) if surface.software.is_none() => {
-                self.device.resize(surface.id(), size.width, size.height);
+            WindowEvent::Resized(_) if surface.software.is_none() => {
+                // The event can be older than the window's current size.
+                let size = surface.window.inner_size();
+                if !self.device.resize(surface.id(), size.width, size.height)
+                    && let Some(panel) = self.host.panels.iter().find(|p| p.uid == surface.uid)
+                {
+                    let parts = parts(panel.spec.role, &surface.window);
+                    let (size, id) = (size.into(), surface.id());
+                    (self.device).attach(panel.hwnd, size, &parts, id);
+                }
             }
             _ => {}
         }
@@ -614,7 +666,15 @@ impl ApplicationHandler<Wake> for Session<'_> {
                     && !crate::settings::Settings::recording_shortcut(&surface.ctx),
             );
         }
-        if response.repaint {
+        if !response.repaint {
+            return;
+        }
+        if surface.software.is_none() && matches!(event, WindowEvent::CursorMoved { .. }) {
+            // Windows holds a redraw back while the mouse has more to report.
+            if let Err(error) = self.redraw(id) {
+                self.failure(events, error);
+            }
+        } else {
             surface.window.request_redraw();
         }
     }
