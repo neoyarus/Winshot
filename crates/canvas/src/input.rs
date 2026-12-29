@@ -46,6 +46,31 @@ pub(crate) struct Drawing {
     /// Shift keeps a freehand stroke on the axis it starts along: the anchor, and whether that is horizontal.
     axis: Option<(Pt, Option<bool>)>,
     moved: bool,
+    /// The last point of a freehand stroke is only a guess, which the next one replaces.
+    guessed: bool,
+}
+impl Drawing {
+    fn take_back_guess(&mut self) {
+        if std::mem::take(&mut self.guessed)
+            && let Some(points) = &mut self.a.points
+        {
+            points.pop();
+            if let Some(pressures) = &mut self.a.pressures {
+                pressures.pop();
+            }
+            self.a.end = *points.last().unwrap_or(&self.a.start);
+        }
+    }
+}
+
+/// Tells the canvas that the last event of the next frame is where the pointer will probably be when
+/// that frame is on the screen.
+pub fn guess(ctx: &egui::Context, event: Option<&Event>) {
+    let at = event.and_then(|event| match event {
+        Event::PointerMoved(at) => Some(*at),
+        _ => None,
+    });
+    ctx.data_mut(|data| data.insert_temp(Id::new("guessed pointer"), at));
 }
 
 pub(crate) struct Moving {
@@ -167,6 +192,7 @@ impl Canvas {
 
         let mut consumed = Vec::new();
         let mut last_move = None;
+        let guess = ctx.data(|data| data.get_temp::<Option<Pos2>>(Id::new("guessed pointer"))).flatten();
         let crop = self.tool == Tool::Crop && self.config.grow_to_fit;
         let crop_area = map.rect.intersect(ui.clip_rect());
         let accepts_primary = |pos| {
@@ -189,7 +215,17 @@ impl Canvas {
                     };
                 }
                 // A stroke needs every point; for anything else the latest one is enough.
-                Event::PointerMoved(p) if matches!(self.gesture, Gesture::Draw(_)) => self.pointer_moved(*p, modifiers),
+                Event::PointerMoved(p) if matches!(self.gesture, Gesture::Draw(_)) => {
+                    let count = self.stroke_points();
+                    self.pointer_moved(*p, modifiers);
+                    if i + 1 == events.len()
+                        && guess == Some(*p)
+                        && self.stroke_points() > count
+                        && let Gesture::Draw(drawing) = &mut self.gesture
+                    {
+                        drawing.guessed = true;
+                    }
+                }
                 Event::PointerMoved(p) => last_move = Some(*p),
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }
                     if accepts_primary(*pos) =>
@@ -373,7 +409,8 @@ impl Canvas {
             Tool::Stamp => self.place_stamp(p),
             _ => {
                 if let Some(a) = self.new_drawing(p) {
-                    self.gesture = Gesture::Draw(Box::new(Drawing { a, from: p, axis: None, moved: false }));
+                    self.gesture =
+                        Gesture::Draw(Box::new(Drawing { a, from: p, axis: None, moved: false, guessed: false }));
                 }
             }
         }
@@ -508,7 +545,16 @@ impl Canvas {
         }
     }
 
+    /// How many real points a freehand stroke has so far.
+    fn stroke_points(&self) -> usize {
+        match &self.gesture {
+            Gesture::Draw(d) => d.a.points.as_ref().map_or(0, |points| points.len() - usize::from(d.guessed)),
+            _ => 0,
+        }
+    }
+
     fn continue_drawing(&mut self, d: &mut Drawing, p: Pt, shift: bool) {
+        d.take_back_guess();
         let a = &mut d.a;
         d.moved |= (p - d.from).len() * self.input.map.zoom > 2.0;
         match a.tool {
@@ -613,7 +659,8 @@ impl Canvas {
         }
     }
 
-    fn finish_drawing(&mut self, d: Drawing) {
+    fn finish_drawing(&mut self, mut d: Drawing) {
+        d.take_back_guess();
         let mut a = d.a;
         match a.tool {
             Tool::Pencil | Tool::Marker => {

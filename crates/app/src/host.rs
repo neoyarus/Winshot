@@ -191,6 +191,8 @@ pub struct Host {
     pub(crate) restart_requested: bool,
     pub(crate) settings_session: crate::settings::Session,
     pub current_hwnd: HWND,
+    /// Where the pointer is on the desktop, for the frame that is being drawn.
+    pub pointer: (i32, i32),
     pub isolated: bool,
     tray: Option<Tray>,
     bus: Bus,
@@ -241,6 +243,7 @@ impl Host {
             restart_requested: false,
             settings_session: Default::default(),
             current_hwnd: std::ptr::null_mut(),
+            pointer: (0, 0),
             tray: None,
             bus,
             inbox,

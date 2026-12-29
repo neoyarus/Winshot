@@ -760,7 +760,7 @@ impl View for Overlay {
         let pointer = if isolated {
             desktop.center()
         } else {
-            desktop::cursor()
+            host.pointer
         };
         self.show_desktop(ctx, host, pointer, |p| Self::monitor(desktop, p, isolated))
     }
@@ -1230,6 +1230,27 @@ mod tests {
                 .all(|pixel| *pixel == Rgba([28, 31, 34, 255]))
         );
         assert!(project.composite()[(72, 72)][0] > 200);
+        Ok(())
+    }
+
+    #[test]
+    fn the_resize_pointer_stays_while_a_corner_is_dragged() -> Result<()> {
+        let (_folder, mut host, mut overlay) = fixture(Some(SELECTION))?;
+        let ctx = egui::Context::default();
+        let corner = pos2(440., 310.);
+        let mut pointer = |events| -> Result<egui::CursorIcon> {
+            let (_, output) = frame(&ctx, &mut host, &mut overlay, events)?;
+            Ok(output.platform_output.cursor_icon)
+        };
+        pointer(vec![])?;
+        pointer(vec![Event::PointerMoved(corner)])?;
+        for events in [
+            vec![click(corner, true)],
+            vec![Event::PointerMoved(corner + vec2(30., 20.))],
+            vec![Event::PointerMoved(corner + vec2(60., 70.))],
+        ] {
+            assert_eq!(pointer(events)?, egui::CursorIcon::ResizeNwSe);
+        }
         Ok(())
     }
 

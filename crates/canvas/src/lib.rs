@@ -40,6 +40,7 @@ pub use color::Color;
 pub use emoji::emoji_image;
 pub use geom::{Pt, Rect, pt};
 pub use icons::paint_icon;
+pub use input::guess;
 pub use measure::{MeasureCalibration, MeasureUnit};
 pub use model::*;
 pub use popovers::popover as toolbar_popover;

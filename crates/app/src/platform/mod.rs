@@ -1,6 +1,7 @@
 pub mod border;
 pub mod desktop;
 pub(crate) mod layered;
+pub(crate) mod motion;
 
 pub mod clipboard;
 pub mod elements;

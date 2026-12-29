@@ -830,6 +830,11 @@ impl Selection {
             self.scale(),
         );
         let d = self.drag.as_mut().unwrap();
+        match d.kind {
+            Kind::Draw => ctx.set_cursor_icon(CursorIcon::Crosshair),
+            Kind::Resize(x, y) => ctx.set_cursor_icon(cursor_for((x, y))),
+            Kind::Move | Kind::KeyboardMove => {}
+        }
         let mut delta = (xy.0 - d.anchor.0, xy.1 - d.anchor.1);
         let preset = self.preset;
         let ratio = preset.ratio().or_else(|| mods.shift.then_some(1.));

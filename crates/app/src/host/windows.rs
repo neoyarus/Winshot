@@ -4,11 +4,11 @@ use super::{Flow, Host, Panel, device::Device};
 use crate::{
     action::Request,
     host::raster::Raster,
-    platform::{self, desktop::Region},
+    platform::{self, desktop::Region, motion::Motion},
     style,
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
-use egui::{self, TextureId, ViewportId};
+use egui::{self, Event, TextureId, ViewportId};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     collections::{HashMap, HashSet},
@@ -97,6 +97,12 @@ struct Surface {
     drawn: Option<Instant>,
     interval: Duration,
     first: bool,
+    /// Set while something is dragged.
+    motion: Option<Motion>,
+}
+/// Whether things are dragged and drawn in a window, which should stay at the pointer.
+fn follows_pointer(role: super::Role) -> bool {
+    matches!(role, super::Role::Overlay | super::Role::Editor)
 }
 // Small transient windows don't justify retaining a full Direct3D device.
 fn prefer_software(role: super::Role) -> bool {
@@ -248,6 +254,7 @@ impl Surface {
             drawn: None,
             interval,
             first: true,
+            motion: None,
         })
     }
 
@@ -275,6 +282,33 @@ impl Surface {
         }
         let hwnd = app.panels[idx].hwnd;
         app.current_hwnd = hwnd;
+        app.pointer = platform::desktop::cursor();
+        let moves = |event: &Event| matches!(event, Event::PointerMoved(_) | Event::MouseMoved(_));
+        let drags = self.software.is_none()
+            && follows_pointer(app.panels[idx].spec.role)
+            && self.ctx.input(|i| i.pointer.any_down())
+            && input.events.iter().all(moves);
+        let mut guess = None;
+        if drags {
+            let shown = device.shown(self.id()).unwrap_or_else(Instant::now);
+            let motion = self.motion.get_or_insert_with(Motion::new);
+            let places @ [now, then] = motion.at(shown);
+            let ppp = egui_winit::pixels_per_point(&self.ctx, &self.window);
+            let [here, there] = places.map(|place| {
+                let (x, y) = self.local(place);
+                Event::PointerMoved(egui::pos2(x as f32, y as f32) / ppp)
+            });
+            input.events.push(here);
+            if now != then {
+                guess = Some(there.clone());
+                input.events.push(there);
+            }
+            // The selection uses this instead of the events.
+            app.pointer = then;
+        } else {
+            self.motion = None;
+        }
+        winshot_canvas::guess(&self.ctx, guess.as_ref());
         let mut flow = Ok(Flow::Keep);
         let mut output = self.ctx.run(input, |ctx| {
             if matches!(flow, Ok(Flow::Keep)) {
@@ -354,6 +388,10 @@ impl Surface {
             if let Some(wait) = device.paint(self.id(), ppp, &primitives, &textures)? {
                 self.repaint = Some(Instant::now() + wait);
             }
+            if guess.is_some() {
+                // The pointer may stop right here.
+                self.repaint = Some(Instant::now());
+            }
         }
         if self.first {
             self.first = false;
@@ -372,9 +410,8 @@ impl Surface {
         }
         Ok(())
     }
-    /// Where the pointer is in this window.
-    fn pointer(&self) -> (i32, i32) {
-        let (x, y) = platform::desktop::cursor();
+    /// Where a point of the desktop is in this window.
+    fn local(&self, (x, y): (i32, i32)) -> (i32, i32) {
         let origin = self.window.inner_position().unwrap_or_default();
         (x - origin.x, y - origin.y)
     }
@@ -547,7 +584,10 @@ impl Session<'_> {
             return Ok(());
         };
         if surface.software.is_none() {
-            if !self.device.ready(surface.id(), surface.pointer()) {
+            let pointer = surface.local(platform::desktop::cursor());
+            let close = (self.host.panels.iter())
+                .any(|panel| panel.uid == surface.uid && follows_pointer(panel.spec.role));
+            if !self.device.ready(surface.id(), pointer, close) {
                 surface.window.request_redraw();
                 return Ok(());
             }

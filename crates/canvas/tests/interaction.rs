@@ -133,6 +133,32 @@ fn the_stroke_preview_tracks_the_constrained_tip_until_the_mouse_moves() {
 }
 
 #[test]
+fn guessed_points_are_shown_but_never_stay_in_a_stroke() {
+    for tool in [Tool::Pencil, Tool::Marker] {
+        let stroke = |guessing: bool| {
+            let mut h = harness(tool);
+            h.press(h.at(60., 60.));
+            let mut shown = vec![];
+            for (x, y) in [(80., 70.), (110., 75.), (140., 90.), (140., 90.), (170., 130.)] {
+                h.move_to(h.at(x, y));
+                shown.push(h.screenshot());
+                if guessing {
+                    let ahead = egui::Event::PointerMoved(h.at(x + 12., y + 30.));
+                    winshot_canvas::guess(&h.ctx, Some(&ahead));
+                    h.frame(vec![ahead]);
+                    winshot_canvas::guess(&h.ctx, None);
+                    assert!(*shown.last().unwrap() != h.screenshot());
+                }
+            }
+            h.release();
+            let stroke = only(&h);
+            (stroke.points, stroke.end, stroke.pressures)
+        };
+        assert_eq!(stroke(true), stroke(false));
+    }
+}
+
+#[test]
 fn space_shortcut_works_when_idle_and_carries_while_drawing() {
     let mut h = harness(Tool::Arrow);
     h.canvas.config.shortcuts.tools.push((Key::Space, Tool::Pencil));

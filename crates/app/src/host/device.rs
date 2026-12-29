@@ -337,6 +337,10 @@ struct Pane {
     /// The screen with most of this pane, and when it was asked for its rate.
     screen: Option<(HMONITOR, Instant)>,
     output: Option<IDXGIOutput>,
+    /// How often a refresh took too long.
+    stretched: u32,
+    /// Windows combines the windows into one picture first, so frames are shown a refresh later.
+    combined: bool,
 }
 impl Pane {
     /// Whether the next frame will not have to wait behind another.
@@ -351,11 +355,31 @@ impl Pane {
         let known = self.screen.map(|(screen, _)| screen);
         if known != Some(screen) {
             self.output = unsafe { output(device, screen) }.ok().flatten();
+            self.stretched = 0;
         } else if (self.screen).is_some_and(|(_, at)| now < at + Duration::from_secs(1)) {
             return;
         }
         self.screen = Some((screen, now));
         self.pace.period = Duration::from_secs_f64(1. / refresh_rate(screen));
+    }
+    /// Wait until the last frame should be on the screen.
+    fn refresh(&mut self) -> Instant {
+        let (from, due) = (Instant::now(), self.pace.due());
+        // A screen with a variable rate refreshes when it gets a frame, so waiting for it to
+        // refresh is no use then. On a fast screen, the exact moment makes no difference.
+        if let Some(output) = &self.output
+            && self.stretched < 3
+            && self.pace.lead() < self.pace.period
+            && unsafe { output.WaitForVBlank() }.is_ok()
+        {
+            let now = Instant::now();
+            if now > from + self.pace.period.mul_f32(1.1) {
+                self.stretched += 1;
+            }
+            return now;
+        }
+        std::thread::sleep(due.saturating_duration_since(from));
+        due
     }
 }
 struct Target {
@@ -472,40 +496,47 @@ impl Device {
         }
         true
     }
-    /// Wait for the best moment to draw for the screen at this point of the window. Returns false
-    /// if that took time, in which the pointer has moved on: read the input first, then draw.
-    pub fn ready(&mut self, id: ViewportId, (x, y): (i32, i32)) -> bool {
+    /// Wait until the screen at this point of the window can take a frame, or even until the last
+    /// moment to draw it, to be `close` to the pointer. Returns false if that took time, in which
+    /// the pointer has moved on: read the input first, then draw.
+    pub fn ready(&mut self, id: ViewportId, (x, y): (i32, i32), close: bool) -> bool {
         let Some(target) = self.targets.get_mut(&id) else {
             return true;
         };
         let at = target.panes.iter().position(|p| p.area.contains(x, y));
         // This screen is also the first to be drawn.
         target.panes.swap(0, at.unwrap_or(0));
-        let pane = &mut target.panes[0];
-        if pane.ready {
+        if target.panes[0].ready {
             return true;
         }
-        let now = Instant::now();
         if let Some(painter) = &self.painter {
-            pane.measure(&painter.gpu.device, now);
+            let now = Instant::now();
+            for pane in &mut target.panes {
+                pane.measure(&painter.gpu.device, now);
+            }
         }
+        let pane = &mut target.panes[0];
         let waited = !pane.ready(Duration::ZERO);
         if waited {
             pane.ready(PATIENCE);
             pane.ready = true;
         }
         let taken = Instant::now();
-        let mut clock = waited.then_some(Clock::Taken);
-        if pane.pace.early(taken) {
-            // Some drivers take a frame long before they show it.
-            clock = (pane.output.as_ref())
-                .and_then(|output| unsafe { output.WaitForVBlank() }.ok())
-                .map(|()| Clock::Refresh);
-        }
+        // Some drivers take a frame long before they show it.
+        let clock = if pane.pace.early(taken) {
+            Some((pane.refresh(), Clock::Refresh))
+        } else {
+            waited.then_some((taken, Clock::Taken))
+        };
         let now = Instant::now();
-        let wait = pane.pace.start(now, clock) - now;
+        let wait = pane.pace.start(now, clock, close) - now;
         std::thread::sleep(wait);
         clock.is_none() && wait.is_zero()
+    }
+    /// When the frame that is drawn now will be on the screen, if that is known.
+    pub fn shown(&self, id: ViewportId) -> Option<Instant> {
+        let pane = &self.targets.get(&id)?.panes[0];
+        Some(pane.pace.due? + u32::from(pane.combined) * pane.pace.period)
     }
     /// Returns when to paint again if a slower screen still shows an older frame.
     pub fn paint(
@@ -544,6 +575,11 @@ impl Device {
             unsafe { pane.chain.Present(1, DXGI_PRESENT(0)).ok()? };
             (pane.ready, pane.shown) = (false, Instant::now());
             pane.pace.drawn(pane.shown);
+            let mut shown = DXGI_FRAME_STATISTICS_MEDIA::default();
+            let media = pane.chain.cast::<IDXGISwapChainMedia>();
+            if media.is_ok_and(|m| unsafe { m.GetFrameStatisticsMedia(&mut shown) }.is_ok()) {
+                pane.combined = shown.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_COMPOSED;
+            }
         }
         drop(state);
         for id in &textures.free {
@@ -617,32 +653,44 @@ impl Default for Pace {
     }
 }
 impl Pace {
-    /// Whether it is too soon for the last frame to be on the screen.
-    fn early(&self, now: Instant) -> bool {
-        now + self.period / 10 < self.due.unwrap_or(self.drawn + self.period)
+    /// When the last frame is on the screen, as far as that is known.
+    fn due(&self) -> Instant {
+        self.due.unwrap_or(self.drawn + self.period)
     }
-    /// When to start drawing. The screen can take a frame `now`, which is news if there is a clock.
-    fn start(&mut self, now: Instant, clock: Option<Clock>) -> Instant {
-        if let Some(clock) = clock {
+    /// Whether it is too soon for that.
+    fn early(&self, now: Instant) -> bool {
+        now + Duration::from_millis(1) < self.due()
+    }
+    /// How long before it is due a frame has to be started. On a fast screen, that takes a whole
+    /// refresh, and any pause would lose a frame.
+    fn lead(&self) -> Duration {
+        (self.spare + self.cost).min(self.period)
+    }
+    /// When to start drawing: `now`, when the screen can take a frame, or as late as possible to
+    /// be `close` to the pointer. The clock tells when it could, if that was seen.
+    fn start(&mut self, now: Instant, clock: Option<(Instant, Clock)>, close: bool) -> Instant {
+        if let Some((at, clock)) = clock {
             let same = self.last.is_some_and(|(_, last)| last == clock);
-            let late = |due| now > due + self.period / 2;
+            let late = |due| at > due + self.period / 2;
             self.spare = if same && self.due.is_some_and(late) {
                 (self.spare + SPARE / 2).min(self.period)
             } else {
                 SPARE.max(self.spare.saturating_sub(Duration::from_micros(1)))
             };
-            self.last = Some((now, clock));
+            self.last = Some((at, clock));
         }
         // After a longer break, the screen's rhythm is unknown.
         let recent = |(at, _): &(Instant, Clock)| now < *at + 4 * self.period;
         self.due = (self.last.filter(recent)).map(|(at, _)| at + self.period);
-        let mut start = now;
+        let (mut start, lead) = (now, self.lead());
         if let Some(due) = &mut self.due {
-            let lead = self.spare + self.cost;
-            while clock.is_none() && *due < now + lead {
+            while *due < now {
                 *due += self.period;
             }
-            start = now.max(*due - lead);
+            // If that has passed already, the frame can still be in time.
+            if close {
+                start = now.max(*due - lead);
+            }
         }
         self.started = Some(start);
         start
@@ -729,6 +777,8 @@ impl Pane {
                 pace: Pace::default(),
                 screen: None,
                 output: None,
+                stretched: 0,
+                combined: false,
             })
         }
     }
@@ -1193,36 +1243,66 @@ mod tests {
             ..Default::default()
         };
         // Nothing is known about the screen yet.
-        assert_eq!(pace.start(zero, None), zero);
+        assert_eq!(pace.start(zero, None, true), zero);
         pace.drawn(zero + ms(2.));
         // Frames that take 2 ms start 5 ms before the next one is taken.
         let mut at = zero + ms(18.);
         for clock in [Clock::Refresh, Clock::Refresh, Clock::Taken, Clock::Taken] {
             assert!(pace.early(at - ms(3.)) && !pace.early(at));
-            let start = pace.start(at, Some(clock));
+            let start = pace.start(at, Some((at, clock)), true);
             assert!(near(start, at + ms(11.)));
             pace.drawn(start + ms(2.));
             at += ms(16.);
         }
         // If the pointer rests for a moment, the rhythm goes on.
-        assert!(near(pace.start(at + ms(1.), None), at + ms(11.)));
+        assert!(near(pace.start(at + ms(1.), None, true), at + ms(11.)));
         pace.drawn(at + ms(13.));
-        assert!(near(pace.start(at + ms(20.), None), at + ms(27.)));
-        pace.drawn(at + ms(29.));
-        assert_eq!(pace.start(at + ms(500.), None), at + ms(500.));
+        // Even if it is late for the next refresh, a frame is not put off to the one after.
+        assert_eq!(pace.start(at + ms(30.), None, true), at + ms(30.));
+        pace.drawn(at + ms(31.));
+        // Without a need to be close to the pointer, there is no wait at all.
+        assert_eq!(pace.start(at + ms(34.), None, false), at + ms(34.));
+        pace.drawn(at + ms(36.));
+        assert_eq!(pace.start(at + ms(500.), None, true), at + ms(500.));
         pace.drawn(at + ms(502.));
 
         // A frame that was done in time but taken late needs more time.
         at += ms(600.);
-        pace.start(at, Some(Clock::Taken));
+        pace.start(at, Some((at, Clock::Taken)), true);
         pace.drawn(at + ms(13.));
-        pace.start(at + ms(32.), Some(Clock::Taken));
+        pace.start(at + ms(32.), Some((at + ms(32.), Clock::Taken)), true);
         assert!(near(at + pace.spare, at + ms(4.5)));
         // One that was slow doesn't, nor does it put off the frames after it for long.
         pace.drawn(at + ms(80.));
-        pace.start(at + ms(96.), Some(Clock::Taken));
+        pace.start(at + ms(96.), Some((at + ms(96.), Clock::Taken)), true);
         assert!(near(at + pace.spare, at + ms(4.5)));
         assert!(pace.cost <= pace.period);
+    }
+    #[test]
+    fn a_fast_screen_gets_a_frame_at_every_refresh() {
+        let ms = |v: f64| Duration::from_secs_f64(v / 1000.);
+        let zero = Instant::now();
+        let mut pace = Pace {
+            period: ms(4.),
+            ..Default::default()
+        };
+        pace.start(zero, Some((zero, Clock::Taken)), true);
+        pace.drawn(zero + ms(2.5));
+        // The signal can be a little early, or have come while something else was done.
+        for (i, clock) in [Some(Clock::Taken), None, Some(Clock::Taken), None]
+            .into_iter()
+            .enumerate()
+        {
+            let refresh = zero + ms(4. * (i + 1) as f64);
+            let now = if clock.is_none() {
+                refresh + ms(1.)
+            } else {
+                refresh - ms(0.4)
+            };
+            assert!(!pace.early(now));
+            assert_eq!(pace.start(now, clock.map(|clock| (now, clock)), true), now);
+            pace.drawn(now + ms(1.5));
+        }
     }
     #[test]
     fn screens_show_their_parts_of_a_window() {
