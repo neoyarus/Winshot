@@ -413,12 +413,24 @@ pub fn capture_parts(
     }
     let target = Target(image.as_mut_ptr());
     let screens: Vec<_> = parts.iter().map(|&part| device::screen(part)).collect();
+    let main = gpus.and_then(Shared::gpu);
     let gpus = gpus.and_then(|gpus| gpus.of_screens(&screens));
     let copy = |i: usize| {
         let (part, gpu) = (parts[i], gpus.as_ref().map(|gpus| &gpus[i]));
         let texture = copy_part(part, area, target, with_cursor, gpu)?;
-        let sent = texture.zip(gpu.cloned());
-        anyhow::Ok(sent.map(|(texture, gpu)| Sent { part, texture, gpu }))
+        let mut sent = vec![];
+        if let Some((texture, gpu)) = texture.zip(gpu.cloned()) {
+            // The first card draws all screens until the window is split.
+            if let Some(main) = main.as_ref().filter(|main| !main.is(&gpu)) {
+                // SAFETY: This part has been copied, and no other thread writes to it.
+                let pixels = unsafe { target.part(part, area) };
+                let texture = main.upload(part.w, part.h, &pixels)?;
+                let gpu = main.clone();
+                sent.push(Sent { part, texture, gpu });
+            }
+            sent.push(Sent { part, texture, gpu });
+        }
+        anyhow::Ok(sent)
     };
     let copy = &copy;
     let sent: Vec<_> = if parts.len() == 1 {
@@ -433,9 +445,11 @@ pub fn capture_parts(
                 .collect::<Result<_>>()
         })?
     };
-    // Without one of them, the picture would have a hole.
-    let sent = sent.into_iter().collect::<Option<_>>();
-    Ok((image, sent.unwrap_or_default()))
+    if sent.iter().any(Vec::is_empty) {
+        // Without one of them, the picture would have a hole.
+        return Ok((image, vec![]));
+    }
+    Ok((image, sent.into_iter().flatten().collect()))
 }
 
 /// The start of an image that `area` describes. Parts never overlap, so each
@@ -449,6 +463,22 @@ impl Target {
     /// The span must lie within the image, and nothing else may use it.
     unsafe fn row<'a>(self, offset: usize, pixels: usize) -> &'a mut [[u8; 4]] {
         unsafe { std::slice::from_raw_parts_mut(self.0.add(offset * 4).cast(), pixels) }
+    }
+    /// The pixels of a part of the image in the order that graphics cards use.
+    /// # Safety
+    /// The part must lie within the image, and nothing else may write to it.
+    unsafe fn part(self, part: Region, area: Region) -> Vec<u8> {
+        let (width, stride) = (part.w as usize, area.w as usize);
+        let first = (part.y - area.y) as usize * stride + (part.x - area.x) as usize;
+        let mut pixels = vec![[0; 4]; width * part.h as usize];
+        let rows = pixels.par_chunks_mut(width).enumerate().with_min_len(64);
+        rows.for_each(|(y, to)| {
+            let from = unsafe { self.row(first + y * stride, width) };
+            for (to, from) in to.iter_mut().zip(from) {
+                *to = swap_red_and_blue(*from);
+            }
+        });
+        pixels.into_flattened()
     }
 }
 

@@ -14,19 +14,21 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HMODULE, HWND, POINT, WAIT_TIMEOUT},
+        Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, WAIT_TIMEOUT, WPARAM},
         Graphics::{
             Direct3D::{Fxc::D3DCompile, *},
             Direct3D11::*,
             Dxgi::{Common::*, *},
             Gdi::{
-                DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
-                MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+                ClientToScreen, DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+                GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
+                MonitorFromPoint, MonitorFromWindow,
             },
         },
         System::Threading::WaitForSingleObject,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD, WS_DISABLED, WS_VISIBLE,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_SHOWNA, ShowWindow,
+            WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD, WS_DISABLED,
         },
     },
     core::{Interface, Owned, PCSTR, PCWSTR, s, w},
@@ -230,6 +232,10 @@ impl Gpu {
     fn removed(&self) -> bool {
         unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
+    /// Whether this is the same device.
+    pub fn is(&self, other: &Self) -> bool {
+        self.device == other.device
+    }
     /// Send opaque BGRA pixels to a new texture. Works on any thread.
     pub fn upload(&self, width: u32, height: u32, pixels: &[u8]) -> Result<Texture> {
         self.texture([width, height], SCREEN, D3D11_USAGE_IMMUTABLE, pixels)
@@ -399,7 +405,7 @@ struct Pane {
     area: Region,
     /// Which painter draws it.
     painter: usize,
-    /// The window itself, or a child of it if there are several panes.
+    /// The window itself, or a child of it if it is split.
     hwnd: HWND,
     chain: IDXGISwapChain2,
     view: ID3D11RenderTargetView,
@@ -441,7 +447,7 @@ impl Pane {
     }
     /// Keep up with a window that moves to another screen, or a screen that changes its rate.
     fn measure(&mut self, device: &ID3D11Device, now: Instant) {
-        let screen = screen_of(self.hwnd);
+        let screen = screen_of(self.hwnd, None);
         let known = self.screen.map(|(screen, _)| screen);
         if known != Some(screen) {
             let outputs = cards(device).unwrap_or_default().into_iter();
@@ -453,6 +459,25 @@ impl Pane {
         }
         self.screen = Some((screen, now));
         self.pace.period = Duration::from_secs_f64(1. / refresh_rate(screen));
+    }
+    /// How this screen was drawn, for the log.
+    fn report(&self, painters: &[Painter]) -> String {
+        let card = painters[self.painter].gpu.card();
+        let card = card.and_then(|card| Ok(unsafe { card.GetDesc()? }));
+        let name = card.map_or_else(
+            |_| "an unknown card".into(),
+            |desc| String::from_utf16_lossy(&desc.Description),
+        );
+        let how = if self.combined {
+            "combined by Windows"
+        } else if self.corrects() {
+            "shown directly, corrected"
+        } else {
+            "shown directly"
+        };
+        let (Region { w, h, .. }, rate) = (self.area, 1. / self.pace.period.as_secs_f64());
+        let name = name.trim_end_matches('\0');
+        format!("{w} x {h}, {rate:.0} Hz, {name}, {how}")
     }
     /// Whether a predicted frame can and should be corrected. On a fast screen, too much of it has
     /// been drawn by then, and a prediction is hardly ever wrong.
@@ -508,9 +533,29 @@ impl Pane {
     }
 }
 struct Target {
+    hwnd: HWND,
     size: [u32; 2],
     panes: Vec<Pane>,
+    /// The painters that have this window's textures.
+    painters: Vec<usize>,
+    split: Split,
 }
+/// Every screen has its own rate, so a capture that covers several is split. But Windows takes
+/// longer to open a window that already is. It therefore opens as a whole.
+enum Split {
+    /// The window is on one screen, or can move.
+    Never,
+    /// The areas on each screen and their painters. The time is that of the first frame.
+    Later(Vec<(Region, usize)>, Option<Instant>),
+    Done {
+        /// Covered by the windows of the other panes once these are open.
+        whole: Option<Box<Pane>>,
+        opened: Option<Instant>,
+    },
+}
+/// How long a window stays whole after its first frame. Nobody has started to drag by then.
+const WHOLE: Duration = Duration::from_millis(60);
+
 struct Buffer {
     raw: ID3D11Buffer,
     size: u32,
@@ -578,35 +623,34 @@ impl Device {
             self.painters.push(Painter::new(gpu)?);
         }
         let size = size.map(|side| side.max(1));
-        let panes = if parts.len() > 1 {
-            let mut children = vec![];
-            let panes = self.split(hwnd, parts, &mut children);
-            if panes.is_err() {
-                discard(children);
-            }
-            panes?
-        } else {
-            let whole = Region::new(0, 0, size[0], size[1]);
-            vec![Pane::new(&self.painters, 0, hwnd, whole)?]
+        let whole = Region::new(0, 0, size[0], size[1]);
+        let panes = vec![Pane::new(&self.painters, 0, hwnd, whole)?];
+        let (mut painters, mut split) = (vec![0], Split::Never);
+        if parts.len() > 1 {
+            let areas = self.cards(hwnd, parts)?;
+            painters.extend(areas.iter().map(|(_, painter)| *painter));
+            painters.sort_unstable();
+            painters.dedup();
+            split = Split::Later(areas, None);
+        }
+        let target = Target {
+            hwnd,
+            size,
+            panes,
+            painters,
+            split,
         };
-        self.targets.insert(id, Target { size, panes });
+        self.targets.insert(id, target);
         Ok(())
     }
     /// Each part of a window is drawn by the graphics card that its screen is plugged into.
-    fn split(
-        &mut self,
-        hwnd: HWND,
-        parts: &[Region],
-        children: &mut Vec<HWND>,
-    ) -> Result<Vec<Pane>> {
-        for &area in parts {
-            children.push(child(hwnd, area)?);
-        }
-        let screens: Vec<_> = children.iter().copied().map(screen_of).collect();
+    fn cards(&mut self, hwnd: HWND, parts: &[Region]) -> Result<Vec<(Region, usize)>> {
+        let screens: Vec<_> = (parts.iter())
+            .map(|&area| screen_of(hwnd, Some(area)))
+            .collect();
         let cards = self.shared.of_screens(&screens);
-        let cards = cards.context("Direct3D is unavailable")?;
-        let mut panes = vec![];
-        for ((&area, &child), card) in parts.iter().zip(&*children).zip(cards) {
+        let mut areas = vec![];
+        for (&area, card) in parts.iter().zip(cards.context("Direct3D is unavailable")?) {
             let own = |painter: &Painter| painter.gpu.device == card.device;
             let painter = match self.painters.iter().position(own) {
                 Some(painter) => painter,
@@ -615,34 +659,35 @@ impl Device {
                     self.painters.len() - 1
                 }
             };
-            panes.push(Pane::new(&self.painters, painter, child, area)?);
+            areas.push((area, painter));
         }
-        Ok(panes)
+        Ok(areas)
     }
-    /// Follow a window's new size. Returns false if it has several panes and must be attached again.
+    /// Follow a window's new size. Returns false if it is one to split and must be attached again.
     pub fn resize(&mut self, id: ViewportId, width: u32, height: u32) -> bool {
-        let (Some(painter), Some(target)) = (self.painters.first(), self.targets.get_mut(&id))
-        else {
+        let Some(target) = self.targets.get_mut(&id) else {
             return true;
         };
         if target.size == [width, height] || width == 0 || height == 0 {
             return true;
         }
+        if !matches!(target.split, Split::Never) {
+            if let Split::Done { .. } = target.split {
+                discard(target.panes.iter().map(|pane| pane.hwnd));
+            }
+            self.targets.remove(&id);
+            return false;
+        }
         // Resizing fails while anything refers to the old buffers.
         for painter in &self.painters {
             unsafe { painter.context.ClearState() };
         }
-        let target = self.targets.remove(&id).unwrap();
-        let pane = match <[Pane; 1]>::try_from(target.panes) {
-            Ok([pane]) => pane,
-            Err(panes) => {
-                discard(panes.iter().map(|pane| pane.hwnd));
-                return false;
-            }
-        };
-        if let Ok(pane) = pane.resized(&painter.gpu.device, width, height) {
-            let (size, panes) = ([width, height], vec![pane]);
-            self.targets.insert(id, Target { size, panes });
+        let mut target = self.targets.remove(&id).unwrap();
+        let pane = target.panes.remove(0);
+        if let Ok(pane) = pane.resized(&self.painters[0].gpu.device, width, height) {
+            target.size = [width, height];
+            target.panes.push(pane);
+            self.targets.insert(id, target);
         }
         true
     }
@@ -713,16 +758,15 @@ impl Device {
         let Some(target) = self.targets.get_mut(&id) else {
             return Ok(None);
         };
-        let own = |i: &usize| target.panes.iter().any(|pane| pane.painter == *i);
-        let own: Vec<_> = (0..self.painters.len()).filter(own).collect();
-        for &i in &own {
+        for &i in &target.painters {
             for (id, change) in &textures.set {
                 self.painters[i].update(*id, change)?;
             }
         }
+        target.split_when_due(&self.painters);
         let state = self.shared.0.lock().unwrap();
         let mut loaded = vec![None; self.painters.len()];
-        let mut behind = None;
+        let mut behind = target.split_in();
         for (i, pane) in target.panes.iter_mut().enumerate() {
             // The other screens follow, each at its own rate.
             let since = pane.shown.map(|shown| shown.elapsed());
@@ -764,6 +808,7 @@ impl Device {
                 pane.combined = shown.CompositionMode == DXGI_FRAME_PRESENTATION_MODE_COMPOSED;
             }
         }
+        target.shown();
         drop(state);
         self.free(&textures.free);
         Ok(behind)
@@ -778,6 +823,15 @@ impl Device {
     /// Close the swap chains of all other windows.
     pub fn keep(&mut self, windows: &ViewportIdSet) {
         let before = self.targets.len();
+        let closed = self.targets.iter().filter(|(id, _)| !windows.contains(id));
+        let split = closed.filter(|(_, target)| matches!(target.split, Split::Done { .. }));
+        let screens = split.flat_map(|(_, target)| &target.panes);
+        let screens: Vec<_> = screens.map(|pane| pane.report(&self.painters)).collect();
+        if !screens.is_empty() {
+            std::thread::spawn(move || {
+                log::info!(target: "winshot_diagnostics", "Capture screens: {}", screens.join("; "));
+            });
+        }
         self.targets.retain(|id, _| windows.contains(id));
         if self.targets.len() < before {
             for painter in &self.painters {
@@ -791,7 +845,7 @@ impl Device {
         if self.targets.is_empty() {
             self.painters.clear();
             self.shared.0.lock().unwrap().windows.clear();
-        } else if (self.targets.values().flat_map(|t| &t.panes)).all(|pane| pane.painter == 0) {
+        } else if (self.targets.values().flat_map(|t| &t.painters)).all(|painter| *painter == 0) {
             self.painters.truncate(1);
         }
     }
@@ -803,6 +857,68 @@ enum Clock {
     Taken,
     /// It has refreshed.
     Refresh,
+}
+impl Target {
+    /// When this window needs another frame to be split.
+    fn split_in(&self) -> Option<Duration> {
+        let first = match &self.split {
+            Split::Later(_, first) => first,
+            // Windows forgets a frame that a window got before it was open.
+            Split::Done { whole, .. } => return whole.as_ref().map(|_| Duration::from_millis(1)),
+            Split::Never => return None,
+        };
+        let since = first.map_or(Duration::ZERO, |first| first.elapsed());
+        Some(WHOLE.saturating_sub(since).max(Duration::from_millis(1)))
+    }
+    fn split_when_due(&mut self, painters: &[Painter]) {
+        let Split::Later(areas, Some(first)) = &self.split else {
+            return;
+        };
+        if first.elapsed() < WHOLE {
+            return;
+        }
+        let mut children = vec![];
+        let mut pane = |&(area, painter)| {
+            children.push(child(self.hwnd, area)?);
+            Pane::new(painters, painter, children[children.len() - 1], area)
+        };
+        let panes: Result<Vec<_>> = areas.iter().map(&mut pane).collect();
+        match panes {
+            Ok(panes) => {
+                let whole = std::mem::replace(&mut self.panes, panes).pop();
+                self.split = Split::Done {
+                    whole: whole.map(Box::new),
+                    opened: None,
+                };
+            }
+            Err(error) => {
+                log::info!(target: "winshot_diagnostics", "A capture stays whole: {error:#}");
+                discard(children);
+                self.split = Split::Never;
+            }
+        }
+    }
+    /// The panes have a new frame.
+    fn shown(&mut self) {
+        match &mut self.split {
+            Split::Later(_, first) => {
+                first.get_or_insert_with(Instant::now);
+            }
+            Split::Done { whole, opened } => {
+                if let Some(at) = opened {
+                    if at.elapsed() > Duration::from_millis(100) {
+                        *whole = None;
+                    }
+                } else if self.panes.iter().all(|pane| pane.shown.is_some()) {
+                    for pane in &self.panes {
+                        let _ = unsafe { ShowWindow(pane.hwnd, SW_SHOWNA) };
+                    }
+                    *opened = Some(Instant::now());
+                }
+            }
+            Split::Never => {}
+        }
+    }
 }
 /// Chooses when to draw a frame. The later that is, the closer the picture is to the pointer. But
 /// a frame that is not done in time is only shown a whole refresh later.
@@ -906,8 +1022,17 @@ fn cards(device: &ID3D11Device) -> Result<Vec<(IDXGIAdapter, Vec<IDXGIOutput>)>>
 fn shows(output: &IDXGIOutput, screen: HMONITOR) -> bool {
     unsafe { output.GetDesc() }.is_ok_and(|desc| desc.Monitor == screen)
 }
-fn screen_of(window: HWND) -> HMONITOR {
-    unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) }
+/// The screen with most of a window, or in the middle of one of its parts.
+fn screen_of(window: HWND, part: Option<Region>) -> HMONITOR {
+    let Some(part) = part else {
+        return unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    };
+    let (x, y) = part.center();
+    let mut at = POINT { x, y };
+    unsafe {
+        let _ = ClientToScreen(window, &mut at);
+        MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST)
+    }
 }
 /// The screen in the middle of an area.
 pub fn screen(area: Region) -> HMONITOR {
@@ -1022,31 +1147,32 @@ fn supports_tearing(factory: &IDXGIFactory2) -> bool {
     });
     result.is_ok() && supported.as_bool()
 }
-/// A window for one pane. Windows passes the mouse input of a disabled child on to its parent.
+/// A window for one pane, which is not open yet. Windows passes the mouse input of a disabled child
+/// on to its parent.
 fn child(parent: HWND, area: Region) -> Result<HWND> {
-    let style = WS_CHILD | WS_VISIBLE | WS_DISABLED;
-    let (x, y, w, h) = (area.x, area.y, area.w as i32, area.h as i32);
-    let extra = WINDOW_EX_STYLE(0);
-    let parent = Some(parent);
+    unsafe extern "system" fn proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, message, w, l) }
+    }
+    static CLASS: std::sync::Once = std::sync::Once::new();
+    let name = w!("Winshot pane");
     unsafe {
-        let child = CreateWindowExW(
-            extra,
-            w!("STATIC"),
-            None,
-            style,
-            x,
-            y,
-            w,
-            h,
-            parent,
-            None,
-            None,
-            None,
+        // Without a background, it never covers anything by itself.
+        CLASS.call_once(|| {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                lpszClassName: name,
+                ..Default::default()
+            });
+        });
+        let (x, y, w, h) = (area.x, area.y, area.w as i32, area.h as i32);
+        let (extra, style, parent) = (WINDOW_EX_STYLE(0), WS_CHILD | WS_DISABLED, Some(parent));
+        let window = CreateWindowExW(
+            extra, name, None, style, x, y, w, h, parent, None, None, None,
         );
-        Ok(child?)
+        Ok(window?)
     }
 }
-/// Close the children of a window that stays open. Otherwise they close with it.
+/// Close the panes of a window that stays open. Otherwise they close with it.
 fn discard(children: impl IntoIterator<Item = HWND>) {
     for child in children {
         let _ = unsafe { DestroyWindow(child) };
