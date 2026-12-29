@@ -288,11 +288,13 @@ impl Surface {
             && follows_pointer(app.panels[idx].spec.role)
             && self.ctx.input(|i| i.pointer.any_down())
             && input.events.iter().all(moves);
-        let mut guess = None;
+        let (mut guess, mut moving) = (None, false);
         if drags {
             let shown = device.shown(self.id()).unwrap_or_else(Instant::now);
             let motion = self.motion.get_or_insert_with(Motion::new);
-            let places @ [now, then] = motion.at(shown);
+            let [now, then] = motion.at(shown);
+            moving = motion.moving();
+            let places @ [now, then] = [now, device.exact(self.id()).unwrap_or(then)];
             let ppp = egui_winit::pixels_per_point(&self.ctx, &self.window);
             let [here, there] = places.map(|place| {
                 let (x, y) = self.local(place);
@@ -385,7 +387,7 @@ impl Surface {
                     mesh.texture_id = texture_id(self.uid, mesh.texture_id);
                 }
             }
-            if let Some(wait) = device.paint(self.id(), ppp, &primitives, &textures)? {
+            if let Some(wait) = device.paint(self.id(), ppp, &primitives, &textures, moving)? {
                 self.repaint = Some(Instant::now() + wait);
             }
             if guess.is_some() {

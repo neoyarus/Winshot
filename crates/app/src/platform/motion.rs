@@ -30,6 +30,10 @@ impl Motion {
         });
         Self(track)
     }
+    /// Whether it has moved lately.
+    pub fn moving(&self) -> bool {
+        self.0.lock().unwrap().0.len() > 1
+    }
     /// Where the pointer is, and where it will probably be at a later time.
     pub fn at(&self, time: Instant) -> [(i32, i32); 2] {
         let (now, here) = (Instant::now(), desktop::cursor());

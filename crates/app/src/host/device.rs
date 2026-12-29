@@ -1,6 +1,6 @@
 //! Draws egui with Direct3D 11. A device stays ready between captures. Direct3D 12 also works, but AMD's driver then treats Winshot as a game: with
 //! Anti-Lag or Enhanced Sync turned on, it ignores vertical sync and keeps a processor core busy.
-use crate::platform::desktop::Region;
+use crate::platform::desktop::{self, Region};
 use anyhow::{Context as _, Result};
 use egui::{
     ImageData, TextureFilter, TextureId, TextureOptions, TextureWrapMode, ViewportId,
@@ -337,10 +337,25 @@ struct Pane {
     /// The screen with most of this pane, and when it was asked for its rate.
     screen: Option<(HMONITOR, Instant)>,
     output: Option<IDXGIOutput>,
-    /// How often a refresh took too long.
+    /// Grows if refreshes take too long, as they do on a screen that waits for the next frame.
     stretched: u32,
     /// Windows combines the windows into one picture first, so frames are shown a refresh later.
     combined: bool,
+    /// Whether the graphics card can replace a frame while the screen is being redrawn.
+    replaces: bool,
+    correction: Correction,
+}
+/// A screen is redrawn from top to bottom, and Windows places the pointer when that begins. A
+/// predicted frame can be replaced right then with one that has the pointer's exact position. Only
+/// what is at the very top has been drawn already.
+#[derive(Clone, Copy, PartialEq)]
+enum Correction {
+    None,
+    /// The screen will be redrawn with a predicted frame.
+    Next,
+    /// That has begun, with the pointer at this point.
+    Now((i32, i32)),
+    Done,
 }
 impl Pane {
     /// Whether the next frame will not have to wait behind another.
@@ -362,24 +377,57 @@ impl Pane {
         self.screen = Some((screen, now));
         self.pace.period = Duration::from_secs_f64(1. / refresh_rate(screen));
     }
+    /// Whether a predicted frame can and should be corrected. On a fast screen, too much of it has
+    /// been drawn by then, and a prediction is hardly ever wrong.
+    fn corrects(&self) -> bool {
+        self.replaces
+            && !self.combined
+            && !self.varies()
+            && self.output.is_some()
+            && self.pace.period > Duration::from_millis(8)
+    }
+    /// Wait for the refresh that shows the predicted frame. Returns false if it was too late for that.
+    fn correct(&mut self) -> bool {
+        self.correction = Correction::None;
+        if !self.wait_for_refresh() {
+            return false;
+        }
+        let (at, pointer) = (Instant::now(), desktop::cursor());
+        if !self.ready(Duration::from_millis(2)) {
+            return false;
+        }
+        self.pace.start(at, Some((at, Clock::Refresh)), false);
+        self.correction = Correction::Now(pointer);
+        true
+    }
     /// Wait until the last frame should be on the screen.
     fn refresh(&mut self) -> Instant {
-        let (from, due) = (Instant::now(), self.pace.due());
-        // A screen with a variable rate refreshes when it gets a frame, so waiting for it to
-        // refresh is no use then. On a fast screen, the exact moment makes no difference.
-        if let Some(output) = &self.output
-            && self.stretched < 3
-            && self.pace.lead() < self.pace.period
-            && unsafe { output.WaitForVBlank() }.is_ok()
-        {
-            let now = Instant::now();
-            if now > from + self.pace.period.mul_f32(1.1) {
-                self.stretched += 1;
-            }
-            return now;
+        // On a fast screen, the exact moment makes no difference.
+        if self.pace.lead() < self.pace.period && !self.varies() && self.wait_for_refresh() {
+            return Instant::now();
         }
-        std::thread::sleep(due.saturating_duration_since(from));
+        let due = self.pace.due();
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
         due
+    }
+    /// Whether the screen has a variable rate. It refreshes when it gets a frame, so there is no
+    /// use in waiting for that.
+    fn varies(&self) -> bool {
+        self.stretched >= 6
+    }
+    /// Returns false if that isn't possible.
+    fn wait_for_refresh(&mut self) -> bool {
+        let start = Instant::now();
+        let output = self.output.as_ref();
+        if output.is_none_or(|output| unsafe { output.WaitForVBlank() }.is_err()) {
+            return false;
+        }
+        self.stretched = if start.elapsed() > self.pace.period.mul_f32(1.1) {
+            self.stretched + 2
+        } else {
+            self.stretched.saturating_sub(1)
+        };
+        true
     }
 }
 struct Target {
@@ -516,6 +564,11 @@ impl Device {
             }
         }
         let pane = &mut target.panes[0];
+        if pane.correction == Correction::Next && pane.correct() {
+            return false;
+        }
+        let corrected = pane.correction == Correction::Done;
+        pane.correction = Correction::None;
         let waited = !pane.ready(Duration::ZERO);
         if waited {
             pane.ready(PATIENCE);
@@ -523,7 +576,9 @@ impl Device {
         }
         let taken = Instant::now();
         // Some drivers take a frame long before they show it.
-        let clock = if pane.pace.early(taken) {
+        let clock = if corrected {
+            None
+        } else if pane.pace.early(taken) {
             Some((pane.refresh(), Clock::Refresh))
         } else {
             waited.then_some((taken, Clock::Taken))
@@ -533,18 +588,27 @@ impl Device {
         std::thread::sleep(wait);
         clock.is_none() && wait.is_zero()
     }
+    /// Where the pointer was when the refresh began, if the next frame corrects a predicted one.
+    pub fn exact(&self, id: ViewportId) -> Option<(i32, i32)> {
+        match self.targets.get(&id)?.panes[0].correction {
+            Correction::Now(at) => Some(at),
+            _ => None,
+        }
+    }
     /// When the frame that is drawn now will be on the screen, if that is known.
     pub fn shown(&self, id: ViewportId) -> Option<Instant> {
         let pane = &self.targets.get(&id)?.panes[0];
         Some(pane.pace.due? + u32::from(pane.combined) * pane.pace.period)
     }
-    /// Returns when to paint again if a slower screen still shows an older frame.
+    /// A `predicted` frame is corrected if possible. Returns when to paint again if a slower screen
+    /// still shows an older frame.
     pub fn paint(
         &mut self,
         id: ViewportId,
         pixels_per_point: f32,
         primitives: &[ClippedPrimitive],
         textures: &egui::TexturesDelta,
+        predicted: bool,
     ) -> Result<Option<Duration>> {
         let (Some(painter), Some(target)) = (&mut self.painter, self.targets.get_mut(&id)) else {
             return Ok(None);
@@ -572,7 +636,15 @@ impl Device {
                 &meshes,
                 &state.pictures,
             )?;
-            unsafe { pane.chain.Present(1, DXGI_PRESENT(0)).ok()? };
+            if let Correction::Now(_) = pane.correction {
+                unsafe { pane.chain.Present(0, DXGI_PRESENT_ALLOW_TEARING).ok()? };
+                pane.correction = Correction::Done;
+            } else {
+                unsafe { pane.chain.Present(1, DXGI_PRESENT(0)).ok()? };
+                if i == 0 && predicted && pane.corrects() {
+                    pane.correction = Correction::Next;
+                }
+            }
             (pane.ready, pane.shown) = (false, Instant::now());
             pane.pace.drawn(pane.shown);
             let mut shown = DXGI_FRAME_STATISTICS_MEDIA::default();
@@ -740,7 +812,9 @@ fn refresh_rate(screen: HMONITOR) -> f64 {
 
 /// A frame is normally taken within one refresh.
 const PATIENCE: Duration = Duration::from_millis(100);
-const FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+const WAITABLE: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+/// Allows a new frame while the screen is being redrawn.
+const TEARING: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
 impl Pane {
     fn new(device: &ID3D11Device, hwnd: HWND, area: Region) -> Result<Self> {
@@ -757,11 +831,15 @@ impl Pane {
             Scaling: DXGI_SCALING_NONE,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: FLAGS.0 as u32,
             ..Default::default()
         };
         unsafe {
             let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+            let replaces = supports_tearing(&factory);
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Flags: flags(replaces).0 as u32,
+                ..desc
+            };
             let chain = factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             let chain: IDXGISwapChain2 = chain.cast()?;
@@ -779,6 +857,8 @@ impl Pane {
                 output: None,
                 stretched: 0,
                 combined: false,
+                replaces,
+                correction: Correction::None,
             })
         }
     }
@@ -786,7 +866,13 @@ impl Pane {
         let Self { view: old, .. } = self;
         drop(old);
         unsafe {
-            (self.chain).ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, FLAGS)?;
+            (self.chain).ResizeBuffers(
+                0,
+                width,
+                height,
+                DXGI_FORMAT_UNKNOWN,
+                flags(self.replaces),
+            )?;
             Ok(Self {
                 area: Region::new(0, 0, width, height),
                 view: view(device, &self.chain)?,
@@ -794,6 +880,22 @@ impl Pane {
             })
         }
     }
+}
+fn flags(replaces: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if replaces {
+        DXGI_SWAP_CHAIN_FLAG(WAITABLE.0 | TEARING.0)
+    } else {
+        WAITABLE
+    }
+}
+fn supports_tearing(factory: &IDXGIFactory2) -> bool {
+    let mut supported = windows::core::BOOL(0);
+    let size = size_of_val(&supported) as u32;
+    let feature = DXGI_FEATURE_PRESENT_ALLOW_TEARING;
+    let result = factory.cast::<IDXGIFactory5>().and_then(|factory| unsafe {
+        factory.CheckFeatureSupport(feature, (&raw mut supported).cast(), size)
+    });
+    result.is_ok() && supported.as_bool()
 }
 /// A window for one pane. Windows passes the mouse input of a disabled child on to its parent.
 fn child(parent: HWND, area: Region) -> Result<HWND> {
